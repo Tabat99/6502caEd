@@ -2,7 +2,7 @@
  *
  * Cycle counts per opcode match the original hardware datasheets.
  * Undocumented 6502 opcodes are included (NOPs, LAX, SAX, etc.).
- * 65816 native mode supported; emulation mode delegates to 65C02 paths.
+ * 65816 data instructions use width-aware addressing and arithmetic.
  */
 #include "cpu.h"
 #include <string.h>
@@ -16,11 +16,21 @@
 #define WORD(lo,hi) ((uint16_t)((lo) | ((hi) << 8)))
 
 /* Read helpers */
-static uint8_t rd8(cpu_state_t *c, uint32_t addr, cpu_read_fn rd, void *ud) {
-    (void)c;
-    return rd(addr & 0xFFFFFF, ud);
+static uint8_t fetch8(cpu_state_t *c, cpu_read_fn rd, void *ud) {
+    uint8_t v = rd(cpu_program_address(c), ud);
+    c->PC = (uint16_t)(c->PC + 1);
+    return v;
+}
+static uint16_t fetch16(cpu_state_t *c, cpu_read_fn rd, void *ud) {
+    uint8_t lo=fetch8(c,rd,ud), hi=fetch8(c,rd,ud);
+    return WORD(lo,hi);
+}
+static uint16_t bank_word(uint32_t addr, cpu_read_fn rd, void *ud) {
+    uint8_t lo=rd(addr,ud), hi=rd((addr&0xff0000)|(uint16_t)(addr+1),ud);
+    return WORD(lo,hi);
 }
 static uint16_t rd16(cpu_state_t *c, uint32_t addr, cpu_read_fn rd, void *ud) {
+    (void)c;
     uint8_t lo = rd(addr & 0xFFFFFF, ud);
     uint8_t hi = rd((addr + 1) & 0xFFFFFF, ud);
     return WORD(lo, hi);
@@ -35,14 +45,14 @@ static uint16_t rd16_bug(uint32_t addr, cpu_read_fn rd, void *ud) {
 /* Stack operations (6502/65C02: SP always in page 1) */
 static void push8(cpu_state_t *c, uint8_t v, cpu_write_fn wr, void *ud) {
     wr(0x100 | LO(c->SP), v, ud);
-    c->SP = (c->SP - 1) & 0xFF;
+    c->SP = ((c->SP - 1) & 0xFF) | (c->type == CPU_65816 ? 0x100 : 0);
 }
 static void push16(cpu_state_t *c, uint16_t v, cpu_write_fn wr, void *ud) {
     push8(c, HI(v), wr, ud);
     push8(c, LO(v), wr, ud);
 }
 static uint8_t pop8(cpu_state_t *c, cpu_read_fn rd, void *ud) {
-    c->SP = (c->SP + 1) & 0xFF;
+    c->SP = ((c->SP + 1) & 0xFF) | (c->type == CPU_65816 ? 0x100 : 0);
     return rd(0x100 | LO(c->SP), ud);
 }
 static uint16_t pop16(cpu_state_t *c, cpu_read_fn rd, void *ud) {
@@ -83,59 +93,42 @@ static void set_nz16(cpu_state_t *c, uint16_t v) {
 }
 
 /* ADC/SBC helpers */
-static void adc8(cpu_state_t *c, uint8_t op) {
+/* Binary and packed-BCD ADC/SBC. Carry means no borrow for SBC. */
+static void arithmetic(cpu_state_t *c, uint16_t op, bool wide, bool sub) {
+    unsigned mask = wide ? 0xffff : 0xff, sign = (mask + 1) >> 1;
+    unsigned a = c->A & mask, b = op & mask, carry = !!(c->P & FLAG_C);
+    int bin = sub ? (int)a - (int)b - (int)(1-carry) : (int)(a+b+carry);
+    unsigned result = bin & mask, flag_result = result;
+    bool cout = sub ? bin >= 0 : (unsigned)bin > mask;
+    bool overflow = sub ? ((a^b)&(a^result)&sign)!=0 : (~(a^b)&(a^result)&sign)!=0;
     if (c->P & FLAG_D) {
-        /* BCD */
-        int lo = (c->A & 0x0F) + (op & 0x0F) + (c->P & FLAG_C ? 1 : 0);
-        int hi = (c->A >> 4) + (op >> 4);
-        if (lo > 9) { lo -= 10; hi++; }
-        if (hi > 9) { hi -= 10; c->P |= FLAG_C; } else { c->P &= ~FLAG_C; }
-        uint8_t r = (uint8_t)((hi << 4) | (lo & 0x0F));
-        c->P = (c->P & ~(FLAG_N | FLAG_Z | FLAG_V))
-             | (r & 0x80 ? FLAG_N : 0)
-             | (r == 0   ? FLAG_Z : 0);
-        c->A = (c->A & 0xFF00) | r;
-    } else {
-        int r = (c->A & 0xFF) + op + (c->P & FLAG_C ? 1 : 0);
-        c->P = (c->P & ~(FLAG_N | FLAG_Z | FLAG_C | FLAG_V))
-             | (r & 0x80  ? FLAG_N : 0)
-             | ((r & 0xFF) == 0 ? FLAG_Z : 0)
-             | (r > 0xFF  ? FLAG_C : 0)
-             | (((~((c->A & 0xFF) ^ op)) & ((c->A & 0xFF) ^ r) & 0x80) ? FLAG_V : 0);
-        c->A = (c->A & 0xFF00) | (r & 0xFF);
-    }
-}
-static void sbc8(cpu_state_t *c, uint8_t op) {
-    adc8(c, op ^ 0xFF);
-}
-static void adc16(cpu_state_t *c, uint16_t op) {
-    if (c->P & FLAG_D) {
-        /* BCD 16-bit */
-        int r = 0, carry = (c->P & FLAG_C) ? 1 : 0;
-        for (int nibble = 0; nibble < 4; nibble++) {
-            int a = (c->A >> (nibble * 4)) & 0xF;
-            int b = (op   >> (nibble * 4)) & 0xF;
-            int s = a + b + carry;
-            carry = s > 9 ? 1 : 0;
-            if (carry) s -= 10;
-            r |= (s & 0xF) << (nibble * 4);
+        unsigned adjusted = 0, intermediate = 0;
+        /* Work from least significant decimal digit to most significant. */
+        int chain = sub ? 1-(int)carry : (int)carry;
+        for (unsigned shift=0; shift < (wide ? 16u : 8u); shift+=4) {
+            int da=(a>>shift)&15, db=(b>>shift)&15;
+            int digit = sub ? da-db-chain : da+db+chain;
+            intermediate = adjusted | ((unsigned)(digit & 15)<<shift);
+            if (sub) { chain = digit < 0; if (chain) digit -= 6; }
+            else { chain = digit > 9; if (chain) digit += 6; }
+            adjusted |= ((unsigned)(digit & 15)<<shift);
         }
-        c->P = (c->P & ~FLAG_C) | (carry ? FLAG_C : 0);
-        set_nz16(c, (uint16_t)r);
-        c->A = (uint16_t)r;
-    } else {
-        int32_t r = c->A + op + (c->P & FLAG_C ? 1 : 0);
-        c->P = (c->P & ~(FLAG_N | FLAG_Z | FLAG_C | FLAG_V))
-             | ((r & 0x8000) ? FLAG_N : 0)
-             | ((r & 0xFFFF) == 0 ? FLAG_Z : 0)
-             | (r > 0xFFFF ? FLAG_C : 0)
-             | (((~(c->A ^ op)) & (c->A ^ r) & 0x8000) ? FLAG_V : 0);
-        c->A = (uint16_t)(r & 0xFFFF);
+        cout = sub ? !chain : !!chain;
+        if (!sub) overflow = (~(a^b)&(a^intermediate)&sign)!=0;
+        result = adjusted;
+        /* NMOS exposes binary Z and pre-adjust N on ADC, binary N/Z on SBC. */
+        if (c->type == CPU_6502) {
+            flag_result = (sub ? (unsigned)bin : intermediate) & mask;
+        } else flag_result = result;
     }
+    bool zero = (c->type == CPU_6502 && (c->P & FLAG_D)) ? ((bin & mask)==0) : flag_result==0;
+    c->P = (c->P & ~(FLAG_N|FLAG_Z|FLAG_C|FLAG_V)) |
+           (flag_result & sign ? FLAG_N : 0) | (zero ? FLAG_Z : 0) |
+           (cout ? FLAG_C : 0) | (overflow ? FLAG_V : 0);
+    c->A = (c->A & ~mask) | result;
 }
-static void sbc16(cpu_state_t *c, uint16_t op) {
-    adc16(c, op ^ 0xFFFF);
-}
+static void adc8(cpu_state_t *c, uint8_t op) { arithmetic(c,op,false,false); }
+static void sbc8(cpu_state_t *c, uint8_t op) { arithmetic(c,op,false,true); }
 
 /* CMP helpers */
 static void cmp8(cpu_state_t *c, uint8_t reg, uint8_t op) {
@@ -151,6 +144,196 @@ static void cmp16(cpu_state_t *c, uint16_t reg, uint16_t op) {
          | (r & 0x8000 ? FLAG_N : 0)
          | ((r & 0xFFFF) == 0 ? FLAG_Z : 0)
          | (r >= 0 ? FLAG_C : 0);
+}
+
+/* 65816 data addressing: direct page and stack are in bank zero;
+ * absolute/indirect data use DBR, and long operands carry their own bank. */
+typedef struct { uint32_t addr; bool bank_zero; } ea816_t;
+static uint16_t dp816(cpu_state_t *c, unsigned off, unsigned index) {
+    if (c->emulation && !(c->D & 255) && index)
+        return c->D | ((off+index)&255);
+    return (uint16_t)(c->D+off+index);
+}
+static uint32_t dp_pointer(cpu_state_t *c, uint16_t ptr, bool long_ptr,
+                           cpu_read_fn rd, void *ud) {
+    bool page_wrap=c->emulation && !(c->D&255) && !long_ptr;
+    uint16_t next=page_wrap ? ((ptr&0xff00)|((ptr+1)&255)) : (uint16_t)(ptr+1);
+    uint32_t v=rd(ptr,ud);
+    v|=(uint32_t)rd(next,ud)<<8;
+    if (long_ptr) v|=(uint32_t)rd((uint16_t)(ptr+2),ud)<<16;
+    return v;
+}
+/* Addressing mode codes correspond to the low five bits of group-1 opcodes. */
+static ea816_t address816(cpu_state_t *c, unsigned mode, bool store, bool x8,
+                          cpu_read_fn rd, void *ud, int *cycles) {
+    ea816_t e={0,false};
+    uint32_t db=(uint32_t)c->DBR<<16, base, index;
+    unsigned off;
+    int dp_penalty=(c->D&255)!=0;
+    switch(mode) {
+    case 1: off=fetch8(c,rd,ud); e.addr=db+dp_pointer(c,dp816(c,off,c->X),false,rd,ud); *cycles=6+dp_penalty; break;
+    case 3: e.addr=(uint16_t)(c->SP+fetch8(c,rd,ud)); e.bank_zero=true; *cycles=4; break;
+    case 5: e.addr=dp816(c,fetch8(c,rd,ud),0); e.bank_zero=true; *cycles=3+dp_penalty; break;
+    case 7: e.addr=dp_pointer(c,dp816(c,fetch8(c,rd,ud),0),true,rd,ud); *cycles=6+dp_penalty; break;
+    case 13: e.addr=db+fetch16(c,rd,ud); *cycles=4; break;
+    case 15: base=fetch16(c,rd,ud); e.addr=base+((uint32_t)fetch8(c,rd,ud)<<16); *cycles=5; break;
+    case 17: base=dp_pointer(c,dp816(c,fetch8(c,rd,ud),0),false,rd,ud);
+        e.addr=db+base+c->Y; *cycles=5+dp_penalty+(store||!x8||((base&255)+c->Y>255)); break;
+    case 18: e.addr=db+dp_pointer(c,dp816(c,fetch8(c,rd,ud),0),false,rd,ud); *cycles=5+dp_penalty; break;
+    case 19: base=bank_word((uint16_t)(c->SP+fetch8(c,rd,ud)),rd,ud);
+        e.addr=db+base+c->Y; *cycles=7; break;
+    case 21: case 22: index=mode==21?c->X:c->Y;
+        e.addr=dp816(c,fetch8(c,rd,ud),index); e.bank_zero=true; *cycles=4+dp_penalty; break;
+    case 23: e.addr=dp_pointer(c,dp816(c,fetch8(c,rd,ud),0),true,rd,ud)+c->Y; *cycles=6+dp_penalty; break;
+    case 25: case 29: base=fetch16(c,rd,ud); index=mode==25?c->Y:c->X;
+        e.addr=db+base+index; *cycles=4+(store||!x8||((base&255)+index>255)); break;
+    case 31: base=fetch16(c,rd,ud); e.addr=base+((uint32_t)fetch8(c,rd,ud)<<16)+c->X; *cycles=5; break;
+    }
+    e.addr &= 0xffffff;
+    return e;
+}
+static uint32_t next816(ea816_t e) {
+    return (e.addr+1)&(e.bank_zero?0xffff:0xffffff);
+}
+static uint16_t read816(ea816_t e, bool wide, cpu_read_fn rd, void *ud) {
+    uint16_t v=rd(e.addr,ud);
+    if (wide) v|=(uint16_t)rd(next816(e),ud)<<8;
+    return v;
+}
+static void write816(ea816_t e, bool wide, uint16_t v, cpu_write_fn wr, void *ud) {
+    wr(e.addr,LO(v),ud);
+    if (wide) wr(next816(e),HI(v),ud);
+}
+static void nz816(cpu_state_t *c, uint16_t v, bool wide) {
+    if (wide) set_nz16(c,v); else set_nz8(c,(uint8_t)v);
+}
+static void set_a816(cpu_state_t *c, uint16_t v, bool wide) {
+    c->A=wide?v:(c->A&0xff00)|(v&255);
+    nz816(c,v,wide);
+}
+static const char *group_mode816(uint8_t op) {
+    if (op==0x89) return NULL;
+    switch(op&31) {
+    case 1:return "(zpx)"; case 3:return "srel"; case 5:return "zp";
+    case 7:return "[zp]"; case 9:return "imm"; case 13:return "abs";
+    case 15:return "long"; case 17:return "(zp)y"; case 18:return "(zp)";
+    case 19:return "(sr),y"; case 21:return "zpx"; case 23:return "[zp]y";
+    case 25:return "absy"; case 29:return "absx"; case 31:return "longx";
+    default:return NULL;
+    }
+}
+static int alu816(cpu_state_t *c, uint8_t op, bool m8, bool x8,
+                  cpu_read_fn rd, cpu_write_fn wr, void *ud) {
+    bool wide=!m8;
+    int cycles=2;
+    unsigned mode=op&31, family=op>>5;
+    uint16_t v, a=c->A;
+    ea816_t e={0,false};
+    if (group_mode816(op)) {
+        if (mode==9) v=wide?fetch16(c,rd,ud):fetch8(c,rd,ud);
+        else {
+            e=address816(c,mode,family==4,x8,rd,ud,&cycles);
+            if (family==4) { write816(e,wide,a,wr,ud); return cycles+wide; }
+            v=read816(e,wide,rd,ud);
+        }
+        switch(family) {
+        case 0: set_a816(c,a|v,wide); break;
+        case 1: set_a816(c,a&v,wide); break;
+        case 2: set_a816(c,a^v,wide); break;
+        case 3: arithmetic(c,v,wide,false); break;
+        case 5: set_a816(c,v,wide); break;
+        case 6: if (wide) cmp16(c,a,v); else cmp8(c,LO(a),LO(v)); break;
+        case 7: arithmetic(c,v,wide,true); break;
+        }
+        return cycles+wide;
+    }
+    /* Index loads, stores and comparisons use X width, not M width. */
+    uint16_t *reg=NULL;
+    bool store=false, compare=false;
+    switch(op) {
+    case 0xa2: case 0xa6: case 0xb6: case 0xae: case 0xbe: reg=&c->X; break;
+    case 0xa0: case 0xa4: case 0xb4: case 0xac: case 0xbc: reg=&c->Y; break;
+    case 0x86: case 0x96: case 0x8e: reg=&c->X; store=true; break;
+    case 0x84: case 0x94: case 0x8c: reg=&c->Y; store=true; break;
+    case 0xe0: case 0xe4: case 0xec: reg=&c->X; compare=true; break;
+    case 0xc0: case 0xc4: case 0xcc: reg=&c->Y; compare=true; break;
+    }
+    if (reg) {
+        wide=!x8;
+        switch(op) {
+        case 0xa2: case 0xa0: case 0xe0: case 0xc0: mode=9; break;
+        case 0xb6: case 0x96: mode=22; break;
+        case 0xb4: case 0x94: mode=21; break;
+        case 0xbe: mode=25; break;
+        case 0xbc: mode=29; break;
+        default: mode=(op&8)?13:5; break;
+        }
+        if (mode==9) v=wide?fetch16(c,rd,ud):fetch8(c,rd,ud);
+        else {
+            e=address816(c,mode,store,x8,rd,ud,&cycles);
+            if (store) { write816(e,wide,*reg,wr,ud); return cycles+wide; }
+            v=read816(e,wide,rd,ud);
+        }
+        if (compare) { if(wide) cmp16(c,*reg,v); else cmp8(c,LO(*reg),LO(v)); }
+        else { *reg=v; nz816(c,v,wide); }
+        return cycles+wide;
+    }
+    switch(op) {
+    case 0xaa: c->X=x8?LO(a):a; nz816(c,c->X,!x8); return 2;
+    case 0xa8: c->Y=x8?LO(a):a; nz816(c,c->Y,!x8); return 2;
+    case 0xba: c->X=x8?LO(c->SP):c->SP; nz816(c,c->X,!x8); return 2;
+    case 0x8a: set_a816(c,c->X,wide); return 2;
+    case 0x98: set_a816(c,c->Y,wide); return 2;
+    case 0x9a: c->SP=c->emulation?(0x100|LO(c->X)):c->X; return 2;
+    case 0xe8: case 0xca: case 0xc8: case 0x88:
+        reg=(op==0xe8||op==0xca)?&c->X:&c->Y;
+        *reg=(uint16_t)(*reg+((op==0xe8||op==0xc8)?1:-1));
+        if (x8) *reg &= 255;
+        nz816(c,*reg,!x8); return 2;
+    case 0x64: case 0x74: case 0x9c: case 0x9e:
+        mode=op==0x64?5:op==0x74?21:op==0x9c?13:29;
+        e=address816(c,mode,true,x8,rd,ud,&cycles);
+        write816(e,wide,0,wr,ud); return cycles+wide;
+    case 0x89: case 0x24: case 0x34: case 0x2c: case 0x3c:
+        if(op==0x89) v=wide?fetch16(c,rd,ud):fetch8(c,rd,ud);
+        else {
+            mode=op==0x24?5:op==0x34?21:op==0x2c?13:29;
+            e=address816(c,mode,false,x8,rd,ud,&cycles); v=read816(e,wide,rd,ud);
+            c->P=(c->P&~(FLAG_N|FLAG_V)) | ((v>>(wide?8:0))&(FLAG_N|FLAG_V));
+        }
+        c->P=(c->P&~FLAG_Z)|((a&v)?0:FLAG_Z); return cycles+wide;
+    case 0x04: case 0x0c: case 0x14: case 0x1c:
+        e=address816(c,(op&8)?13:5,true,x8,rd,ud,&cycles);
+        v=read816(e,wide,rd,ud);
+        c->P=(c->P&~FLAG_Z)|((a&v)?0:FLAG_Z);
+        write816(e,wide,(op&16)?v&~a:v|a,wr,ud); return cycles+2+2*wide;
+    }
+    /* Accumulator and memory increment/decrement and shift/rotate. */
+    bool acc=op==0x1a||op==0x3a||op==0x0a||op==0x2a||op==0x4a||op==0x6a;
+    if (!acc && !((mode==6||mode==14||mode==22||mode==30) &&
+                  (family<4||family>=6))) return 0;
+    if (acc) v=wide?a:LO(a);
+    else {
+        mode=mode==6?5:mode==14?13:mode==22?21:29;
+        e=address816(c,mode,true,x8,rd,ud,&cycles); v=read816(e,wide,rd,ud);
+    }
+    unsigned sign=wide?0x8000:0x80, mask=wide?0xffff:0xff;
+    bool carry=(c->P&FLAG_C)!=0, out=false;
+    if(op==0x1a||(!acc&&family==7)) v++;
+    else if(op==0x3a||(!acc&&family==6)) v--;
+    else {
+        switch(family) {
+        case 0: out=(v&sign)!=0; v<<=1; break;
+        case 1: out=(v&sign)!=0; v=(v<<1)|carry; break;
+        case 2: out=v&1; v>>=1; break;
+        case 3: out=v&1; v=(v>>1)|(carry?sign:0); break;
+        }
+        c->P=(c->P&~FLAG_C)|(out?FLAG_C:0);
+    }
+    v &= mask;
+    if(acc) { set_a816(c,v,wide); return 2; }
+    write816(e,wide,v,wr,ud); nz816(c,v,wide);
+    return cycles+2+2*wide;
 }
 
 /* ASL/LSR/ROL/ROR on memory byte */
@@ -200,8 +383,8 @@ static int do_branch(cpu_state_t *c, bool taken, int8_t offset) {
     if (!taken) return 0;
     uint16_t old_pc = c->PC & 0xFFFF;
     uint16_t new_pc = (uint16_t)(old_pc + offset);
-    c->PC = (c->PC & 0xFF0000) | new_pc;
-    return 1 + ((old_pc & 0xFF00) != (new_pc & 0xFF00) ? 1 : 0);
+    c->PC = new_pc;
+    return 1 + ((c->type != CPU_65816 || c->emulation) && (old_pc & 0xFF00) != (new_pc & 0xFF00) ? 1 : 0);
 }
 
 /* Effective address helpers — returns extra cycles for page cross */
@@ -228,18 +411,17 @@ static void do_irq(cpu_state_t *c, cpu_read_fn rd, cpu_write_fn wr, void *ud,
     if (c->type == CPU_65816 && !c->emulation) {
         push8_816(c, c->PBR, wr, ud);
         push16_816(c, (uint16_t)c->PC, wr, ud);
-        push8_816(c, c->P & ~(brk ? 0 : FLAG_B), wr, ud);
+        push8_816(c, c->P, wr, ud);
     } else {
         push16(c, (uint16_t)c->PC, wr, ud);
-        push8(c, c->P | FLAG_U | (brk ? FLAG_B : 0), wr, ud);
+        push8(c, (c->P & ~FLAG_B) | FLAG_U | (brk ? FLAG_B : 0), wr, ud);
     }
     c->P |= FLAG_I;
-    c->P &= ~FLAG_D; /* 65C02/65816 clear D on interrupt */
-    if (c->type == CPU_65816 && !c->emulation) {
+    if (c->type != CPU_6502) c->P &= ~FLAG_D;
+    if (c->type == CPU_65816) {
         c->PBR = 0;
     }
     c->PC = rd16(c, vec, rd, ud);
-    c->cycles = 0;  /* start fresh */
 }
 
 /* ---------------------------------------------------------------------------
@@ -248,10 +430,12 @@ static void do_irq(cpu_state_t *c, cpu_read_fn rd, cpu_write_fn wr, void *ud,
 void cpu_init(cpu_state_t *cpu, cpu_type_t type) {
     memset(cpu, 0, sizeof(*cpu));
     cpu->type = type;
+    cpu->halt_on_unsupported = true;
     cpu->SP   = 0xFF;
     cpu->P    = FLAG_U | FLAG_I;
     if (type == CPU_65816) {
         cpu->emulation = true; /* boot in emulation mode */
+        cpu->P |= FLAG_X;
         cpu->SP = 0x01FF;
     }
 }
@@ -263,12 +447,15 @@ void cpu_reset(cpu_state_t *cpu, cpu_read_fn rd, void *ud) {
     cpu->SP = (cpu->type == CPU_65816) ? 0x01FF : 0xFF;
     cpu->P  = FLAG_U | FLAG_I;
     cpu->irq = cpu->nmi = cpu->reset = false;
-    cpu->_nmi_pending = false;
+    cpu->_nmi_pending = cpu->_nmi_prev = false;
+    cpu->unsupported = false;
     bool preserve_stp_on_db = cpu->stp_on_db;
     cpu->stopped = cpu->waiting = cpu->jammed = false;
     cpu->stp_on_db = preserve_stp_on_db;
     if (cpu->type == CPU_65816) {
         cpu->emulation = true;
+        cpu->P |= FLAG_X;
+        cpu->X &= 0xff; cpu->Y &= 0xff;
         cpu->D = 0;
         cpu->DBR = 0;
         cpu->PBR = 0;
@@ -282,74 +469,150 @@ void cpu_reset(cpu_state_t *cpu, cpu_read_fn rd, void *ud) {
 /* ---------------------------------------------------------------------------
  * cpu_step — execute one instruction, return cycles consumed
  * ------------------------------------------------------------------------- */
+/* All undocumented NMOS instruction families explicitly advertised by the assembler. */
+static int nmos_extra(cpu_state_t *c,uint8_t op,cpu_read_fn rd,cpu_write_fn wr,void *ud) {
+    unsigned family=op>>5, mode=op&31;
+    uint16_t ea=0,base;
+    int cyc=0,extra=0;
+    if(op==0xdb && c->stp_on_db) return 0;
+    switch(op) {
+    case 0x02:case 0x12:case 0x22:case 0x32:case 0x42:case 0x52:
+    case 0x62:case 0x72:case 0x92:case 0xb2:case 0xd2:case 0xf2:
+        c->jammed=c->stopped=true; c->PC=(uint16_t)(c->PC-1); return 2;
+    case 0x1a:case 0x3a:case 0x5a:case 0x7a:case 0xda:case 0xfa:return 2;
+    case 0x80:case 0x82:case 0x89:case 0xc2:case 0xe2: fetch8(c,rd,ud);return 2;
+    case 0x04:case 0x44:case 0x64:rd(fetch8(c,rd,ud),ud);return 3;
+    case 0x14:case 0x34:case 0x54:case 0x74:case 0xd4:case 0xf4:rd(addr_zpx(c,fetch8(c,rd,ud)),ud);return 4;
+    case 0x0c:rd(fetch16(c,rd,ud),ud);return 4;
+    case 0x1c:case 0x3c:case 0x5c:case 0x7c:case 0xdc:case 0xfc:
+        base=fetch16(c,rd,ud);extra=addr_absx(c,base,&ea);rd(ea,ud);return 4+extra;
+    }
+    bool lax=op==0xa3||op==0xa7||op==0xab||op==0xaf||op==0xb3||op==0xb7||op==0xbf;
+    bool sax=op==0x83||op==0x87||op==0x8f||op==0x97;
+    bool rmw=(family<4||family>=6)&&(mode==3||mode==7||mode==15||mode==19||mode==23||mode==27||mode==31);
+    if(!lax&&!sax&&!rmw)return 0;
+    if(op==0xab){uint8_t v=fetch8(c,rd,ud);c->A=c->X=v;set_nz8(c,v);return 2;}
+    switch(mode){
+    case 3:ea=rd16_bug(addr_zpx(c,fetch8(c,rd,ud)),rd,ud);cyc=6;break;
+    case 7:ea=fetch8(c,rd,ud);cyc=3;break;
+    case 15:ea=fetch16(c,rd,ud);cyc=4;break;
+    case 19:base=rd16_bug(fetch8(c,rd,ud),rd,ud);extra=addr_absy(c,base,&ea);cyc=5;break;
+    case 23:ea=(lax||sax)?addr_zpy(c,fetch8(c,rd,ud)):addr_zpx(c,fetch8(c,rd,ud));cyc=4;break;
+    case 27:base=fetch16(c,rd,ud);extra=addr_absy(c,base,&ea);cyc=4;break;
+    case 31:base=fetch16(c,rd,ud);extra=lax?addr_absy(c,base,&ea):addr_absx(c,base,&ea);cyc=4;break;
+    default:return 0;
+    }
+    if(sax){wr(ea,LO(c->A&c->X),ud);return cyc;}
+    uint8_t v=rd(ea,ud);
+    if(lax){c->A=c->X=v;set_nz8(c,v);return cyc+extra;}
+    switch(family){
+    case 0:v=do_asl(c,v);wr(ea,v,ud);c->A=LO(c->A|v);set_nz8(c,LO(c->A));break;
+    case 1:v=do_rol(c,v);wr(ea,v,ud);c->A=LO(c->A&v);set_nz8(c,LO(c->A));break;
+    case 2:v=do_lsr(c,v);wr(ea,v,ud);c->A=LO(c->A^v);set_nz8(c,LO(c->A));break;
+    case 3:v=do_ror(c,v);wr(ea,v,ud);adc8(c,v);break;
+    case 6:v--;wr(ea,v,ud);cmp8(c,LO(c->A),v);break;
+    case 7:v++;wr(ea,v,ud);sbc8(c,v);break;
+    }
+    return cyc+2+(mode==19||mode==27||mode==31);
+}
+
+static int unsupported(cpu_state_t *c,uint8_t op) {
+    if(c->halt_on_unsupported){
+        c->unsupported=true;c->unsupported_opcode=op;c->stopped=true;
+        c->PC=(uint16_t)(c->PC-1);
+    }
+    c->cycles+=2;return 2;
+}
+
+static const uint8_t nmos_legal[32]={0x63,0x67,0x63,0x63,0x73,0x77,0x63,0x63,0x63,0x77,0x63,0x63,0x63,0x77,0x63,0x63,0x72,0x75,0x73,0x27,0x77,0x77,0x73,0x77,0x73,0x77,0x63,0x63,0x73,0x77,0x63,0x63};
+static const uint8_t cmos_legal[32]={0x73,0x77,0x77,0x77,0x73,0x77,0x77,0x77,0x63,0x77,0x67,0x67,0x73,0x77,0x77,0x77,0x73,0x77,0x77,0x77,0x77,0x77,0x77,0x77,0x73,0x7f,0x67,0x6f,0x73,0x77,0x67,0x67};
+
 int cpu_step(cpu_state_t *cpu, cpu_read_fn rd, cpu_write_fn wr, void *ud) {
     cpu_state_t *c = cpu;
 
-    /* ---- Halted states ---- */
-    if (c->jammed) return 1;
+    /* RESET overrides every halt state, including STP/WAI/JAM. */
+    if (c->reset) {
+        cpu_reset(c,rd,ud);
+        return 7;
+    }
+    if (c->jammed) { c->stopped=true; c->cycles++; return 1; }
     if (c->stopped) { c->cycles++; return 1; }
+    c->unsupported=false;
+    if (c->nmi && !c->_nmi_prev) c->_nmi_pending=true;
+    c->_nmi_prev=c->nmi;
     if (c->waiting) {
-        if (c->irq || c->nmi) c->waiting = false;
+        if (c->irq || c->_nmi_pending) c->waiting=false;
         else { c->cycles++; return 1; }
     }
 
-    /* ---- NMI edge detection ---- */
-    if (c->nmi && !c->_nmi_prev) c->_nmi_pending = true;
-    c->_nmi_prev = c->nmi;
-
-    /* ---- Interrupt servicing ---- */
-    if (c->reset) {
-        c->reset = false;
-        cpu_reset(c, rd, ud);
-        return 7;
-    }
     if (c->_nmi_pending) {
         c->_nmi_pending = false;
         uint16_t vec = (c->type == CPU_65816 && !c->emulation) ? 0xFFEA : 0xFFFA;
         do_irq(c, rd, wr, ud, vec, false);
-        return 7;
+        int n = c->type==CPU_65816 && !c->emulation ? 8 : 7;
+        c->cycles += n; return n;
     }
     if (c->irq && !(c->P & FLAG_I)) {
         uint16_t vec = (c->type == CPU_65816 && !c->emulation) ? 0xFFEE : 0xFFFE;
         do_irq(c, rd, wr, ud, vec, false);
-        return 7;
+        int n = c->type==CPU_65816 && !c->emulation ? 8 : 7;
+        c->cycles += n; return n;
     }
 
     /* ---- Fetch ---- */
-    uint8_t op = rd(c->PC & 0xFFFFFF, ud);
-    c->PC = (c->PC + 1) & 0xFFFFFF;
+    uint8_t op = fetch8(c,rd,ud);
+    if(c->type==CPU_6502){
+        int extra=nmos_extra(c,op,rd,wr,ud);
+        if(extra){c->cycles+=extra;return extra;}
+        if(!(nmos_legal[op>>3]&(1u<<(op&7))) && op!=0xeb && !(op==0xdb&&c->stp_on_db))
+            return unsupported(c,op);
+    } else if(c->type==CPU_65C02) {
+        /* Rockwell/WDC bit instructions. */
+        if((op&15)==7 || (op&15)==15){
+            uint8_t zp=fetch8(c,rd,ud),v=rd(zp,ud),mask=1u<<((op>>4)&7);
+            int n=5;
+            if((op&15)==7){wr(zp,op&0x80?v|mask:v&~mask,ud);}
+            else {int8_t off=fetch8(c,rd,ud);n+=do_branch(c,!!(v&mask)==!!(op&0x80),off);}
+            c->cycles+=n;return n;
+        }
+        if(!(cmos_legal[op>>3]&(1u<<(op&7))) && op!=0xcb && op!=0xdb)
+            return unsupported(c,op);
+    }
     int cyc = 2; /* minimum */
+    int page_cycles = 0; /* separate from opcode's base cycle assignment */
 
-    /* ---- 65816 native mode — delegate to expanded handler ---- */
-    /* For now we handle native mode for the common instructions;
-     * emulation mode falls through to the 6502/65C02 handler below */
+    /* ---- 65816 accumulator and index widths ---- */
     bool m8 = true, x8 = true; /* 8-bit A/X/Y in emulation/6502 */
     if (c->type == CPU_65816 && !c->emulation) {
         m8 = (c->P & FLAG_M) != 0;
         x8 = (c->P & FLAG_X) != 0;
     }
 
+    if (c->type == CPU_65816) {
+        int handled=alu816(c,op,m8,x8,rd,wr,ud);
+        if (handled) { c->cycles+=handled; return handled; }
+    }
     /* ---- Main decode ---- */
     /* We use a large switch. Addressing mode reads are inlined.
      * For readability, macros capture common patterns. */
 
-#define IMM8   (rd(c->PC++ & 0xFFFFFF, ud))
-#define IMM16  (c->PC += 2, rd16(c, (c->PC - 2) & 0xFFFFFF, rd, ud))
+#define IMM8   fetch8(c,rd,ud)
+#define IMM16  fetch16(c,rd,ud)
 #define ZP     (uint16_t)(IMM8)
 #define ZPX    addr_zpx(c, IMM8)
 #define ZPY    addr_zpy(c, IMM8)
-#define ABS    (c->PC += 2, rd16(c, (c->PC - 2) & 0xFFFFFF, rd, ud))
-#define ABSX_r ({ uint16_t _b = ABS; uint16_t _ea; cyc += addr_absx(c, _b, &_ea); _ea; })
-#define ABSY_r ({ uint16_t _b = ABS; uint16_t _ea; cyc += addr_absy(c, _b, &_ea); _ea; })
-#define ABSX_w ({ uint16_t _b = ABS; uint16_t _ea; addr_absx(c, _b, &_ea); cyc++; _ea; })
-#define ABSY_w ({ uint16_t _b = ABS; uint16_t _ea; addr_absy(c, _b, &_ea); cyc++; _ea; })
+#define ABS    IMM16
+#define ABSX_r ({ uint16_t _b = ABS; uint16_t _ea; page_cycles += addr_absx(c, _b, &_ea); _ea; })
+#define ABSY_r ({ uint16_t _b = ABS; uint16_t _ea; page_cycles += addr_absy(c, _b, &_ea); _ea; })
+#define ABSX_w ({ uint16_t _b = ABS; uint16_t _ea; addr_absx(c, _b, &_ea); _ea; })
+#define ABSY_w ({ uint16_t _b = ABS; uint16_t _ea; addr_absy(c, _b, &_ea); _ea; })
 /* Zero-page indirect X: (ZP,X) */
 #define ZPIX   ({ uint8_t _zp = ZPX; rd16_bug(_zp, rd, ud); })
 /* Zero-page indirect Y: (ZP),Y */
 #define ZPIY_r ({ uint8_t _zp = IMM8; uint16_t _base = rd16_bug(_zp, rd, ud); \
-                  uint16_t _ea; cyc += addr_absy(c, _base, &_ea); _ea; })
+                  uint16_t _ea; page_cycles += addr_absy(c, _base, &_ea); _ea; })
 #define ZPIY_w ({ uint8_t _zp = IMM8; uint16_t _base = rd16_bug(_zp, rd, ud); \
-                  uint16_t _ea; addr_absy(c, _base, &_ea); cyc++; _ea; })
+                  uint16_t _ea; addr_absy(c, _base, &_ea); _ea; })
 /* 65C02: (ZP) — zero-page indirect, no index */
 #define ZPI    ({ uint8_t _zp = IMM8; rd16_bug(_zp, rd, ud); })
 
@@ -565,7 +828,10 @@ int cpu_step(cpu_state_t *cpu, cpu_read_fn rd, cpu_write_fn wr, void *ud) {
     case 0xF1: sbc8(c,rd(ZPIY_r,ud)); cyc=5; break;
     case 0xF2: if(c->type==CPU_6502){cyc=2;break;} sbc8(c,rd(ZPI,ud)); cyc=5; break;
     /* EB: undocumented SBC IMM on 6502 (same as E9) */
-    case 0xEB: if(c->type!=CPU_6502){cyc=2;break;} sbc8(c,IMM8); cyc=2; break;
+    case 0xEB:
+        if(c->type==CPU_65816){c->A=(uint16_t)((c->A<<8)|(c->A>>8));set_nz8(c,LO(c->A));cyc=3;}
+        else if(c->type==CPU_6502){sbc8(c,IMM8);cyc=2;} else return unsupported(c,op);
+        break;
 
     /* ------------------------------------------------------------------ */
     /* CMP */
@@ -681,13 +947,13 @@ int cpu_step(cpu_state_t *cpu, cpu_read_fn rd, cpu_write_fn wr, void *ud) {
 
     /* ------------------------------------------------------------------ */
     /* JMP */
-    case 0x4C: c->PC=(c->PC&0xFF0000)|ABS; cyc=3; break; /* JMP abs */
+    case 0x4C: c->PC=ABS; cyc=3; break; /* JMP abs */
     case 0x6C: { /* JMP (ind) — 6502 page wrap bug */
         uint16_t ptr=ABS;
-        c->PC = (c->PC&0xFF0000) | (c->type==CPU_6502 ? rd16_bug(ptr,rd,ud) : rd16(c,ptr,rd,ud));
+        c->PC = (c->type==CPU_6502 ? rd16_bug(ptr,rd,ud) : bank_word(ptr,rd,ud));
         cyc=5; } break;
     case 0x7C: if(c->type==CPU_6502){cyc=2;break;} /* JMP (abs,X) 65C02 */
-        { uint16_t ptr=(ABS+(c->X&0xFF))&0xFFFF; c->PC=(c->PC&0xFF0000)|rd16(c,ptr,rd,ud); cyc=6; } break;
+        { uint16_t ptr=(uint16_t)(ABS+c->X); c->PC=bank_word(((uint32_t)c->PBR<<16)|ptr,rd,ud); cyc=6; } break;
 
     /* JSR / RTS / RTI */
     case 0x20: { /* JSR abs */
@@ -696,7 +962,7 @@ int cpu_step(cpu_state_t *cpu, cpu_read_fn rd, cpu_write_fn wr, void *ud) {
             push16_816(c, (uint16_t)(c->PC-1), wr, ud);
         else
             push16(c, (uint16_t)(c->PC-1), wr, ud);
-        c->PC = (c->PC & 0xFF0000) | dst;
+        c->PC = dst;
         cyc = 6;
     } break;
     case 0x60: { /* RTS */
@@ -705,29 +971,57 @@ int cpu_step(cpu_state_t *cpu, cpu_read_fn rd, cpu_write_fn wr, void *ud) {
             dst = pop16_816(c, rd, ud);
         else
             dst = pop16(c, rd, ud);
-        c->PC = (c->PC & 0xFF0000) | ((dst + 1) & 0xFFFF);
+        c->PC = (uint16_t)(dst+1);
         cyc = 6;
     } break;
     case 0x40: { /* RTI */
         if (c->type == CPU_65816 && !c->emulation) {
             c->P   = pop8_816(c, rd, ud);
-            c->PC  = (c->PC & 0xFF0000) | pop16_816(c, rd, ud);
+            c->PC  = pop16_816(c, rd, ud);
             c->PBR = pop8_816(c, rd, ud);
         } else {
             c->P  = pop8(c, rd, ud) | FLAG_U;
-            c->PC = (c->PC & 0xFF0000) | pop16(c, rd, ud);
+            c->PC = pop16(c, rd, ud);
         }
-        cyc = 6;
+        cyc = (c->type==CPU_65816 && !c->emulation) ? 7 : 6;
     } break;
 
+    case 0xDC: { /* JML [abs] */
+        if (c->type != CPU_65816) break;
+        uint16_t ptr=ABS;
+        c->PC=bank_word(ptr,rd,ud);
+        c->PBR=rd((uint16_t)(ptr+2),ud); cyc=6;
+    } break;
+    case 0xFC: { /* JSR (abs,X) */
+        if (c->type != CPU_65816) break;
+        uint16_t ptr=(uint16_t)(ABS+c->X);
+        uint16_t dst=bank_word(((uint32_t)c->PBR<<16)|ptr,rd,ud);
+        if (c->emulation) push16(c,(uint16_t)(c->PC-1),wr,ud);
+        else push16_816(c,(uint16_t)(c->PC-1),wr,ud);
+        c->PC=dst; cyc=8;
+    } break;
     /* BRK */
     case 0x00: {
-        c->PC++; /* skip padding byte */
+        c->PC=(uint16_t)(c->PC+1); /* skip padding byte */
         uint16_t vec = (c->type==CPU_65816&&!c->emulation) ? 0xFFE6 : 0xFFFE;
         do_irq(c,rd,wr,ud,vec,true);
-        cyc=7;
+        cyc=(c->type==CPU_65816&&!c->emulation)?8:7;
     } break;
 
+    case 0x02: /* COP */
+        if(c->type!=CPU_65816) return unsupported(c,op);
+        (void)IMM8;
+        do_irq(c,rd,wr,ud,c->emulation?0xfff4:0xffe4,true);
+        cyc=c->emulation?7:8;break;
+    case 0x42: /* WDM signature byte */
+        if(c->type!=CPU_65816) return unsupported(c,op);
+        (void)IMM8;cyc=2;break;
+    case 0x62: { /* PER: push PC after operand plus signed displacement */
+        if(c->type!=CPU_65816) return unsupported(c,op);
+        int16_t off=(int16_t)IMM16;
+        uint16_t target=(uint16_t)(c->PC+off);
+        push16_816(c,target,wr,ud);cyc=6;
+    } break;
     /* NOP */
     case 0xEA: cyc=2; break;
 
@@ -888,9 +1182,9 @@ int cpu_step(cpu_state_t *cpu, cpu_read_fn rd, cpu_write_fn wr, void *ud) {
     case 0xD4: {
         if (c->type != CPU_65816) { cyc=6; break; }
         uint8_t dp = IMM8;
-        uint16_t addr = rd16_bug((uint16_t)(c->D + dp), rd, ud);
+        uint16_t addr = bank_word((uint16_t)(c->D + dp), rd, ud);
         push16_816(c, addr, wr, ud);
-        cyc = 6;
+        cyc = 6 + ((c->D & 255) != 0);
     } break;
 
     /* MVN ($54) — Block Move Negative (forward, incrementing) */
@@ -987,9 +1281,7 @@ int cpu_step(cpu_state_t *cpu, cpu_read_fn rd, cpu_write_fn wr, void *ud) {
     } break;
 
         default:
-        /* Unknown/unimplemented — treat as 1-byte NOP */
-        cyc = 2;
-        break;
+        return unsupported(c,op);
     }
 
 #undef IMM8
@@ -1007,7 +1299,17 @@ int cpu_step(cpu_state_t *cpu, cpu_read_fn rd, cpu_write_fn wr, void *ud) {
 #undef ZPIY_w
 #undef ZPI
 
-    (void)m8; (void)x8; /* suppress unused warnings until 65816 native added */
+    if (c->type==CPU_65816) {
+        if (c->emulation) { c->P |= FLAG_M|FLAG_X; c->SP=0x100|(c->SP&0xff); }
+        if (c->P & FLAG_X) { c->X &= 0xff; c->Y &= 0xff; }
+    }
+    c->PC = (uint16_t)c->PC;
+    if (c->type==CPU_65C02 && (c->P&FLAG_D) &&
+        ((op&0xe0)==0x60 || (op&0xe0)==0xe0) &&
+        ((op&0x1f)==1 || (op&0x1f)==5 || (op&0x1f)==9 || (op&0x1f)==13 ||
+         (op&0x1f)==17 || (op&0x1f)==18 || (op&0x1f)==21 ||
+         (op&0x1f)==25 || (op&0x1f)==29)) cyc++;
+    cyc += page_cycles;
     c->cycles += cyc;
     return cyc;
 }
@@ -1029,150 +1331,18 @@ void cpu_flags_str(uint8_t P, cpu_type_t type, bool emulation, char *out) {
 /* ---------------------------------------------------------------------------
  * cpu_disasm — minimal disassembler
  * ------------------------------------------------------------------------- */
-typedef struct {
-    uint8_t     op;
-    const char *mn;
-    const char *mode; /* imm zp zpx zpy abs absx absy (zpx) (zp)y (zp) imp acc rel */
-} dis_entry_t;
+#include "../core/opcode_disasm.h"
 
-static const dis_entry_t DIS_TABLE[] = {
-    {0x00,"BRK","imp"},{0x01,"ORA","(zpx)"},{0x05,"ORA","zp"},{0x06,"ASL","zp"},
-    {0x08,"PHP","imp"},{0x09,"ORA","imm"},{0x0A,"ASL","acc"},{0x0D,"ORA","abs"},
-    {0x0E,"ASL","abs"},{0x10,"BPL","rel"},{0x11,"ORA","(zp)y"},{0x15,"ORA","zpx"},
-    {0x16,"ASL","zpx"},{0x18,"CLC","imp"},{0x19,"ORA","absy"},{0x1D,"ORA","absx"},
-    {0x1E,"ASL","absx"},{0x20,"JSR","abs"},{0x21,"AND","(zpx)"},{0x24,"BIT","zp"},
-    {0x25,"AND","zp"},{0x26,"ROL","zp"},{0x28,"PLP","imp"},{0x29,"AND","imm"},
-    {0x2A,"ROL","acc"},{0x2C,"BIT","abs"},{0x2D,"AND","abs"},{0x2E,"ROL","abs"},
-    {0x30,"BMI","rel"},{0x31,"AND","(zp)y"},{0x35,"AND","zpx"},{0x36,"ROL","zpx"},
-    {0x38,"SEC","imp"},{0x39,"AND","absy"},{0x3D,"AND","absx"},{0x3E,"ROL","absx"},
-    {0x40,"RTI","imp"},{0x41,"EOR","(zpx)"},{0x45,"EOR","zp"},{0x46,"LSR","zp"},
-    {0x48,"PHA","imp"},{0x49,"EOR","imm"},{0x4A,"LSR","acc"},{0x4C,"JMP","abs"},
-    {0x4D,"EOR","abs"},{0x4E,"LSR","abs"},{0x50,"BVC","rel"},{0x51,"EOR","(zp)y"},
-    {0x55,"EOR","zpx"},{0x56,"LSR","zpx"},{0x58,"CLI","imp"},{0x59,"EOR","absy"},
-    {0x5D,"EOR","absx"},{0x5E,"LSR","absx"},{0x60,"RTS","imp"},{0x61,"ADC","(zpx)"},
-    {0x65,"ADC","zp"},{0x66,"ROR","zp"},{0x68,"PLA","imp"},{0x69,"ADC","imm"},
-    {0x6A,"ROR","acc"},{0x6C,"JMP","(abs)"},{0x6D,"ADC","abs"},{0x6E,"ROR","abs"},
-    {0x70,"BVS","rel"},{0x71,"ADC","(zp)y"},{0x75,"ADC","zpx"},{0x76,"ROR","zpx"},
-    {0x78,"SEI","imp"},{0x79,"ADC","absy"},{0x7D,"ADC","absx"},{0x7E,"ROR","absx"},
-    {0x81,"STA","(zpx)"},{0x84,"STY","zp"},{0x85,"STA","zp"},{0x86,"STX","zp"},
-    {0x88,"DEY","imp"},{0x8A,"TXA","imp"},{0x8C,"STY","abs"},{0x8D,"STA","abs"},
-    {0x8E,"STX","abs"},{0x90,"BCC","rel"},{0x91,"STA","(zp)y"},{0x94,"STY","zpx"},
-    {0x95,"STA","zpx"},{0x96,"STX","zpy"},{0x98,"TYA","imp"},{0x99,"STA","absy"},
-    {0x9A,"TXS","imp"},{0x9D,"STA","absx"},{0xA0,"LDY","imm"},{0xA1,"LDA","(zpx)"},
-    {0xA2,"LDX","imm"},{0xA4,"LDY","zp"},{0xA5,"LDA","zp"},{0xA6,"LDX","zp"},
-    {0xA8,"TAY","imp"},{0xA9,"LDA","imm"},{0xAA,"TAX","imp"},{0xAC,"LDY","abs"},
-    {0xAD,"LDA","abs"},{0xAE,"LDX","abs"},{0xB0,"BCS","rel"},{0xB1,"LDA","(zp)y"},
-    {0xB4,"LDY","zpx"},{0xB5,"LDA","zpx"},{0xB6,"LDX","zpy"},{0xB8,"CLV","imp"},
-    {0xB9,"LDA","absy"},{0xBA,"TSX","imp"},{0xBC,"LDY","absx"},{0xBD,"LDA","absx"},
-    {0xBE,"LDX","absy"},{0xC0,"CPY","imm"},{0xC1,"CMP","(zpx)"},{0xC4,"CPY","zp"},
-    {0xC5,"CMP","zp"},{0xC6,"DEC","zp"},{0xC8,"INY","imp"},{0xC9,"CMP","imm"},
-    {0xCA,"DEX","imp"},{0xCC,"CPY","abs"},{0xCD,"CMP","abs"},{0xCE,"DEC","abs"},
-    {0xD0,"BNE","rel"},{0xD1,"CMP","(zp)y"},{0xD5,"CMP","zpx"},{0xD6,"DEC","zpx"},
-    {0xD8,"CLD","imp"},{0xD9,"CMP","absy"},{0xDD,"CMP","absx"},{0xDE,"DEC","absx"},
-    {0xE0,"CPX","imm"},{0xE1,"SBC","(zpx)"},{0xE4,"CPX","zp"},{0xE5,"SBC","zp"},
-    {0xE6,"INC","zp"},{0xE8,"INX","imp"},{0xE9,"SBC","imm"},{0xEA,"NOP","imp"},
-    {0xEC,"CPX","abs"},{0xED,"SBC","abs"},{0xEE,"INC","abs"},{0xF0,"BEQ","rel"},
-    {0xF1,"SBC","(zp)y"},{0xF5,"SBC","zpx"},{0xF6,"INC","zpx"},{0xF8,"SED","imp"},
-    {0xF9,"SBC","absy"},{0xFD,"SBC","absx"},{0xFE,"INC","absx"},
-    /* 65C02 extras */
-    {0x04,"TSB","zp"},{0x0C,"TSB","abs"},{0x12,"ORA","(zp)"},{0x14,"TRB","zp"},
-    {0x1A,"INC","acc"},{0x1C,"TRB","abs"},{0x32,"AND","(zp)"},{0x34,"BIT","zpx"},
-    {0x3A,"DEC","acc"},{0x3C,"BIT","absx"},{0x52,"EOR","(zp)"},{0x5A,"PHY","imp"},
-    {0x64,"STZ","zp"},{0x72,"ADC","(zp)"},{0x74,"STZ","zpx"},{0x7A,"PLY","imp"},
-    {0x7C,"JMP","(absx)"},{0x80,"BRA","rel"},{0x89,"BIT","imm"},{0x92,"STA","(zp)"},
-    {0x9C,"STZ","abs"},{0x9E,"STZ","absx"},{0xB2,"LDA","(zp)"},{0xD2,"CMP","(zp)"},
-    {0xDA,"PHX","imp"},{0xF2,"SBC","(zp)"},{0xFA,"PLX","imp"},
-    /* 65816 extras */
-    {0x02,"COP","imm"},{0x0B,"PHD","imp"},{0x1B,"TCS","imp"},{0x22,"JSL","long"},
-    {0x2B,"PLD","imp"},{0x3B,"TSC","imp"},{0x42,"WDM","imm"},{0x44,"MVP","blk"},
-    {0x48,"PHA","imp"},{0x4B,"PHK","imp"},{0x54,"MVN","blk"},{0x5B,"TCD","imp"},
-    {0x5C,"JML","long"},{0x62,"PER","rell"},{0x6B,"RTL","imp"},{0x7B,"TDC","imp"},
-    {0x82,"BRL","rell"},{0x83,"STA","srel"},{0x87,"STA","[zp]"},{0x8B,"PHB","imp"},
-    {0x8F,"STA","long"},{0x9B,"TXY","imp"},{0xAB,"PLB","imp"},{0xAF,"LDA","long"},
-    {0xBB,"TYX","imp"},{0xC2,"REP","imm"},{0xCB,"WAI","imp"},{0xD4,"PEI","(zp)"},
-    {0xDB,"STP","imp"},{0xDC,"JML","[abs]"},{0xE2,"SEP","imm"},{0xF4,"PEA","imm"},
-    {0xFB,"XCE","imp"},{0xFC,"JSR","(absx)"},
-    {0xFF,NULL,NULL} /* sentinel */
-};
-
+int cpu_disasm_ex(cpu_type_t type, uint32_t addr, uint8_t bank,
+                  cpu_read_fn rd, void *ud, char *buf, size_t buf_len,
+                  bool m8, bool x8, bool allow_undoc, bool stp_on_db) {
+    unsigned mask=type==CPU_65816 ? OP_CPU_65816 :
+                  type==CPU_65C02 ? OP_CPU_65C02 : OP_CPU_6502;
+    return opcode_disasm(mask,(uint16_t)addr,bank,rd,ud,buf,buf_len,
+                         m8,x8,allow_undoc,stp_on_db,'$');
+}
 int cpu_disasm(cpu_type_t type, uint32_t addr, uint8_t bank,
-               cpu_read_fn rd, void *ud,
-               char *buf, size_t buf_len,
+               cpu_read_fn rd, void *ud, char *buf, size_t buf_len,
                bool m8, bool x8) {
-    uint8_t op = rd(addr & 0xFFFF, ud);
-    uint8_t b1 = rd((addr+1) & 0xFFFF, ud);
-    uint8_t b2 = rd((addr+2) & 0xFFFF, ud);
-
-    /* Find in table */
-    const dis_entry_t *e = NULL;
-    for (int i = 0; DIS_TABLE[i].mn; i++) {
-        if (DIS_TABLE[i].op == op) { e = &DIS_TABLE[i]; break; }
-    }
-    const char *mn   = e ? e->mn   : "???";
-    const char *mode = e ? e->mode : "imp";
-    (void)bank;
-
-    int len = 1;
-    char operand[32] = "";
-
-    if      (strcmp(mode,"imp")==0 || strcmp(mode,"acc")==0) { len=1; }
-    else if (strcmp(mode,"imm")==0) {
-        /* For 65816, some instructions use 16-bit immediates */
-        bool wide = false;
-        if (type == CPU_65816) {
-            /* A-wide instructions: LDA ORA AND EOR ADC SBC CMP BIT */
-            static const uint8_t a_imm[] = {0x09,0x29,0x49,0x69,0x89,0xA9,0xC9,0xE9};
-            for (int _i=0; _i<8; _i++) if (op==a_imm[_i]) { wide=!m8; break; }
-            /* X-wide instructions: LDX LDY CPX CPY */
-            static const uint8_t x_imm[] = {0xA0,0xA2,0xC0,0xE0};
-            for (int _i=0; _i<4; _i++) if (op==x_imm[_i]) { wide=!x8; break; }
-        }
-        if (wide) { snprintf(operand,sizeof(operand),"#$%04X",WORD(b1,b2)); len=3; }
-        else      { snprintf(operand,sizeof(operand),"#$%02X",b1); len=2; }
-    }
-    else if (strcmp(mode,"zp")==0)     { snprintf(operand,sizeof(operand),"$%02X",b1); len=2; }
-    else if (strcmp(mode,"zpx")==0)    { snprintf(operand,sizeof(operand),"$%02X,X",b1); len=2; }
-    else if (strcmp(mode,"zpy")==0)    { snprintf(operand,sizeof(operand),"$%02X,Y",b1); len=2; }
-    else if (strcmp(mode,"abs")==0)    { snprintf(operand,sizeof(operand),"$%04X",WORD(b1,b2)); len=3; }
-    else if (strcmp(mode,"absx")==0)   { snprintf(operand,sizeof(operand),"$%04X,X",WORD(b1,b2)); len=3; }
-    else if (strcmp(mode,"absy")==0)   { snprintf(operand,sizeof(operand),"$%04X,Y",WORD(b1,b2)); len=3; }
-    else if (strcmp(mode,"(abs)")==0)  { snprintf(operand,sizeof(operand),"($%04X)",WORD(b1,b2)); len=3; }
-    else if (strcmp(mode,"(absx)")==0) { snprintf(operand,sizeof(operand),"($%04X,X)",WORD(b1,b2)); len=3; }
-    else if (strcmp(mode,"(zpx)")==0)  { snprintf(operand,sizeof(operand),"($%02X,X)",b1); len=2; }
-    else if (strcmp(mode,"(zp)y")==0)  { snprintf(operand,sizeof(operand),"($%02X),Y",b1); len=2; }
-    else if (strcmp(mode,"(zp)")==0)   { snprintf(operand,sizeof(operand),"($%02X)",b1); len=2; }
-    else if (strcmp(mode,"rel")==0) {
-        int16_t tgt = (int16_t)((addr+2) + (int8_t)b1);
-        snprintf(operand,sizeof(operand),"$%04X",(uint16_t)tgt); len=2;
-    }
-    /* 65816 modes */
-    else if (strcmp(mode,"long")==0) {
-        uint8_t b3 = rd((addr+3)&0xFFFF,ud);
-        snprintf(operand,sizeof(operand),"$%02X:%04X",b3,WORD(b1,b2)); len=4;
-    }
-    else if (strcmp(mode,"blk")==0) {
-        snprintf(operand,sizeof(operand),"$%02X,$%02X",b1,b2); len=3;
-    }
-    else if (strcmp(mode,"rell")==0) {
-        int32_t tgt = (int32_t)(addr+3) + (int16_t)WORD(b1,b2);
-        snprintf(operand,sizeof(operand),"$%04X",(uint16_t)tgt); len=3;
-    }
-    else if (strcmp(mode,"srel")==0) {
-        snprintf(operand,sizeof(operand),"$%02X,S",b1); len=2;
-    }
-    else if (strcmp(mode,"[zp]")==0) {
-        snprintf(operand,sizeof(operand),"[$%02X]",b1); len=2;
-    }
-    else if (strcmp(mode,"[abs]")==0) {
-        snprintf(operand,sizeof(operand),"[$%04X]",WORD(b1,b2)); len=3;
-    }
-    /* 65816: imm can be 16-bit for LDA/STA etc when M=0 or X=0 */
-    /* For now show as 8-bit imm; TODO: pass m8/x8 to disasm */
-
-    if (operand[0])
-        snprintf(buf, buf_len, "%s %s", mn, operand);
-    else
-        snprintf(buf, buf_len, "%s", mn);
-
-    return len;
+    return cpu_disasm_ex(type,addr,bank,rd,ud,buf,buf_len,m8,x8,false,false);
 }

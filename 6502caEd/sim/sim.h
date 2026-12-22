@@ -5,6 +5,7 @@
 #include "acia.h"
 #include <stdint.h>
 #include <stdbool.h>
+#include <stdatomic.h>
 #include <pthread.h>
 
 /* ---------------------------------------------------------------------------
@@ -25,7 +26,27 @@ typedef enum {
     SIM_SPEED_2HZ    = 11,
     SIM_SPEED_1HZ    = 12,
     SIM_SPEED_MAX    = 13,  /* uncapped — run as fast as host allows */
+    /* Append new modes to preserve all existing sim.cfg numeric values. */
+    SIM_SPEED_4MHZ   = 14,
+    SIM_SPEED_8MHZ   = 15,
+    SIM_SPEED_12MHZ  = 16,
+    SIM_SPEED_6MHZ   = 17,
+    SIM_SPEED_10MHZ  = 18,
+    SIM_SPEED_16MHZ  = 19,
+    SIM_SPEED_1KHZ   = 20,
+    SIM_SPEED_4KHZ   = 21,
+    SIM_SPEED_16KHZ  = 22,
+    SIM_SPEED_64KHZ  = 23,
+    SIM_SPEED_256KHZ = 24,
+    SIM_SPEED_4HZ    = 25,
+    SIM_SPEED_16HZ   = 26,
+    SIM_SPEED_64HZ   = 27,
+    SIM_SPEED_256HZ  = 28,
+    SIM_SPEED_COUNT  = 29,
 } sim_speed_t;
+
+/* Clock rate in Hz; zero means MAX. Invalid values fall back to 1 MHz. */
+long sim_speed_hz(sim_speed_t speed);
 
 /* ---------------------------------------------------------------------------
  * Simple I/O ports (single-address terminal in/out)
@@ -53,14 +74,14 @@ typedef struct {
 typedef struct {
     cpu_state_t  cpu;
     mem_t        mem;
-    sim_speed_t  speed;
+    _Atomic(sim_speed_t) speed;
     simio_cfg_t  simio;
 
     /* Run state */
-    volatile bool running;
-    volatile bool paused;
-    volatile bool do_step;   /* single-step request */
-    volatile bool do_reset;
+    atomic_bool running;
+    atomic_bool paused;
+    atomic_bool do_step;   /* single-step request */
+    atomic_bool do_reset;
 
     /* Terminal I/O */
     sim_ringbuf_t term_out;  /* CPU → terminal display */
@@ -70,7 +91,11 @@ typedef struct {
 #define SIM_MAX_BREAKPOINTS 32
     uint32_t breakpoints[SIM_MAX_BREAKPOINTS];
     int      n_breakpoints;
-    volatile bool hit_breakpoint;
+    atomic_bool hit_breakpoint;
+    bool address_breakpoint_stop; /* true only for an address breakpoint */
+    bool skip_breakpoint_once;    /* consumed before executing one instruction */
+    uint32_t breakpoint_stop_pc;
+    bool instruction_active;      /* state_lock protected, including RX wait */
 
     /* Peripherals — ticked per CPU cycle in sim thread */
     via_t        via[2];
@@ -112,6 +137,14 @@ typedef struct {
  * ------------------------------------------------------------------------- */
 bool sim_init(sim_t *s, cpu_type_t cpu_type, size_t mem_size);
 void sim_free(sim_t *s);
+/* Call while stopped or holding state_lock. */
+bool sim_bank_configure(sim_t *s, uint32_t window, uint32_t size, unsigned count);
+bool sim_bank_select(sim_t *s, unsigned bank);
+bool sim_bank_load_file(sim_t *s, unsigned bank, uint32_t address, const char *path);
+
+/* Recompute VIA1 | VIA2 | ACIA IRQ, ignoring disabled devices.
+ * Caller must hold state_lock or have stopped/not started the worker. */
+void sim_update_irq(sim_t *s);
 
 /* Start the emulator thread */
 bool sim_start(sim_t *s);
@@ -132,6 +165,14 @@ void sim_reset(sim_t *s);
 /* Breakpoints */
 void sim_add_breakpoint(sim_t *s, uint32_t addr);
 void sim_clear_breakpoints(sim_t *s);
+
+/* Install exact TX/RX addresses into a newly built memory map.
+ * Caller holds state_lock or has stopped the worker. */
+bool sim_map_console(sim_t *s, simio_cfg_t cfg);
+
+/* Pause at an instruction boundary, replace RAM and immutable ROM snapshot,
+ * reset CPU, keep paused. Other banks beyond image_size are preserved. */
+bool sim_reload_rom(sim_t *s, const uint8_t *image, size_t image_size);
 
 /* Terminal I/O — safe to call from any thread */
 int  sim_term_read (sim_t *s, char *buf, int max);   /* read output from CPU */

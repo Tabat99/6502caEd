@@ -37,8 +37,8 @@ typedef struct cpu_state {
     uint16_t SP;   /* Stack pointer (8-bit on 6502/65C02) */
     uint8_t  P;    /* Processor status */
 
-    /* Program counter — 16-bit on 6502/65C02, 24-bit on 65816 */
-    uint32_t PC;   /* bits 23:16 = PBR on 65816 */
+    /* Program counter offset — PBR separately selects the 65816 bank. */
+    uint32_t PC;   /* low 16 bits only */
 
     /* 65816 only */
     uint8_t  PBR;  /* Program bank register */
@@ -64,6 +64,9 @@ typedef struct cpu_state {
     /* Stopped / waiting */
     bool stopped;      /* STP instruction — halts CPU */
     bool stp_on_db;    /* treat $DB as STP even on 6502 */
+    bool halt_on_unsupported; /* stop at unknown opcode rather than misdecode */
+    bool unsupported;
+    uint8_t unsupported_opcode;
     bool waiting;  /* WAI instruction (65C02/65816) */
 
     /* JAM/KIL — illegal opcode on 6502 that halts the CPU */
@@ -83,6 +86,11 @@ typedef void    (*cpu_write_fn)(uint32_t addr, uint8_t val, void *ud);
  * Public API
  * ------------------------------------------------------------------------- */
 
+/* Full instruction-bus address (PC wraps within its program bank). */
+static inline uint32_t cpu_program_address(const cpu_state_t *c) {
+    return (c->PC & 0xffff) | (c->type == CPU_65816 ? ((uint32_t)c->PBR << 16) : 0);
+}
+
 /* Initialise cpu_state to power-on defaults for the given type */
 void cpu_init(cpu_state_t *cpu, cpu_type_t type);
 
@@ -95,11 +103,17 @@ void cpu_reset(cpu_state_t *cpu, cpu_read_fn rd, void *ud);
 
 /* Disassemble one instruction at addr into buf (max buf_len bytes).
  * Returns the number of instruction bytes consumed.
- * For 65816, bank is the program bank register value. */
+ * For 65816, bank is the program bank register value.
+ * Supply a non-destructive debugger read callback, never an MMIO bus read. */
 int cpu_disasm(cpu_type_t type, uint32_t addr, uint8_t bank,
                cpu_read_fn rd, void *ud,
                char *buf, size_t buf_len,
                bool m8, bool x8); /* 65816: accumulator/index width flags */
+
+/* Extended decoder with explicit undocumented-opcode and NMOS STP policy. */
+int cpu_disasm_ex(cpu_type_t type, uint32_t addr, uint8_t bank,
+                  cpu_read_fn rd, void *ud, char *buf, size_t buf_len,
+                  bool m8, bool x8, bool allow_undoc, bool stp_on_db);
 
 /* Human-readable status register string, e.g. "NV-BDIZC" */
 void cpu_flags_str(uint8_t P, cpu_type_t type, bool emulation, char *out);

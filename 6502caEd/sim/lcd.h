@@ -32,6 +32,8 @@
 /* HD44780 A00 CGROM — 5×8 pixel character bitmaps, indexed by char code.
  * Provided as extern array defined in lcd.c */
 extern const uint8_t lcd_cgrom[256][8];
+typedef enum { LCD_WARNING_NONE, LCD_WARNING_BUSY_WRITE,
+    LCD_WARNING_UNINITIALISED_DATA, LCD_WARNING_NIBBLE_CONTROL } lcd_warning_t;
 
 /* -------------------------------------------------------------------------
  * Timing constants (in nanoseconds, from HD44780 datasheet)
@@ -88,6 +90,11 @@ typedef struct {
     /* Initialisation state — HD44780 requires specific init sequence */
     int      init_step;        /* 0=uninitialised, tracks function-set calls */
     bool     initialised;
+    /* Observational diagnostics; never change acceptance of bus transfers. */
+    lcd_warning_t warning;
+    uint64_t warning_sequence, warning_cycle;
+    uint64_t diagnostic_busy_until_cycles;
+    bool diagnostic_rs, diagnostic_rw;
 
     /* Blink state for cursor */
     uint64_t blink_cycle;
@@ -123,6 +130,8 @@ void lcd_tick(lcd_t *lcd);
  * from two calls.
  * busy_out: set to true if BF is set (LCD still processing previous command) */
 uint8_t lcd_strobe(lcd_t *lcd, bool rs, bool rw, uint8_t data, bool *busy_out);
+void lcd_clear_warning(lcd_t *lcd);
+const char *lcd_warning_message(lcd_warning_t warning);
 
 /* Read busy flag and address counter (RW=1, RS=0) without an E strobe.
  * Used for the VIA input pin simulation. */

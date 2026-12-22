@@ -810,701 +810,33 @@ typedef struct {
                      // listing only.
 } line_rec_t;
 
-typedef enum {
-  AM_NONE = 0,
-  AM_IMP,
-  AM_ACC,
-  AM_IMM,
-  AM_ZP,
-  AM_ZPX,
-  AM_ZPY,
-  AM_ABS,
-  AM_ABSX,
-  AM_ABSY,
-  AM_IND,  // (abs) or (zp) 65c02
-  AM_INDX, // (zp,X)
-  AM_INDY, // (zp),Y
-  AM_REL,
-  AM_ZPIND,   // (zp) 65c02, distinguished from AM_IND for JMP (abs)
-  AM_ABSINDX, // (abs,X) 65c02 JMP
-  AM_ZPREL,   // zp,rel (BBR/BBS)
-  AM_LONG,    // $AABBCC   24-bit absolute
-  AM_LONGX,   // $AABBCC,X 24-bit absolute indexed X
-  AM_SR,      // nn,S      stack-relative
-  AM_SRINY,   // (nn,S),Y  stack-relative indirect indexed Y
-  AM_INDL,    // [dp]      direct-page indirect long
-  AM_INDLY,   // [dp],Y    direct-page indirect long indexed Y
-  AM_ABSL,    // [abs]     absolute indirect long (JML)
-  AM_RELL,    // long relative (BRL)
-  AM_BLK,     // srcbank,dstbank  block move (MVN/MVP)
-} addrmode_t;
+#include "opcode_tables.h"
+#include "opcode_disasm.h"
 
-typedef struct {
-  const char *mn;
-  addrmode_t am;
-  uint8_t cpu_mask; // bit0=6502, bit1=65c02
-  uint8_t opcode;
-  uint8_t bytes;
-} op_t;
-
-#define CPU_6502 (1u << 0)
-#define CPU_65C02 (1u << 1)
-#define CPU_65816 (1u << 2)
-
-// Note: This table includes official 6502 instructions and the standard
-// WDC/Rockwell 65C02 additions. It does NOT include undocumented/illegal
-// opcodes.
-static const op_t g_ops[] = {
-    // ADC
-    {"ADC", AM_IMM, CPU_6502 | CPU_65C02, 0x69, 2},
-    {"ADC", AM_ZP, CPU_6502 | CPU_65C02, 0x65, 2},
-    {"ADC", AM_ZPX, CPU_6502 | CPU_65C02, 0x75, 2},
-    {"ADC", AM_ABS, CPU_6502 | CPU_65C02, 0x6D, 3},
-    {"ADC", AM_ABSX, CPU_6502 | CPU_65C02, 0x7D, 3},
-    {"ADC", AM_ABSY, CPU_6502 | CPU_65C02, 0x79, 3},
-    {"ADC", AM_INDX, CPU_6502 | CPU_65C02, 0x61, 2},
-    {"ADC", AM_INDY, CPU_6502 | CPU_65C02, 0x71, 2},
-    {"ADC", AM_ZPIND, CPU_65C02, 0x72, 2},
-
-    // AND
-    {"AND", AM_IMM, CPU_6502 | CPU_65C02, 0x29, 2},
-    {"AND", AM_ZP, CPU_6502 | CPU_65C02, 0x25, 2},
-    {"AND", AM_ZPX, CPU_6502 | CPU_65C02, 0x35, 2},
-    {"AND", AM_ABS, CPU_6502 | CPU_65C02, 0x2D, 3},
-    {"AND", AM_ABSX, CPU_6502 | CPU_65C02, 0x3D, 3},
-    {"AND", AM_ABSY, CPU_6502 | CPU_65C02, 0x39, 3},
-    {"AND", AM_INDX, CPU_6502 | CPU_65C02, 0x21, 2},
-    {"AND", AM_INDY, CPU_6502 | CPU_65C02, 0x31, 2},
-    {"AND", AM_ZPIND, CPU_65C02, 0x32, 2},
-
-    // ASL
-    {"ASL", AM_ACC, CPU_6502 | CPU_65C02, 0x0A, 1},
-    {"ASL", AM_ZP, CPU_6502 | CPU_65C02, 0x06, 2},
-    {"ASL", AM_ZPX, CPU_6502 | CPU_65C02, 0x16, 2},
-    {"ASL", AM_ABS, CPU_6502 | CPU_65C02, 0x0E, 3},
-    {"ASL", AM_ABSX, CPU_6502 | CPU_65C02, 0x1E, 3},
-
-    // Branches
-    {"BCC", AM_REL, CPU_6502 | CPU_65C02, 0x90, 2},
-    {"BCS", AM_REL, CPU_6502 | CPU_65C02, 0xB0, 2},
-    {"BEQ", AM_REL, CPU_6502 | CPU_65C02, 0xF0, 2},
-    {"BMI", AM_REL, CPU_6502 | CPU_65C02, 0x30, 2},
-    {"BNE", AM_REL, CPU_6502 | CPU_65C02, 0xD0, 2},
-    {"BPL", AM_REL, CPU_6502 | CPU_65C02, 0x10, 2},
-    {"BVC", AM_REL, CPU_6502 | CPU_65C02, 0x50, 2},
-    {"BVS", AM_REL, CPU_6502 | CPU_65C02, 0x70, 2},
-    {"BRA", AM_REL, CPU_65C02, 0x80, 2},
-
-    // BIT
-    {"BIT", AM_ZP, CPU_6502 | CPU_65C02, 0x24, 2},
-    {"BIT", AM_ABS, CPU_6502 | CPU_65C02, 0x2C, 3},
-    {"BIT", AM_IMM, CPU_65C02, 0x89, 2},
-    {"BIT", AM_ZPX, CPU_65C02, 0x34, 2},
-    {"BIT", AM_ABSX, CPU_65C02, 0x3C, 3},
-
-    // BRK/RTI/RTS
-    {"BRK", AM_IMP, CPU_6502 | CPU_65C02, 0x00, 1},
-    {"RTI", AM_IMP, CPU_6502 | CPU_65C02, 0x40, 1},
-    {"RTS", AM_IMP, CPU_6502 | CPU_65C02, 0x60, 1},
-
-    // CLC/CLD/CLI/CLV
-    {"CLC", AM_IMP, CPU_6502 | CPU_65C02, 0x18, 1},
-    {"CLD", AM_IMP, CPU_6502 | CPU_65C02, 0xD8, 1},
-    {"CLI", AM_IMP, CPU_6502 | CPU_65C02, 0x58, 1},
-    {"CLV", AM_IMP, CPU_6502 | CPU_65C02, 0xB8, 1},
-
-    // CMP
-    {"CMP", AM_IMM, CPU_6502 | CPU_65C02, 0xC9, 2},
-    {"CMP", AM_ZP, CPU_6502 | CPU_65C02, 0xC5, 2},
-    {"CMP", AM_ZPX, CPU_6502 | CPU_65C02, 0xD5, 2},
-    {"CMP", AM_ABS, CPU_6502 | CPU_65C02, 0xCD, 3},
-    {"CMP", AM_ABSX, CPU_6502 | CPU_65C02, 0xDD, 3},
-    {"CMP", AM_ABSY, CPU_6502 | CPU_65C02, 0xD9, 3},
-    {"CMP", AM_INDX, CPU_6502 | CPU_65C02, 0xC1, 2},
-    {"CMP", AM_INDY, CPU_6502 | CPU_65C02, 0xD1, 2},
-    {"CMP", AM_ZPIND, CPU_65C02, 0xD2, 2},
-
-    // CPX/CPY
-    {"CPX", AM_IMM, CPU_6502 | CPU_65C02, 0xE0, 2},
-    {"CPX", AM_ZP, CPU_6502 | CPU_65C02, 0xE4, 2},
-    {"CPX", AM_ABS, CPU_6502 | CPU_65C02, 0xEC, 3},
-    {"CPY", AM_IMM, CPU_6502 | CPU_65C02, 0xC0, 2},
-    {"CPY", AM_ZP, CPU_6502 | CPU_65C02, 0xC4, 2},
-    {"CPY", AM_ABS, CPU_6502 | CPU_65C02, 0xCC, 3},
-
-    // DEC/INC (incl 65c02 acc)
-    {"DEC", AM_ZP, CPU_6502 | CPU_65C02, 0xC6, 2},
-    {"DEC", AM_ZPX, CPU_6502 | CPU_65C02, 0xD6, 2},
-    {"DEC", AM_ABS, CPU_6502 | CPU_65C02, 0xCE, 3},
-    {"DEC", AM_ABSX, CPU_6502 | CPU_65C02, 0xDE, 3},
-    {"DEC", AM_ACC, CPU_65C02, 0x3A, 1},
-    {"INC", AM_ZP, CPU_6502 | CPU_65C02, 0xE6, 2},
-    {"INC", AM_ZPX, CPU_6502 | CPU_65C02, 0xF6, 2},
-    {"INC", AM_ABS, CPU_6502 | CPU_65C02, 0xEE, 3},
-    {"INC", AM_ABSX, CPU_6502 | CPU_65C02, 0xFE, 3},
-    {"INC", AM_ACC, CPU_65C02, 0x1A, 1},
-
-    // DEX/DEY/INX/INY
-    {"DEX", AM_IMP, CPU_6502 | CPU_65C02, 0xCA, 1},
-    {"DEY", AM_IMP, CPU_6502 | CPU_65C02, 0x88, 1},
-    {"INX", AM_IMP, CPU_6502 | CPU_65C02, 0xE8, 1},
-    {"INY", AM_IMP, CPU_6502 | CPU_65C02, 0xC8, 1},
-
-    // EOR
-    {"EOR", AM_IMM, CPU_6502 | CPU_65C02, 0x49, 2},
-    {"EOR", AM_ZP, CPU_6502 | CPU_65C02, 0x45, 2},
-    {"EOR", AM_ZPX, CPU_6502 | CPU_65C02, 0x55, 2},
-    {"EOR", AM_ABS, CPU_6502 | CPU_65C02, 0x4D, 3},
-    {"EOR", AM_ABSX, CPU_6502 | CPU_65C02, 0x5D, 3},
-    {"EOR", AM_ABSY, CPU_6502 | CPU_65C02, 0x59, 3},
-    {"EOR", AM_INDX, CPU_6502 | CPU_65C02, 0x41, 2},
-    {"EOR", AM_INDY, CPU_6502 | CPU_65C02, 0x51, 2},
-    {"EOR", AM_ZPIND, CPU_65C02, 0x52, 2},
-
-    // JMP/JSR
-    {"JMP", AM_ABS, CPU_6502 | CPU_65C02, 0x4C, 3},
-    {"JMP", AM_IND, CPU_6502 | CPU_65C02, 0x6C, 3},
-    {"JMP", AM_ABSINDX, CPU_65C02, 0x7C, 3},
-    {"JSR", AM_ABS, CPU_6502 | CPU_65C02, 0x20, 3},
-
-    // LDA
-    {"LDA", AM_IMM, CPU_6502 | CPU_65C02, 0xA9, 2},
-    {"LDA", AM_ZP, CPU_6502 | CPU_65C02, 0xA5, 2},
-    {"LDA", AM_ZPX, CPU_6502 | CPU_65C02, 0xB5, 2},
-    {"LDA", AM_ABS, CPU_6502 | CPU_65C02, 0xAD, 3},
-    {"LDA", AM_ABSX, CPU_6502 | CPU_65C02, 0xBD, 3},
-    {"LDA", AM_ABSY, CPU_6502 | CPU_65C02, 0xB9, 3},
-    {"LDA", AM_INDX, CPU_6502 | CPU_65C02, 0xA1, 2},
-    {"LDA", AM_INDY, CPU_6502 | CPU_65C02, 0xB1, 2},
-    {"LDA", AM_ZPIND, CPU_65C02, 0xB2, 2},
-
-    // LDX
-    {"LDX", AM_IMM, CPU_6502 | CPU_65C02, 0xA2, 2},
-    {"LDX", AM_ZP, CPU_6502 | CPU_65C02, 0xA6, 2},
-    {"LDX", AM_ZPY, CPU_6502 | CPU_65C02, 0xB6, 2},
-    {"LDX", AM_ABS, CPU_6502 | CPU_65C02, 0xAE, 3},
-    {"LDX", AM_ABSY, CPU_6502 | CPU_65C02, 0xBE, 3},
-
-    // LDY
-    {"LDY", AM_IMM, CPU_6502 | CPU_65C02, 0xA0, 2},
-    {"LDY", AM_ZP, CPU_6502 | CPU_65C02, 0xA4, 2},
-    {"LDY", AM_ZPX, CPU_6502 | CPU_65C02, 0xB4, 2},
-    {"LDY", AM_ABS, CPU_6502 | CPU_65C02, 0xAC, 3},
-    {"LDY", AM_ABSX, CPU_6502 | CPU_65C02, 0xBC, 3},
-
-    // LSR
-    {"LSR", AM_ACC, CPU_6502 | CPU_65C02, 0x4A, 1},
-    {"LSR", AM_ZP, CPU_6502 | CPU_65C02, 0x46, 2},
-    {"LSR", AM_ZPX, CPU_6502 | CPU_65C02, 0x56, 2},
-    {"LSR", AM_ABS, CPU_6502 | CPU_65C02, 0x4E, 3},
-    {"LSR", AM_ABSX, CPU_6502 | CPU_65C02, 0x5E, 3},
-
-    // NOP
-    {"NOP", AM_IMP, CPU_6502 | CPU_65C02, 0xEA, 1},
-
-    // ORA
-    {"ORA", AM_IMM, CPU_6502 | CPU_65C02, 0x09, 2},
-    {"ORA", AM_ZP, CPU_6502 | CPU_65C02, 0x05, 2},
-    {"ORA", AM_ZPX, CPU_6502 | CPU_65C02, 0x15, 2},
-    {"ORA", AM_ABS, CPU_6502 | CPU_65C02, 0x0D, 3},
-    {"ORA", AM_ABSX, CPU_6502 | CPU_65C02, 0x1D, 3},
-    {"ORA", AM_ABSY, CPU_6502 | CPU_65C02, 0x19, 3},
-    {"ORA", AM_INDX, CPU_6502 | CPU_65C02, 0x01, 2},
-    {"ORA", AM_INDY, CPU_6502 | CPU_65C02, 0x11, 2},
-    {"ORA", AM_ZPIND, CPU_65C02, 0x12, 2},
-
-    // PHA/PHP/PLA/PLP
-    {"PHA", AM_IMP, CPU_6502 | CPU_65C02, 0x48, 1},
-    {"PHP", AM_IMP, CPU_6502 | CPU_65C02, 0x08, 1},
-    {"PLA", AM_IMP, CPU_6502 | CPU_65C02, 0x68, 1},
-    {"PLP", AM_IMP, CPU_6502 | CPU_65C02, 0x28, 1},
-    {"PHX", AM_IMP, CPU_65C02, 0xDA, 1},
-    {"PLX", AM_IMP, CPU_65C02, 0xFA, 1},
-    {"PHY", AM_IMP, CPU_65C02, 0x5A, 1},
-    {"PLY", AM_IMP, CPU_65C02, 0x7A, 1},
-
-    // ROL
-    {"ROL", AM_ACC, CPU_6502 | CPU_65C02, 0x2A, 1},
-    {"ROL", AM_ZP, CPU_6502 | CPU_65C02, 0x26, 2},
-    {"ROL", AM_ZPX, CPU_6502 | CPU_65C02, 0x36, 2},
-    {"ROL", AM_ABS, CPU_6502 | CPU_65C02, 0x2E, 3},
-    {"ROL", AM_ABSX, CPU_6502 | CPU_65C02, 0x3E, 3},
-
-    // ROR
-    {"ROR", AM_ACC, CPU_6502 | CPU_65C02, 0x6A, 1},
-    {"ROR", AM_ZP, CPU_6502 | CPU_65C02, 0x66, 2},
-    {"ROR", AM_ZPX, CPU_6502 | CPU_65C02, 0x76, 2},
-    {"ROR", AM_ABS, CPU_6502 | CPU_65C02, 0x6E, 3},
-    {"ROR", AM_ABSX, CPU_6502 | CPU_65C02, 0x7E, 3},
-
-    // SBC
-    {"SBC", AM_IMM, CPU_6502 | CPU_65C02, 0xE9, 2},
-    {"SBC", AM_ZP, CPU_6502 | CPU_65C02, 0xE5, 2},
-    {"SBC", AM_ZPX, CPU_6502 | CPU_65C02, 0xF5, 2},
-    {"SBC", AM_ABS, CPU_6502 | CPU_65C02, 0xED, 3},
-    {"SBC", AM_ABSX, CPU_6502 | CPU_65C02, 0xFD, 3},
-    {"SBC", AM_ABSY, CPU_6502 | CPU_65C02, 0xF9, 3},
-    {"SBC", AM_INDX, CPU_6502 | CPU_65C02, 0xE1, 2},
-    {"SBC", AM_INDY, CPU_6502 | CPU_65C02, 0xF1, 2},
-    {"SBC", AM_ZPIND, CPU_65C02, 0xF2, 2},
-
-    // SEC/SED/SEI
-    {"SEC", AM_IMP, CPU_6502 | CPU_65C02, 0x38, 1},
-    {"SED", AM_IMP, CPU_6502 | CPU_65C02, 0xF8, 1},
-    {"SEI", AM_IMP, CPU_6502 | CPU_65C02, 0x78, 1},
-
-    // STA
-    {"STA", AM_ZP, CPU_6502 | CPU_65C02, 0x85, 2},
-    {"STA", AM_ZPX, CPU_6502 | CPU_65C02, 0x95, 2},
-    {"STA", AM_ABS, CPU_6502 | CPU_65C02, 0x8D, 3},
-    {"STA", AM_ABSX, CPU_6502 | CPU_65C02, 0x9D, 3},
-    {"STA", AM_ABSY, CPU_6502 | CPU_65C02, 0x99, 3},
-    {"STA", AM_INDX, CPU_6502 | CPU_65C02, 0x81, 2},
-    {"STA", AM_INDY, CPU_6502 | CPU_65C02, 0x91, 2},
-    {"STA", AM_ZPIND, CPU_65C02, 0x92, 2},
-
-    // STX
-    {"STX", AM_ZP, CPU_6502 | CPU_65C02, 0x86, 2},
-    {"STX", AM_ZPY, CPU_6502 | CPU_65C02, 0x96, 2},
-    {"STX", AM_ABS, CPU_6502 | CPU_65C02, 0x8E, 3},
-
-    // STY
-    {"STY", AM_ZP, CPU_6502 | CPU_65C02, 0x84, 2},
-    {"STY", AM_ZPX, CPU_6502 | CPU_65C02, 0x94, 2},
-    {"STY", AM_ABS, CPU_6502 | CPU_65C02, 0x8C, 3},
-
-    // Transfers
-    {"TAX", AM_IMP, CPU_6502 | CPU_65C02, 0xAA, 1},
-    {"TAY", AM_IMP, CPU_6502 | CPU_65C02, 0xA8, 1},
-    {"TSX", AM_IMP, CPU_6502 | CPU_65C02, 0xBA, 1},
-    {"TXA", AM_IMP, CPU_6502 | CPU_65C02, 0x8A, 1},
-    {"TXS", AM_IMP, CPU_6502 | CPU_65C02, 0x9A, 1},
-    {"TYA", AM_IMP, CPU_6502 | CPU_65C02, 0x98, 1},
-
-    // STZ
-    {"STZ", AM_ZP, CPU_65C02, 0x64, 2},
-    {"STZ", AM_ZPX, CPU_65C02, 0x74, 2},
-    {"STZ", AM_ABS, CPU_65C02, 0x9C, 3},
-    {"STZ", AM_ABSX, CPU_65C02, 0x9E, 3},
-
-    // TRB/TSB
-    {"TSB", AM_ZP, CPU_65C02, 0x04, 2},
-    {"TSB", AM_ABS, CPU_65C02, 0x0C, 3},
-    {"TRB", AM_ZP, CPU_65C02, 0x14, 2},
-    {"TRB", AM_ABS, CPU_65C02, 0x1C, 3},
-
-    // WAI/STP
-    {"WAI", AM_IMP, CPU_65C02, 0xCB, 1},
-    {"STP", AM_IMP, CPU_65C02, 0xDB, 1},
-
-    /* ── 65816 opcodes ───────────────────────────────────────────────────── */
-    {"ADC", AM_LONG, CPU_65816, 0x6F, 4},
-    {"ADC", AM_LONGX, CPU_65816, 0x7F, 4},
-    {"ADC", AM_SR, CPU_65816, 0x63, 2},
-    {"ADC", AM_SRINY, CPU_65816, 0x73, 2},
-    {"ADC", AM_INDL, CPU_65816, 0x67, 2},
-    {"ADC", AM_INDLY, CPU_65816, 0x77, 2},
-    {"AND", AM_LONG, CPU_65816, 0x2F, 4},
-    {"AND", AM_LONGX, CPU_65816, 0x3F, 4},
-    {"AND", AM_SR, CPU_65816, 0x23, 2},
-    {"AND", AM_SRINY, CPU_65816, 0x33, 2},
-    {"AND", AM_INDL, CPU_65816, 0x27, 2},
-    {"AND", AM_INDLY, CPU_65816, 0x37, 2},
-    {"CMP", AM_LONG, CPU_65816, 0xCF, 4},
-    {"CMP", AM_LONGX, CPU_65816, 0xDF, 4},
-    {"CMP", AM_SR, CPU_65816, 0xC3, 2},
-    {"CMP", AM_SRINY, CPU_65816, 0xD3, 2},
-    {"CMP", AM_INDL, CPU_65816, 0xC7, 2},
-    {"CMP", AM_INDLY, CPU_65816, 0xD7, 2},
-    {"EOR", AM_LONG, CPU_65816, 0x4F, 4},
-    {"EOR", AM_LONGX, CPU_65816, 0x5F, 4},
-    {"EOR", AM_SR, CPU_65816, 0x43, 2},
-    {"EOR", AM_SRINY, CPU_65816, 0x53, 2},
-    {"EOR", AM_INDL, CPU_65816, 0x47, 2},
-    {"EOR", AM_INDLY, CPU_65816, 0x57, 2},
-    {"LDA", AM_LONG, CPU_65816, 0xAF, 4},
-    {"LDA", AM_LONGX, CPU_65816, 0xBF, 4},
-    {"LDA", AM_SR, CPU_65816, 0xA3, 2},
-    {"LDA", AM_SRINY, CPU_65816, 0xB3, 2},
-    {"LDA", AM_INDL, CPU_65816, 0xA7, 2},
-    {"LDA", AM_INDLY, CPU_65816, 0xB7, 2},
-    {"ORA", AM_LONG, CPU_65816, 0x0F, 4},
-    {"ORA", AM_LONGX, CPU_65816, 0x1F, 4},
-    {"ORA", AM_SR, CPU_65816, 0x03, 2},
-    {"ORA", AM_SRINY, CPU_65816, 0x13, 2},
-    {"ORA", AM_INDL, CPU_65816, 0x07, 2},
-    {"ORA", AM_INDLY, CPU_65816, 0x17, 2},
-    {"SBC", AM_LONG, CPU_65816, 0xEF, 4},
-    {"SBC", AM_LONGX, CPU_65816, 0xFF, 4},
-    {"SBC", AM_SR, CPU_65816, 0xE3, 2},
-    {"SBC", AM_SRINY, CPU_65816, 0xF3, 2},
-    {"SBC", AM_INDL, CPU_65816, 0xE7, 2},
-    {"SBC", AM_INDLY, CPU_65816, 0xF7, 2},
-    {"STA", AM_LONG, CPU_65816, 0x8F, 4},
-    {"STA", AM_LONGX, CPU_65816, 0x9F, 4},
-    {"STA", AM_SR, CPU_65816, 0x83, 2},
-    {"STA", AM_SRINY, CPU_65816, 0x93, 2},
-    {"STA", AM_INDL, CPU_65816, 0x87, 2},
-    {"STA", AM_INDLY, CPU_65816, 0x97, 2},
-    {"JML", AM_LONG, CPU_65816, 0x5C, 4},
-    {"JML", AM_ABSL, CPU_65816, 0xDC, 3},
-    {"JSL", AM_LONG, CPU_65816, 0x22, 4},
-    {"RTL", AM_IMP, CPU_65816, 0x6B, 1},
-    {"BRL", AM_RELL, CPU_65816, 0x82, 3},
-    {"MVN", AM_BLK, CPU_65816, 0x54, 3},
-    {"MVP", AM_BLK, CPU_65816, 0x44, 3},
-    {"PEA", AM_ABS, CPU_65816, 0xF4, 3},
-    {"PEI", AM_ZPIND, CPU_65816, 0xD4, 2},
-    {"PER", AM_RELL, CPU_65816, 0x62, 3},
-    {"PHB", AM_IMP, CPU_65816, 0x8B, 1},
-    {"PLB", AM_IMP, CPU_65816, 0xAB, 1},
-    {"PHD", AM_IMP, CPU_65816, 0x0B, 1},
-    {"PLD", AM_IMP, CPU_65816, 0x2B, 1},
-    {"PHK", AM_IMP, CPU_65816, 0x4B, 1},
-    {"REP", AM_IMM, CPU_65816, 0xC2, 2},
-    {"SEP", AM_IMM, CPU_65816, 0xE2, 2},
-    {"TCD", AM_IMP, CPU_65816, 0x5B, 1},
-    {"TDC", AM_IMP, CPU_65816, 0x7B, 1},
-    {"TCS", AM_IMP, CPU_65816, 0x1B, 1},
-    {"TSC", AM_IMP, CPU_65816, 0x3B, 1},
-    {"TXY", AM_IMP, CPU_65816, 0x9B, 1},
-    {"TYX", AM_IMP, CPU_65816, 0xBB, 1},
-    {"XBA", AM_IMP, CPU_65816, 0xEB, 1},
-    {"XCE", AM_IMP, CPU_65816, 0xFB, 1},
-    {"WDM", AM_IMM, CPU_65816, 0x42, 2},
-};
-
-/* ------------------------- Disassembly helper (GUI) -------------------------
- */
-
-static const op_t *g_op_by_opcode_6502[256];
-static bool g_op_by_opcode_6502_inited = false;
-
-static const op_t *g_op_by_opcode_65c02[256];
-static bool g_op_by_opcode_65c02_inited = false;
-
-/* Populate the 6502 disassembly lookup table (opcode -> mnemonic + mode).
- * Called once on first use, protected by a static initialised flag. */
-static void disasm_init_6502(void) {
-  if (g_op_by_opcode_6502_inited)
-    return;
-  g_op_by_opcode_6502_inited = true;
-  for (int i = 0; i < 256; i++)
-    g_op_by_opcode_6502[i] = NULL;
-  for (const op_t *op = g_ops; op && op->mn; op++) {
-    /* Only include instructions available on a plain 6502. */
-    if ((op->cpu_mask & CPU_6502) == 0)
-      continue;
-    g_op_by_opcode_6502[op->opcode] = op;
-  }
+static uint8_t disasm_memory_read(uint32_t address, void *ud) {
+  return ((const uint8_t *)ud)[(uint16_t)address];
 }
 
-/* Populate the 65C02 disassembly lookup table, extending the 6502 table
- * with additional opcodes and addressing modes. */
-static void disasm_init_65c02(void) {
-  if (g_op_by_opcode_65c02_inited)
-    return;
-  g_op_by_opcode_65c02_inited = true;
-  for (int i = 0; i < 256; i++)
-    g_op_by_opcode_65c02[i] = NULL;
-  for (int i = 0; i < (int)(sizeof(g_ops) / sizeof(g_ops[0])); i++) {
-    const op_t *op = &g_ops[i];
-    if (!(op->cpu_mask & CPU_65C02))
-      continue;
-    g_op_by_opcode_65c02[op->opcode] = op;
-  }
+int asm_disasm_6502_ex(const uint8_t *mem, uint16_t pc, char *out,
+                       size_t out_sz, bool allow_undoc) {
+  if (!mem || !out || !out_sz) return 1;
+  return opcode_disasm(OP_CPU_6502, pc, 0, disasm_memory_read, (void *)mem,
+                       out, out_sz, true, true, allow_undoc, false, '&');
 }
-
-/* Format the operand of a disassembled instruction into out.
- * in:  mem — 64KB memory image, pc — address of the instruction,
- *      op  — opcode descriptor (mnemonic, addressing mode, size)
- * ret: instruction length in bytes */
-static int disasm_fmt_operand(const uint8_t *mem, uint16_t pc, const op_t *op,
-                              char *out, size_t out_sz) {
-  if (!out || out_sz == 0)
-    return 0;
-  out[0] = 0;
-  const uint8_t b1 = mem[(uint16_t)(pc + 1)];
-  const uint8_t b2 = mem[(uint16_t)(pc + 2)];
-  const uint16_t w = (uint16_t)(b1 | ((uint16_t)b2 << 8));
-
-  switch (op->am) {
-  case AM_IMP:
-    return 0;
-  case AM_ACC:
-    return snprintf(out, out_sz, "A");
-  case AM_IMM:
-    return snprintf(out, out_sz, "#&%02X", b1);
-  case AM_ZP:
-    return snprintf(out, out_sz, "&%02X", b1);
-  case AM_ZPX:
-    return snprintf(out, out_sz, "&%02X,X", b1);
-  case AM_ZPY:
-    return snprintf(out, out_sz, "&%02X,Y", b1);
-  case AM_ABS:
-    return snprintf(out, out_sz, "&%04X", w);
-  case AM_ABSX:
-    return snprintf(out, out_sz, "&%04X,X", w);
-  case AM_ABSY:
-    return snprintf(out, out_sz, "&%04X,Y", w);
-  case AM_IND:
-    return snprintf(out, out_sz, "(&%04X)", w);
-  case AM_INDX:
-    return snprintf(out, out_sz, "(&%02X,X)", b1);
-  case AM_INDY:
-    return snprintf(out, out_sz, "(&%02X),Y", b1);
-  case AM_ZPIND:
-    return snprintf(out, out_sz, "(&%02X)", b1);
-  case AM_ABSINDX:
-    return snprintf(out, out_sz, "(&%04X,X)", w);
-  case AM_REL: {
-    const int8_t off = (int8_t)b1;
-    const uint16_t tgt = (uint16_t)(pc + 2 + (int)off);
-    return snprintf(out, out_sz, "&%04X", tgt);
-  }
-  case AM_ZPREL: {
-    const int8_t off = (int8_t)b2;
-    const uint16_t tgt = (uint16_t)(pc + 3 + (int)off);
-    return snprintf(out, out_sz, "&%02X,&%04X", b1, tgt);
-  }
-  }
-
-  return 0;
-}
-
-/* Disassemble a single 6502 instruction at mem[pc].
- * Formats the result as "MNEMONIC operand" into out[0..out_sz).
- * Unknown opcodes are formatted as ".byte &XX".
- * in:  mem — 64KB memory image
- *      pc  — program counter (address of the instruction)
- * out: out[0..out_sz) — formatted string
- * ret: instruction length in bytes (1..3) */
 int asm_disasm_6502(const uint8_t *mem, uint16_t pc, char *out, size_t out_sz) {
-  if (!mem || !out || out_sz == 0)
-    return 1;
-  disasm_init_6502();
-  const uint8_t opcode = mem[pc];
-  const op_t *op = g_op_by_opcode_6502[opcode];
-  if (!op || !op->mn) {
-    snprintf(out, out_sz, ".byte &%02X", opcode);
-    return 1;
-  }
-
-  char oper[64];
-  oper[0] = 0;
-  disasm_fmt_operand(mem, pc, op, oper, sizeof(oper));
-  if (oper[0]) {
-    snprintf(out, out_sz, "%s %s", op->mn, oper);
-  } else {
-    snprintf(out, out_sz, "%s", op->mn);
-  }
-
-  int len = (int)op->bytes;
-  if (len < 1)
-    len = 1;
-  return len;
+  return asm_disasm_6502_ex(mem, pc, out, out_sz, false);
 }
-
-/* Disassemble a single 65C02 instruction.  Same contract as asm_disasm_6502.
- * Includes all 65C02 additions (STZ, TRB, TSB, BRA, etc.). */
-int asm_disasm_65c02(const uint8_t *mem, uint16_t pc, char *out,
-                     size_t out_sz) {
-  if (!mem || !out || out_sz == 0)
-    return 1;
-  disasm_init_65c02();
-  const uint8_t opcode = mem[pc];
-  const op_t *op = g_op_by_opcode_65c02[opcode];
-  if (!op || !op->mn) {
-    snprintf(out, out_sz, ".byte &%02X", opcode);
-    return 1;
-  }
-
-  char oper[64];
-  oper[0] = 0;
-  disasm_fmt_operand(mem, pc, op, oper, sizeof(oper));
-  if (oper[0]) {
-    snprintf(out, out_sz, "%s %s", op->mn, oper);
-  } else {
-    snprintf(out, out_sz, "%s", op->mn);
-  }
-
-  int len = (int)op->bytes;
-  if (len < 1)
-    len = 1;
-  return len;
+int asm_disasm_65c02(const uint8_t *mem, uint16_t pc, char *out, size_t out_sz) {
+  if (!mem || !out || !out_sz) return 1;
+  return opcode_disasm(OP_CPU_65C02, pc, 0, disasm_memory_read, (void *)mem,
+                       out, out_sz, true, true, false, false, '&');
 }
-
-/* ── 65816 disassembler ─────────────────────────────────────────────────────
- */
-
-static const op_t *g_op_by_opcode_65816[256];
-static bool g_op_by_opcode_65816_inited = false;
-
-static void disasm_init_65816(void) {
-  if (g_op_by_opcode_65816_inited)
-    return;
-  g_op_by_opcode_65816_inited = true;
-  disasm_init_65c02();
-  for (int i = 0; i < 256; i++)
-    g_op_by_opcode_65816[i] = g_op_by_opcode_65c02[i];
-  for (size_t i = 0; i < sizeof(g_ops) / sizeof(g_ops[0]); i++) {
-    const op_t *op = &g_ops[i];
-    if (op->cpu_mask & CPU_65816)
-      g_op_by_opcode_65816[op->opcode] = op;
-  }
+int asm_disasm_65816(const uint8_t *mem, uint16_t pc, char *out, size_t out_sz) {
+  if (!mem || !out || !out_sz) return 1;
+  /* Static memory viewer has no runtime M/X flags; retain 8-bit defaults. */
+  return opcode_disasm(OP_CPU_65816, pc, 0, disasm_memory_read, (void *)mem,
+                       out, out_sz, true, true, false, false, '&');
 }
-
-/* Disassemble a single 65816 instruction.  Same contract as asm_disasm_6502.
- * Includes 24-bit addressing, stack-relative modes, block-move, etc.
- * Note: register width (M/X flags) is not tracked; immediates may be
- * shown at 8-bit width even in 16-bit mode. */
-int asm_disasm_65816(const uint8_t *mem, uint16_t pc, char *out,
-                     size_t out_sz) {
-  if (!mem || !out || out_sz == 0)
-    return 1;
-  disasm_init_65816();
-  const uint8_t opcode = mem[pc];
-  const op_t *op = g_op_by_opcode_65816[opcode];
-  if (!op || !op->mn) {
-    snprintf(out, out_sz, ".byte &%02X", opcode);
-    return 1;
-  }
-  char oper[80];
-  oper[0] = 0;
-  int len = (int)op->bytes;
-  switch (op->am) {
-  case AM_LONG:
-    if (len >= 4)
-      snprintf(
-          oper, sizeof(oper), "$%02X%04X", mem[(pc + 3) & 0xFFFF],
-          (unsigned)(mem[(pc + 1) & 0xFFFF] | (mem[(pc + 2) & 0xFFFF] << 8)));
-    break;
-  case AM_LONGX:
-    if (len >= 4)
-      snprintf(
-          oper, sizeof(oper), "$%02X%04X,X", mem[(pc + 3) & 0xFFFF],
-          (unsigned)(mem[(pc + 1) & 0xFFFF] | (mem[(pc + 2) & 0xFFFF] << 8)));
-    break;
-  case AM_SR:
-    if (len >= 2)
-      snprintf(oper, sizeof(oper), "$%02X,S", mem[(pc + 1) & 0xFFFF]);
-    break;
-  case AM_SRINY:
-    if (len >= 2)
-      snprintf(oper, sizeof(oper), "($%02X,S),Y", mem[(pc + 1) & 0xFFFF]);
-    break;
-  case AM_INDL:
-    if (len >= 2)
-      snprintf(oper, sizeof(oper), "[$%02X]", mem[(pc + 1) & 0xFFFF]);
-    break;
-  case AM_INDLY:
-    if (len >= 2)
-      snprintf(oper, sizeof(oper), "[$%02X],Y", mem[(pc + 1) & 0xFFFF]);
-    break;
-  case AM_ABSL:
-    if (len >= 3)
-      snprintf(
-          oper, sizeof(oper), "[$%04X]",
-          (unsigned)(mem[(pc + 1) & 0xFFFF] | (mem[(pc + 2) & 0xFFFF] << 8)));
-    break;
-  case AM_RELL:
-    if (len >= 3) {
-      int16_t rel =
-          (int16_t)(mem[(pc + 1) & 0xFFFF] | (mem[(pc + 2) & 0xFFFF] << 8));
-      uint16_t target = (uint16_t)((int)pc + 3 + rel);
-      snprintf(oper, sizeof(oper), "$%04X", (unsigned)target);
-    }
-    break;
-  case AM_BLK:
-    if (len >= 3)
-      snprintf(oper, sizeof(oper), "$%02X,$%02X", mem[(pc + 2) & 0xFFFF],
-               mem[(pc + 1) & 0xFFFF]);
-    break;
-  default:
-    disasm_fmt_operand(mem, pc, op, oper, sizeof(oper));
-    break;
-  }
-  if (oper[0])
-    snprintf(out, out_sz, "%s %s", op->mn, oper);
-  else
-    snprintf(out, out_sz, "%s", op->mn);
-  if (len < 1)
-    len = 1;
-  return len;
-}
-
-// Undocumented/illegal NMOS 6502 opcodes (common set).
-// Enabled only when settings->allow_undoc is true and CPU is 6502.
-static const op_t g_ops_undoc[] = {
-    // LAX (load A and X)
-    {"LAX", AM_IMM, CPU_6502, 0xAB, 2},
-    {"LAX", AM_ZP, CPU_6502, 0xA7, 2},
-    {"LAX", AM_ZPY, CPU_6502, 0xB7, 2},
-    {"LAX", AM_ABS, CPU_6502, 0xAF, 3},
-    {"LAX", AM_ABSY, CPU_6502, 0xBF, 3},
-    {"LAX", AM_INDX, CPU_6502, 0xA3, 2},
-    {"LAX", AM_INDY, CPU_6502, 0xB3, 2},
-
-    // SAX (store A & X)
-    {"SAX", AM_ZP, CPU_6502, 0x87, 2},
-    {"SAX", AM_ZPY, CPU_6502, 0x97, 2},
-    {"SAX", AM_ABS, CPU_6502, 0x8F, 3},
-    {"SAX", AM_INDX, CPU_6502, 0x83, 2},
-
-    // SLO (ASL then ORA)
-    {"SLO", AM_ZP, CPU_6502, 0x07, 2},
-    {"SLO", AM_ZPX, CPU_6502, 0x17, 2},
-    {"SLO", AM_ABS, CPU_6502, 0x0F, 3},
-    {"SLO", AM_ABSX, CPU_6502, 0x1F, 3},
-    {"SLO", AM_ABSY, CPU_6502, 0x1B, 3},
-    {"SLO", AM_INDX, CPU_6502, 0x03, 2},
-    {"SLO", AM_INDY, CPU_6502, 0x13, 2},
-
-    // RLA (ROL then AND)
-    {"RLA", AM_ZP, CPU_6502, 0x27, 2},
-    {"RLA", AM_ZPX, CPU_6502, 0x37, 2},
-    {"RLA", AM_ABS, CPU_6502, 0x2F, 3},
-    {"RLA", AM_ABSX, CPU_6502, 0x3F, 3},
-    {"RLA", AM_ABSY, CPU_6502, 0x3B, 3},
-    {"RLA", AM_INDX, CPU_6502, 0x23, 2},
-    {"RLA", AM_INDY, CPU_6502, 0x33, 2},
-
-    // SRE (LSR then EOR)
-    {"SRE", AM_ZP, CPU_6502, 0x47, 2},
-    {"SRE", AM_ZPX, CPU_6502, 0x57, 2},
-    {"SRE", AM_ABS, CPU_6502, 0x4F, 3},
-    {"SRE", AM_ABSX, CPU_6502, 0x5F, 3},
-    {"SRE", AM_ABSY, CPU_6502, 0x5B, 3},
-    {"SRE", AM_INDX, CPU_6502, 0x43, 2},
-    {"SRE", AM_INDY, CPU_6502, 0x53, 2},
-
-    // RRA (ROR then ADC)
-    {"RRA", AM_ZP, CPU_6502, 0x67, 2},
-    {"RRA", AM_ZPX, CPU_6502, 0x77, 2},
-    {"RRA", AM_ABS, CPU_6502, 0x6F, 3},
-    {"RRA", AM_ABSX, CPU_6502, 0x7F, 3},
-    {"RRA", AM_ABSY, CPU_6502, 0x7B, 3},
-    {"RRA", AM_INDX, CPU_6502, 0x63, 2},
-    {"RRA", AM_INDY, CPU_6502, 0x73, 2},
-
-    // DCP (DEC then CMP)
-    {"DCP", AM_ZP, CPU_6502, 0xC7, 2},
-    {"DCP", AM_ZPX, CPU_6502, 0xD7, 2},
-    {"DCP", AM_ABS, CPU_6502, 0xCF, 3},
-    {"DCP", AM_ABSX, CPU_6502, 0xDF, 3},
-    {"DCP", AM_ABSY, CPU_6502, 0xDB, 3},
-    {"DCP", AM_INDX, CPU_6502, 0xC3, 2},
-    {"DCP", AM_INDY, CPU_6502, 0xD3, 2},
-
-    // ISC/ISB (INC then SBC) - we use ISC mnemonic internally
-    {"ISC", AM_ZP, CPU_6502, 0xE7, 2},
-    {"ISC", AM_ZPX, CPU_6502, 0xF7, 2},
-    {"ISC", AM_ABS, CPU_6502, 0xEF, 3},
-    {"ISC", AM_ABSX, CPU_6502, 0xFF, 3},
-    {"ISC", AM_ABSY, CPU_6502, 0xFB, 3},
-    {"ISC", AM_INDX, CPU_6502, 0xE3, 2},
-    {"ISC", AM_INDY, CPU_6502, 0xF3, 2},
-};
 
 /* Return true if tok matches a known mnemonic in the opcode table.
  * Performs a linear scan over g_ops (and g_ops_undoc if allow_undoc).
@@ -1547,9 +879,13 @@ static const op_t *op_find(sv_t mnem, addrmode_t am, asm_cpu_t cpu,
                            bool allow_undoc) {
   char up[8];
   sv_to_upper3(mnem, up);
-  uint8_t mask = (cpu == ASM_CPU_65816)   ? (CPU_65816 | CPU_65C02 | CPU_6502)
-                 : (cpu == ASM_CPU_65C02) ? (CPU_65C02 | CPU_6502)
-                                          : CPU_6502;
+  if (cpu == ASM_CPU_65816 && strlen(up) == 4 &&
+      (!strncmp(up,"RMB",3) || !strncmp(up,"SMB",3) ||
+       !strncmp(up,"BBR",3) || !strncmp(up,"BBS",3)))
+    return NULL;
+  uint8_t mask = (cpu == ASM_CPU_65816)   ? (OP_CPU_65816 | OP_CPU_65C02 | OP_CPU_6502)
+                 : (cpu == ASM_CPU_65C02) ? (OP_CPU_65C02 | OP_CPU_6502)
+                                          : OP_CPU_6502;
   for (size_t i = 0; i < sizeof(g_ops) / sizeof(g_ops[0]); i++) {
     const op_t *op = &g_ops[i];
     if (op->am != am)
@@ -1740,6 +1076,16 @@ static bool parse_operand_pattern(const char *file, unsigned line_no,
     diag_addf(diags, DIAG_ERROR, file, line_no, op_col, (unsigned)operand.len,
               "unexpected text after indirect long operand");
     return false;
+  }
+
+  // RMB/SMB have a zero-page-only operand (including forward symbols).
+  char bit_mn[8];
+  sv_to_upper3(mnem, bit_mn);
+  if (strlen(bit_mn) == 4 && bit_mn[3] >= '0' && bit_mn[3] <= '7' &&
+      (!strncmp(bit_mn, "RMB", 3) || !strncmp(bit_mn, "SMB", 3))) {
+    out->am = AM_ZP;
+    out->expr = operand;
+    return true;
   }
 
   // Immediate: starts with '#'
@@ -2001,10 +1347,12 @@ static bool parse_operand_pattern(const char *file, unsigned line_no,
   {
     char mn_blk[8] = {0};
     sv_to_upper3(mnem, mn_blk);
-    if (strcmp(mn_blk, "MVN") == 0 || strcmp(mn_blk, "MVP") == 0) {
+    bool bit_branch = strlen(mn_blk) == 4 && mn_blk[3] >= '0' && mn_blk[3] <= '7' &&
+                      (!strncmp(mn_blk, "BBR", 3) || !strncmp(mn_blk, "BBS", 3));
+    if (bit_branch || strcmp(mn_blk, "MVN") == 0 || strcmp(mn_blk, "MVP") == 0) {
       sv_t right = {comma + 1, (size_t)(e - (comma + 1))};
       right = sv_trim(right);
-      out->am = AM_BLK;
+      out->am = bit_branch ? AM_ZPREL : AM_BLK;
       out->expr = left;
       out->expr_blk = right;
       return true;
@@ -2859,7 +2207,16 @@ static void ow_note(uint16_t addr, uint8_t oldv, uint8_t newv,
  * Records the write in written[] and tracks min/max written addresses.
  * Emits an overwrite warning if the address was already written. */
 static void emit_u8(uint8_t *mem, uint8_t *written, uint16_t *minw,
-                    uint16_t *maxw, uint16_t addr, uint8_t v) {
+                    uint16_t *maxw, uint32_t addr, uint8_t v) {
+  if (addr > 0xffff) {
+    const line_rec_t *r = g_guard_cur_index < g_guard_line_count ?
+                          &g_guard_lines[g_guard_cur_index] : NULL;
+    if (!diags_has_errors(g_guard_diags))
+      diag_addf(g_guard_diags, DIAG_ERROR, r && r->file ? r->file : g_guard_file,
+                r ? r->line_no : 1, r ? r->op_col : 1, 1,
+                "assembly output crosses $FFFF; use an explicit .org");
+    return;
+  }
   if (g_ow_owner && g_ow_firstval) {
     uint16_t oi = g_ow_owner[addr];
     if (oi != 0xFFFF) {
@@ -2892,22 +2249,22 @@ static void emit_u8(uint8_t *mem, uint8_t *written, uint16_t *minw,
 
 /* Emit a 16-bit little-endian word to the memory image, advancing PC by 2. */
 static void emit_le16(uint8_t *mem, uint8_t *written, uint16_t *minw,
-                      uint16_t *maxw, uint16_t addr, uint16_t v) {
+                      uint16_t *maxw, uint32_t addr, uint16_t v) {
   emit_u8(mem, written, minw, maxw, addr, (uint8_t)(v & 0xFF));
-  emit_u8(mem, written, minw, maxw, (uint16_t)(addr + 1),
+  emit_u8(mem, written, minw, maxw, (addr + 1),
           (uint8_t)((v >> 8) & 0xFF));
 }
 
 /* Emit a 32-bit little-endian doubleword to the memory image, advancing PC
  * by 4. */
 static void emit_le32(uint8_t *mem, uint8_t *written, uint16_t *minw,
-                      uint16_t *maxw, uint16_t addr, uint32_t v) {
+                      uint16_t *maxw, uint32_t addr, uint32_t v) {
   emit_u8(mem, written, minw, maxw, addr, (uint8_t)(v & 0xFF));
-  emit_u8(mem, written, minw, maxw, (uint16_t)(addr + 1),
+  emit_u8(mem, written, minw, maxw, (addr + 1),
           (uint8_t)((v >> 8) & 0xFF));
-  emit_u8(mem, written, minw, maxw, (uint16_t)(addr + 2),
+  emit_u8(mem, written, minw, maxw, (addr + 2),
           (uint8_t)((v >> 16) & 0xFF));
-  emit_u8(mem, written, minw, maxw, (uint16_t)(addr + 3),
+  emit_u8(mem, written, minw, maxw, (addr + 3),
           (uint8_t)((v >> 24) & 0xFF));
 }
 
@@ -3659,7 +3016,7 @@ bool asm_assemble(const char *file, const char *text,
         : (settings && settings->cpu == ASM_CPU_65C02) ? 6503
                                                        : 6502;
     (void)symtab_put(&syms, sv_from_cstr("cpu"), cpu_sym);
-    uint16_t pc = 0;
+    uint32_t pc = 0;
 
     // rebuild anonymous label table for this iteration
     anon_count = 0;
@@ -3878,12 +3235,12 @@ bool asm_assemble(const char *file, const char *text,
                   len = (long)vl.num;
                 expr_val_free(&vl);
               } else {
-                len = fsz - off;
+                len = off < 0 || off > fsz ? 0 : fsz - off;
               }
               if (off < 0 || off > fsz)
                 off = 0;
-              if (len < 0 || off + len > fsz)
-                len = fsz - off;
+              if (len < 0 || len > fsz - off)
+                len = off < 0 || off > fsz ? 0 : fsz - off;
               pc += (uint16_t)len;
             }
           }
@@ -4140,7 +3497,7 @@ bool asm_assemble(const char *file, const char *text,
         addrmode_t am = pat.am;
 
         // Handle indirect X as JMP (abs,X) on 65c02
-        if (pat.is_ind_x && sv_ieq(r->mnem, "JMP")) {
+        if (pat.is_ind_x && (sv_ieq(r->mnem, "JMP") || sv_ieq(r->mnem, "JSR"))) {
           am = AM_ABSINDX;
         }
         // (expr) : JMP uses AM_IND (abs indirect), all others use AM_ZPIND
@@ -4188,9 +3545,9 @@ bool asm_assemble(const char *file, const char *text,
             uint8_t docmask = 0;
             bool has_undoc = false;
             mnem_collect_presence(r->mnem, &docmask, &has_undoc);
-            uint8_t sel = (settings->cpu == ASM_CPU_65816)   ? CPU_65816
-                          : (settings->cpu == ASM_CPU_65C02) ? CPU_65C02
-                                                             : CPU_6502;
+            uint8_t sel = (settings->cpu == ASM_CPU_65816)   ? OP_CPU_65816
+                          : (settings->cpu == ASM_CPU_65C02) ? OP_CPU_65C02
+                                                             : OP_CPU_6502;
 
             if (docmask & sel) {
               // Mnemonic exists on current CPU but addressing mode unsupported.
@@ -4228,15 +3585,15 @@ bool asm_assemble(const char *file, const char *text,
               }
             } else if (docmask) {
               // Mnemonic exists but not on this CPU — give a targeted hint.
-              if (settings->cpu != ASM_CPU_65816 && (docmask & CPU_65816) &&
-                  !(docmask & (CPU_6502 | CPU_65C02))) {
+              if (settings->cpu != ASM_CPU_65816 && (docmask & OP_CPU_65816) &&
+                  !(docmask & (OP_CPU_6502 | OP_CPU_65C02))) {
                 // Pure 65816-only instruction used on 6502/65C02
                 diag_addf(diags, DIAG_ERROR, curf, r->line_no, r->mnem_col,
                           (unsigned)r->mnem.len,
                           "instruction not available for selected CPU "
                           "(try --cpu 65816 or add .cpu 65816)");
               } else if (settings->cpu == ASM_CPU_6502 &&
-                         (docmask & CPU_65C02)) {
+                         (docmask & OP_CPU_65C02)) {
                 // 65C02 instruction used on 6502
                 diag_addf(diags, DIAG_ERROR, curf, r->line_no, r->mnem_col,
                           (unsigned)r->mnem.len,
@@ -4271,7 +3628,7 @@ bool asm_assemble(const char *file, const char *text,
           sv_to_upper3(r->mnem, mn_p1);
           bool always8 =
               (strcmp(mn_p1, "REP") == 0 || strcmp(mn_p1, "SEP") == 0 ||
-               strcmp(mn_p1, "WDM") == 0);
+               strcmp(mn_p1, "WDM") == 0 || strcmp(mn_p1, "COP") == 0);
           bool idx_m =
               (strcmp(mn_p1, "CPX") == 0 || strcmp(mn_p1, "CPY") == 0 ||
                strcmp(mn_p1, "LDX") == 0 || strcmp(mn_p1, "LDY") == 0);
@@ -4411,7 +3768,7 @@ bool asm_assemble(const char *file, const char *text,
         anon_here++;
       }
 
-      uint16_t pc_before = pc;
+      uint32_t pc_before = pc;
       r->pc = pc;
       r->emit_len = 0;
       r->opt_level = cur_opt;
@@ -4652,6 +4009,12 @@ bool asm_assemble(const char *file, const char *text,
           if (expr_eval(curf, r->line_no, cols2[0], items[0], &syms, anon_addrs,
                         anon_count, anon_here, false, &unr, &vc, diags,
                         proc_name, parent_label)) {
+            if (vc.kind != EXPR_VAL_NUM || vc.num < 0 || vc.num > 65535) {
+              diag_addf(diags, DIAG_ERROR, curf, r->line_no, cols2[0], 1,
+                        ".res count must be 0..65535");
+              expr_val_free(&vc);
+              continue;
+            }
             uint16_t count = (uint16_t)vc.num;
             uint8_t fill = 0x00;
             if (cnt2 >= 2 && items[1].len > 0) {
@@ -4716,16 +4079,22 @@ bool asm_assemble(const char *file, const char *text,
                 len = (long)vl.num;
               expr_val_free(&vl);
             } else {
-              len = fsz - off;
+              len = off < 0 || off > fsz ? 0 : fsz - off;
             }
             if (off < 0 || off > fsz)
               off = 0;
-            if (len < 0 || off + len > fsz)
-              len = fsz - off;
+            if (len < 0 || len > fsz - off)
+              len = off < 0 || off > fsz ? 0 : fsz - off;
             if (off > 0)
               fseek(ibf, off, SEEK_SET);
             else
               fseek(ibf, 0, SEEK_SET);
+            if (pc > 65536u || (uint64_t)len > 65536u - pc) {
+              diag_addf(diags, DIAG_ERROR, curf, r->line_no, r->op_col, 1,
+                        "binary import crosses $FFFF");
+              fclose(ibf);
+              continue;
+            }
             for (long bi = 0; bi < len; bi++) {
               int ch = fgetc(ibf);
               if (ch == EOF)
@@ -4785,7 +4154,7 @@ bool asm_assemble(const char *file, const char *text,
         }
 
         // Determine relax / special modes
-        if (pat.is_ind_x && sv_ieq(r->mnem, "JMP")) {
+        if (pat.is_ind_x && (sv_ieq(r->mnem, "JMP") || sv_ieq(r->mnem, "JSR"))) {
           am = AM_ABSINDX;
         } else if (pat.is_indirect) {
           // (expr) : for JMP it's AM_IND (abs), otherwise 65c02 uses (zp) mode.
@@ -4882,9 +4251,9 @@ bool asm_assemble(const char *file, const char *text,
             uint8_t docmask = 0;
             bool has_undoc = false;
             mnem_collect_presence(r->mnem, &docmask, &has_undoc);
-            uint8_t sel = (settings->cpu == ASM_CPU_65816)   ? CPU_65816
-                          : (settings->cpu == ASM_CPU_65C02) ? CPU_65C02
-                                                             : CPU_6502;
+            uint8_t sel = (settings->cpu == ASM_CPU_65816)   ? OP_CPU_65816
+                          : (settings->cpu == ASM_CPU_65C02) ? OP_CPU_65C02
+                                                             : OP_CPU_6502;
 
             if (docmask & sel) {
               // Mnemonic exists on current CPU but addressing mode unsupported.
@@ -4922,15 +4291,15 @@ bool asm_assemble(const char *file, const char *text,
               }
             } else if (docmask) {
               // Mnemonic exists but not on this CPU — give a targeted hint.
-              if (settings->cpu != ASM_CPU_65816 && (docmask & CPU_65816) &&
-                  !(docmask & (CPU_6502 | CPU_65C02))) {
+              if (settings->cpu != ASM_CPU_65816 && (docmask & OP_CPU_65816) &&
+                  !(docmask & (OP_CPU_6502 | OP_CPU_65C02))) {
                 // Pure 65816-only instruction used on 6502/65C02
                 diag_addf(diags, DIAG_ERROR, curf, r->line_no, r->mnem_col,
                           (unsigned)r->mnem.len,
                           "instruction not available for selected CPU "
                           "(try --cpu 65816 or add .cpu 65816)");
               } else if (settings->cpu == ASM_CPU_6502 &&
-                         (docmask & CPU_65C02)) {
+                         (docmask & OP_CPU_65C02)) {
                 // 65C02 instruction used on 6502
                 diag_addf(diags, DIAG_ERROR, curf, r->line_no, r->mnem_col,
                           (unsigned)r->mnem.len,
@@ -4967,7 +4336,7 @@ bool asm_assemble(const char *file, const char *text,
           sv_to_upper3(r->mnem, mn_p2);
           bool always8b =
               (strcmp(mn_p2, "REP") == 0 || strcmp(mn_p2, "SEP") == 0 ||
-               strcmp(mn_p2, "WDM") == 0);
+               strcmp(mn_p2, "WDM") == 0 || strcmp(mn_p2, "COP") == 0);
           bool idx_m2 =
               (strcmp(mn_p2, "CPX") == 0 || strcmp(mn_p2, "CPY") == 0 ||
                strcmp(mn_p2, "LDX") == 0 || strcmp(mn_p2, "LDY") == 0);
@@ -4985,6 +4354,33 @@ bool asm_assemble(const char *file, const char *text,
         emit_u8(mem_out, written_out, min_written, max_written, pc, op->opcode);
         if (op->bytes == 1) {
           pc += 1;
+        } else if (am == AM_ZPREL) {
+          expr_val_t zp = {0}, dst = {0};
+          bool unr = false;
+          bool z_ok = expr_eval(curf, r->line_no, r->op_col, pat.expr, &syms,
+                               anon_addrs, anon_count, anon_here, false, &unr,
+                               &zp, diags, proc_name, parent_label);
+          bool d_ok = expr_eval(curf, r->line_no, r->op_col, pat.expr_blk, &syms,
+                               anon_addrs, anon_count, anon_here, false, &unr,
+                               &dst, diags, proc_name, parent_label);
+          if (z_ok && d_ok) {
+            if (zp.kind != EXPR_VAL_NUM || zp.num < 0 || zp.num > 255 ||
+                dst.kind != EXPR_VAL_NUM || !in_u16(dst.num)) {
+              diag_addf(diags, DIAG_ERROR, curf, r->line_no, r->op_col,
+                        (unsigned)r->operand.len, "bit branch requires zero-page address and 16-bit target");
+            } else {
+              int rel = (int16_t)((uint16_t)dst.num - (pc + 3));
+              if (rel < -128 || rel > 127)
+                diag_addf(diags, DIAG_ERROR, curf, r->line_no, r->op_col,
+                          (unsigned)r->operand.len, "bit branch target out of range");
+              else {
+                emit_u8(mem_out, written_out, min_written, max_written, pc + 1, (uint8_t)zp.num);
+                emit_u8(mem_out, written_out, min_written, max_written, pc + 2, (uint8_t)rel);
+              }
+            }
+          }
+          expr_val_free(&zp); expr_val_free(&dst);
+          pc += 3;
         } else if (am == AM_BLK) {
           // MVN/MVP: opcode, dstbank, srcbank
           expr_val_t ev1 = {0}, ev2 = {0};
@@ -5004,9 +4400,9 @@ bool asm_assemble(const char *file, const char *text,
             v2 = ev2.num;
           expr_val_free(&ev2);
           emit_u8(mem_out, written_out, min_written, max_written,
-                  (uint16_t)(pc + 1), (uint8_t)(v2 & 0xFF));
+                  (pc + 1), (uint8_t)(v2 & 0xFF));
           emit_u8(mem_out, written_out, min_written, max_written,
-                  (uint16_t)(pc + 2), (uint8_t)(v1 & 0xFF));
+                  (pc + 2), (uint8_t)(v1 & 0xFF));
           pc += 3;
         } else if (op->bytes == 2) {
           // immediate or zp or (zp,x) etc
@@ -5032,12 +4428,12 @@ bool asm_assemble(const char *file, const char *text,
                               "word out of range (0..65535)");
                   } else {
                     emit_u8(mem_out, written_out, min_written, max_written,
-                            (uint16_t)(pc + 1), (uint8_t)(opv & 0xFF));
+                            (pc + 1), (uint8_t)(opv & 0xFF));
                     emit_u8(mem_out, written_out, min_written, max_written,
-                            (uint16_t)(pc + 2), (uint8_t)((opv >> 8) & 0xFF));
+                            (pc + 2), (uint8_t)((opv >> 8) & 0xFF));
                   }
                 } else {
-                  if (opv < -128 || opv > 0xFF) {
+                  if (opv < (am == AM_ZP && r->mnem.len == 4 ? 0 : -128) || opv > 0xFF) {
                     // Check if this is a 65816 IMM that could be 16-bit with
                     // REP
                     bool gave_rep_hint = false;
@@ -5047,7 +4443,7 @@ bool asm_assemble(const char *file, const char *text,
                       sv_to_upper3(r->mnem, mn_rh);
                       bool always8h = (strcmp(mn_rh, "REP") == 0 ||
                                        strcmp(mn_rh, "SEP") == 0 ||
-                                       strcmp(mn_rh, "WDM") == 0);
+                                       strcmp(mn_rh, "WDM") == 0 || strcmp(mn_rh, "COP") == 0);
                       if (!always8h) {
                         bool is_idx_h = (strcmp(mn_rh, "CPX") == 0 ||
                                          strcmp(mn_rh, "CPY") == 0 ||
@@ -5071,7 +4467,7 @@ bool asm_assemble(const char *file, const char *text,
                     }
                   } else {
                     emit_u8(mem_out, written_out, min_written, max_written,
-                            (uint16_t)(pc + 1), (uint8_t)(opv & 0xFF));
+                            (pc + 1), (uint8_t)(opv & 0xFF));
                   }
                 }
               }
@@ -5099,9 +4495,9 @@ bool asm_assemble(const char *file, const char *text,
                           "BRL branch out of range (+-32767 bytes)");
               } else {
                 emit_u8(mem_out, written_out, min_written, max_written,
-                        (uint16_t)(pc + 1), (uint8_t)(rel & 0xFF));
+                        (pc + 1), (uint8_t)(rel & 0xFF));
                 emit_u8(mem_out, written_out, min_written, max_written,
-                        (uint16_t)(pc + 2), (uint8_t)((rel >> 8) & 0xFF));
+                        (pc + 2), (uint8_t)((rel >> 8) & 0xFF));
               }
             }
           }
@@ -5126,7 +4522,7 @@ bool asm_assemble(const char *file, const char *text,
                         "word out of range (0..65535)");
             } else {
               emit_le16(mem_out, written_out, min_written, max_written,
-                        (uint16_t)(pc + 1), (uint16_t)ev.num);
+                        (pc + 1), (uint16_t)ev.num);
             }
           }
           expr_val_free(&ev);
@@ -5149,11 +4545,11 @@ bool asm_assemble(const char *file, const char *text,
                           "24-bit address out of range (0..$FFFFFF)");
               } else {
                 emit_u8(mem_out, written_out, min_written, max_written,
-                        (uint16_t)(pc + 1), (uint8_t)(lv & 0xFF));
+                        (pc + 1), (uint8_t)(lv & 0xFF));
                 emit_u8(mem_out, written_out, min_written, max_written,
-                        (uint16_t)(pc + 2), (uint8_t)((lv >> 8) & 0xFF));
+                        (pc + 2), (uint8_t)((lv >> 8) & 0xFF));
                 emit_u8(mem_out, written_out, min_written, max_written,
-                        (uint16_t)(pc + 3), (uint8_t)((lv >> 16) & 0xFF));
+                        (pc + 3), (uint8_t)((lv >> 16) & 0xFF));
               }
             }
           }

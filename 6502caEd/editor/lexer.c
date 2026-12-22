@@ -70,6 +70,10 @@ static token_kind_t classify_first_word(const char* w, size_t n) {
   // Bare macro keywords
   if (!strcmp(up, "MACRO") || !strcmp(up, "ENDMACRO") || !strcmp(up, "ENDM"))
     return TK_DIRECTIVE;
+  if (n == 4 && up[3] >= '0' && up[3] <= '7' &&
+      (!strncmp(up,"RMB",3) || !strncmp(up,"SMB",3) ||
+       !strncmp(up,"BBR",3) || !strncmp(up,"BBS",3)))
+    return TK_MNEMONIC;
   // Heuristic: 6502 mnemonics are typically 3 letters.
   if (n == 3 && isalpha((unsigned char)w[0]) && isalpha((unsigned char)w[1]) && isalpha((unsigned char)w[2]))
     return TK_MNEMONIC;

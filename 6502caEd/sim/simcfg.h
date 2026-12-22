@@ -84,6 +84,9 @@ typedef struct {
 
     /* Map $DB to STP (halt) even on 6502 */
     bool stp_on_db;
+    /* Session-only disassembler options supplied by the editor. */
+    bool disasm_undoc;
+    bool disasm_source_6502u;
 } simcfg_t;
 
 /* Fill cfg with sensible defaults */

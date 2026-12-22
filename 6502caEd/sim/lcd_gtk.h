@@ -23,6 +23,9 @@ typedef struct {
 
     /* Previous E pin state for edge detection */
     bool         e_last;
+    bool         pause_on_warning; /* Session-only; off for a new window. */
+    bool         warning_pause_pending;
+    GtkWidget   *lbl_warning;
 
     /* Embedded panel widgets */
     GtkWidget   *panel;          /* outer box containing header + drawing area */

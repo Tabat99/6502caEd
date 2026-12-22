@@ -78,10 +78,10 @@ bool simcfg_load(simcfg_t *cfg, const char *path) {
             else                                cfg->cpu_type = CPU_6502;
         }
         else if (!strcmp(key,"speed")) {
-            /* Try numeric index first (0-12), then named values */
+            /* Try numeric index first, including SIM_SPEED_MAX, then named values. */
             char *end;
             long idx = strtol(val, &end, 10);
-            if (*end == '\0' && idx >= 0 && idx <= 12)
+            if (*end == '\0' && idx >= SIM_SPEED_2MHZ && idx < SIM_SPEED_COUNT)
                 cfg->speed = (sim_speed_t)idx;
             else if (!strcasecmp(val,"max"))    cfg->speed = SIM_SPEED_MAX;
             else                                cfg->speed = SIM_SPEED_1MHZ;

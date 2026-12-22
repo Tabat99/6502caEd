@@ -434,11 +434,9 @@ void acia_tick(acia_t *a) {
     }
 }
 
-uint8_t acia_read(acia_t *a, uint8_t reg) {
+uint8_t acia_peek(const acia_t *a, uint8_t reg) {
     switch (reg & 0x03) {
     case ACIA_DATA:
-        a->STATUS &= ~ACIA_ST_RDRF;
-        update_irq(a);
         return a->RDR;
     case ACIA_STATUS:
         /* Keep internal readiness accurate for timing and IRQ accounting.
@@ -450,6 +448,15 @@ uint8_t acia_read(acia_t *a, uint8_t reg) {
         return a->CTRL;
     }
     return 0xFF;
+}
+
+uint8_t acia_read(acia_t *a, uint8_t reg) {
+    uint8_t value = acia_peek(a,reg);
+    if ((reg & 3)==ACIA_DATA) {
+        a->STATUS &= ~ACIA_ST_RDRF;
+        update_irq(a);
+    }
+    return value;
 }
 
 void acia_write(acia_t *a, uint8_t reg, uint8_t val) {

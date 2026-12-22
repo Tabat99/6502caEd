@@ -98,6 +98,7 @@ void acia_tick(acia_t *a);
 
 /* Bus access */
 uint8_t acia_read (acia_t *a, uint8_t reg);
+uint8_t acia_peek (const acia_t *a, uint8_t reg); /* no RX consumption */
 void    acia_write(acia_t *a, uint8_t reg, uint8_t val);
 
 /* TCP: peer connected. Serial: OS device open, independent of modem DCD. */

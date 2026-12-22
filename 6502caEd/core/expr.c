@@ -59,6 +59,7 @@ typedef struct {
   unsigned rel_col; // 0-based within src
   tok_t cur;
   diags_t *diags;
+  unsigned depth;
 } lex_t;
 
 /* Free any heap-allocated data inside an expr_val_t and reset it to a
@@ -931,8 +932,13 @@ static bool nud(lex_t *L, tok_t t, expr_val_t *out) {
       return false;
     }
     int64_t n = right.num;
-    if (t.k == TK_MINUS)
+    if (t.k == TK_MINUS) {
+      if (n == INT64_MIN) {
+        diag_addf(L->diags,DIAG_ERROR,L->file,L->line_no,t.col,1,"integer overflow");
+        expr_val_free(&right); return false;
+      }
       n = -n;
+    }
     else if (t.k == TK_LT)
       n = (n & 0xFF);
     else if (t.k == TK_GT)
@@ -1000,7 +1006,11 @@ static bool led(lex_t *L, tok_t op, expr_val_t *left, expr_val_t *out) {
       expr_val_free(&right);
       return val_set_str_owned(out, b, n);
     }
-    int64_t n = left->num + right.num;
+    int64_t n;
+    if (__builtin_add_overflow(left->num,right.num,&n)) {
+      diag_addf(L->diags,DIAG_ERROR,L->file,L->line_no,op.col,1,"integer overflow");
+      expr_val_free(left); expr_val_free(&right); return false;
+    }
     expr_val_free(left);
     expr_val_free(&right);
     return val_set_num(out, n);
@@ -1037,14 +1047,20 @@ static bool led(lex_t *L, tok_t op, expr_val_t *left, expr_val_t *out) {
     n = left->num | right.num;
   else if (op.k == TK_CARET)
     n = left->num ^ right.num;
-  else if (op.k == TK_SHL)
-    n = (right.num >= 0 && right.num < 64) ? (left->num << (int)right.num) : 0;
-  else if (op.k == TK_SHR)
-    n = (right.num >= 0 && right.num < 64) ? (left->num >> (int)right.num) : 0;
-  if (op.k == TK_MINUS)
-    n = left->num - right.num;
-  else if (op.k == TK_STAR)
-    n = left->num * right.num;
+  else if (op.k == TK_SHL) {
+    /* Bitwise shifts have explicit 64-bit bit-pattern semantics. */
+    if (right.num<0 || right.num>=64) goto invalid_shift;
+    n = (int64_t)((uint64_t)left->num << (unsigned)right.num);
+  }
+  else if (op.k == TK_SHR) {
+    if (right.num<0 || right.num>=64) goto invalid_shift;
+    n = left->num >> (unsigned)right.num;
+  }
+  if (op.k == TK_MINUS) {
+    if (__builtin_sub_overflow(left->num,right.num,&n)) goto overflow;
+  } else if (op.k == TK_STAR) {
+    if (__builtin_mul_overflow(left->num,right.num,&n)) goto overflow;
+  }
   else if (op.k == TK_SLASH) {
     if (right.num == 0) {
       diag_addf(L->diags, DIAG_ERROR, L->file, L->line_no, op.col,
@@ -1053,6 +1069,7 @@ static bool led(lex_t *L, tok_t op, expr_val_t *left, expr_val_t *out) {
       expr_val_free(left);
       return false;
     }
+    if (left->num == INT64_MIN && right.num == -1) goto overflow;
     n = left->num / right.num;
   } else if (op.k == TK_PERCENT) {
     if (right.num == 0) {
@@ -1062,18 +1079,37 @@ static bool led(lex_t *L, tok_t op, expr_val_t *left, expr_val_t *out) {
       expr_val_free(left);
       return false;
     }
+    if (left->num == INT64_MIN && right.num == -1) goto overflow;
     n = left->num % right.num;
   }
   expr_val_free(left);
   expr_val_free(&right);
   return val_set_num(out, n);
+overflow:
+  diag_addf(L->diags,DIAG_ERROR,L->file,L->line_no,op.col,1,"integer overflow");
+  expr_val_free(left); expr_val_free(&right); return false;
+invalid_shift:
+  diag_addf(L->diags,DIAG_ERROR,L->file,L->line_no,op.col,1,"shift count out of range");
+  expr_val_free(left); expr_val_free(&right); return false;
 }
 
 /* Pratt parser core: parse a sub-expression where all operators have
  * left-binding-power > rbp.  Calls nud() for prefix tokens then led()
  * for each subsequent infix operator.
  * ret: false on parse error */
+static bool parse_expr_bp_inner(lex_t *L, int rbp, expr_val_t *out);
 static bool parse_expr_bp(lex_t *L, int rbp, expr_val_t *out) {
+  if (L->depth >= 128) {
+    diag_addf(L->diags, DIAG_ERROR, L->file, L->line_no, L->cur.col, 1,
+              "expression nesting limit exceeded (128)");
+    return false;
+  }
+  ++L->depth;
+  bool ok = parse_expr_bp_inner(L, rbp, out);
+  --L->depth;
+  return ok;
+}
+static bool parse_expr_bp_inner(lex_t *L, int rbp, expr_val_t *out) {
   tok_t t = L->cur;
   if (!next_tok(L))
     return false;
@@ -1162,6 +1198,7 @@ bool expr_eval(const char *file, unsigned line_no, unsigned base_col, sv_t src,
   L.end = src.p + src.len;
   L.rel_col = 0;
   L.diags = diags;
+  L.depth = 0;
 
   if (!next_tok(&L))
     return false;

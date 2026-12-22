@@ -1,3 +1,4 @@
+#include <glib/gstdio.h>
 /*
   6502caEd GTK (gui)
   Part of 6502caEd cross compiler suite
@@ -234,6 +235,7 @@ typedef struct AppState {
   /* Assemble options */
   gboolean asm_clear_mem; /* TRUE: clear 64KB image before assembling */
   gboolean allow_undoc;   /* TRUE: allow undocumented/illegal opcodes */
+  gboolean undoc_recheck_pending; /* fallback when no EditorDoc is active */
   gboolean fold_comments; /* TRUE: fold comment blocks (2+ lines) */
   gboolean fold_macros;   /* TRUE: fold macro bodies */
   fold_map_t fold_map;    /* per-document fold state */
@@ -277,6 +279,7 @@ typedef struct AppState {
   gboolean mem_valid;           /* has meaningful contents */
   gboolean mem_dirty;           /* edited via memory viewer */
   asm_cpu_t mem_cpu;            /* CPU of last assembly, for disassembly */
+  gboolean mem_6502u;           /* source selected .cpu 6502u */
   gpointer mem_view;            /* (MemViewState*) active window, if any */
   guint16 mem_last_addr;        /* address when viewer was last closed */
   gboolean mem_last_addr_valid; /* TRUE once viewer has been used */
@@ -408,6 +411,8 @@ static void schedule_highlight(AppState *s);
 // Forward declaration needed because gtk_prefs_apply_kv calls it before
 // definition.
 static void apply_editor_prefs(AppState *s);
+static void refresh_disasm_options(AppState *s);
+static void recheck_undoc_option(AppState *s);
 static void apply_folds(AppState *s);                              /* fwd */
 static void apply_fold_tags(AppState *s);                          /* fwd */
 static void gtk_fold_toggle_line(AppState *s, int line_num);       /* fwd */
@@ -789,11 +794,13 @@ static void gtk_prefs_apply_kv(AppState *s, const char *k, int v) {
   } else if (!strcmp(k, "fold_macros")) {
     s->fold_macros = v ? TRUE : FALSE;
   } else if (!strcmp(k, "allow_undoc")) {
+    gboolean changed = s->allow_undoc != (v ? TRUE : FALSE);
     s->allow_undoc = v ? TRUE : FALSE;
     a = g_action_map_lookup_action(G_ACTION_MAP(s->app), "allow_undoc");
     if (a)
       g_simple_action_set_state(G_SIMPLE_ACTION(a),
                                 g_variant_new_boolean(s->allow_undoc));
+    if (changed) recheck_undoc_option(s);
   } else if (!strcmp(k, "autocomplete")) {
     s->autocomplete = v ? TRUE : FALSE;
     a = g_action_map_lookup_action(G_ACTION_MAP(s->app), "autocomplete");
@@ -2383,6 +2390,7 @@ typedef struct EditorDoc {
   int hover_end;
 
   /* Diagnostics + memory image */
+  gboolean undoc_recheck_pending; /* include cursor line on next semantic pass */
   diags_t sem_diags;
   diags_t asm_diags;
 
@@ -2390,6 +2398,7 @@ typedef struct EditorDoc {
   gboolean mem_valid;
   gboolean mem_dirty;
   asm_cpu_t mem_cpu;
+  gboolean mem_6502u;
   gpointer mem_view; /* (MemViewState*) window for this doc, if any */
   guint16 mem_asm_start;
   gboolean mem_asm_valid;
@@ -2717,7 +2726,8 @@ static const char *g_ac_mnemonics[] = {
     "PLX", "PLY", "REP", "ROL", "ROR", "RTI", "RTL", "RTS", "SBC", "SEC", "SED",
     "SEI", "SEP", "STA", "STP", "STX", "STY", "STZ", "TAX", "TAY", "TCD", "TCS",
     "TDC", "TRB", "TSB", "TSC", "TSX", "TXA", "TXS", "TXY", "TYA", "TYX", "WAI",
-    "WDM", "XBA", "XCE",
+    "WDM", "XBA", "XCE", "COP",
+    "RMB0", "RMB1", "RMB2", "RMB3", "RMB4", "RMB5", "RMB6", "RMB7", "SMB0", "SMB1", "SMB2", "SMB3", "SMB4", "SMB5", "SMB6", "SMB7", "BBR0", "BBR1", "BBR2", "BBR3", "BBR4", "BBR5", "BBR6", "BBR7", "BBS0", "BBS1", "BBS2", "BBS3", "BBS4", "BBS5", "BBS6", "BBS7",
     /* undocumented */
     "AHX", "ALR", "ANC", "ARR", "AXS", "DCP", "ISC", "KIL", "LAS", "LAX", "RLA",
     "RRA", "SAX", "SHX", "SHY", "SLO", "SRE", "TAS", "XAA", NULL};
@@ -3309,6 +3319,7 @@ static void app_activate_doc(AppState *s, EditorDoc *d) {
     cur->mem_valid = s->mem_valid;
     cur->mem_dirty = s->mem_dirty;
     cur->mem_cpu = s->mem_cpu;
+    cur->mem_6502u = s->mem_6502u;
     if (s->mem_image && cur->mem_image)
       memcpy(cur->mem_image, s->mem_image, 65536);
     cur->mem_view = s->mem_view;
@@ -3379,6 +3390,7 @@ static void app_activate_doc(AppState *s, EditorDoc *d) {
   s->mem_valid = d->mem_valid;
   s->mem_dirty = d->mem_dirty;
   s->mem_cpu = d->mem_cpu;
+  s->mem_6502u = d->mem_6502u;
   if (s->mem_image && d->mem_image)
     memcpy(s->mem_image, d->mem_image, 65536);
   s->mem_view = d->mem_view;
@@ -3933,128 +3945,66 @@ static void problems_click_pressed_cb(GtkGestureClick *gesture, int n_press,
 }
 
 /* Hide the problems panel revealer. */
-static void problems_hide(AppState *s) {
-  if (!s || !s->problems_revealer)
-    return;
-  s->problems_user_hidden = TRUE;
+/* One geometry path for manual hide, automatic hide and feature disable.
+ * Hiding the actual end widget makes GtkPaned reclaim its allocation; an
+ * animated zero-height child must not compete with the editor viewport. */
+static int problems_panel_target(AppState *s, int height, int desired_end) {
+  if (!s->problems_enabled || !s->problems_visible) return height;
+  int max_end = height / 2;
+  int min_end = s->problems_min_end_px > 0 ? s->problems_min_end_px : 80;
+  if (min_end > max_end) min_end = max_end;
+  if (desired_end < min_end) desired_end = min_end;
+  if (desired_end > max_end) desired_end = max_end;
+  return height - desired_end;
+}
 
-  /* GtkRevealer itself can still consume layout space if left vexpand=TRUE.
-     When hiding, disable vexpand and hint a 0 height so the editor pane really
-     reclaims the area instead of leaving a blank strip. */
-  gtk_widget_set_vexpand(s->problems_revealer, FALSE);
-  gtk_widget_set_size_request(s->problems_revealer, -1, 0);
-
-  gtk_revealer_set_reveal_child(GTK_REVEALER(s->problems_revealer), FALSE);
-
-  /* Collapse the end child so the editor gets the space back and the divider
-     disappears (as much as possible) when hidden. */
-  if (s->problems_paned && GTK_IS_PANED(s->problems_paned)) {
-    int h = gtk_widget_get_height(s->problems_paned);
-    if (h > 0) {
-      int pos = gtk_paned_get_position(GTK_PANED(s->problems_paned));
-      int end_h = h - pos;
-      if (!s->problems_collapsed && end_h > s->problems_min_end_px)
-        s->problems_last_end_px = end_h;
-
-      s->problems_collapsed_pos = pos;
-      gtk_paned_set_position(GTK_PANED(s->problems_paned), h);
-      s->problems_collapsed = TRUE;
-      gtk_widget_add_css_class(s->problems_paned, "problems-hidden");
-    }
+static void problems_set_panel_visible(AppState *s, gboolean visible) {
+  if (!s || !s->problems_revealer) return;
+  visible = visible && s->problems_enabled;
+  gboolean was_visible = s->problems_visible;
+  int height = s->problems_paned ? gtk_widget_get_height(s->problems_paned) : 0;
+  if (was_visible && !visible && height > 0) {
+    int end = height - gtk_paned_get_position(GTK_PANED(s->problems_paned));
+    if (end > 0) s->problems_last_end_px = end;
   }
-
-  s->problems_visible = FALSE;
-
-  /* Keep View->Problems panel toggle in sync. */
-  if (s && s->app) {
-    GAction *ga =
-        g_action_map_lookup_action(G_ACTION_MAP(s->app), "problems_visible");
-    if (ga)
-      g_simple_action_set_state(G_SIMPLE_ACTION(ga),
-                                g_variant_new_boolean(FALSE));
+  /* Commit logical state before any synchronous property notifications. */
+  s->problems_visible = visible;
+  s->problems_collapsed = !visible;
+  s->problems_clamping = TRUE;
+  gtk_revealer_set_reveal_child(GTK_REVEALER(s->problems_revealer), visible);
+  gtk_widget_set_visible(s->problems_revealer, visible);
+  gtk_widget_set_vexpand(s->problems_revealer, visible);
+  if (s->problems_paned) {
+    if (visible) gtk_widget_remove_css_class(s->problems_paned, "problems-hidden");
+    else gtk_widget_add_css_class(s->problems_paned, "problems-hidden");
+    if (height > 0 && (!visible || !was_visible)) {
+      int end = s->problems_last_end_px > 0 ? s->problems_last_end_px : s->problems_default_end_px;
+      gtk_paned_set_position(GTK_PANED(s->problems_paned), problems_panel_target(s, height, end));
+    }
+    gtk_widget_queue_allocate(s->problems_paned);
+  }
+  s->problems_clamping = FALSE;
+  if (s->app) {
+    GAction *action = g_action_map_lookup_action(G_ACTION_MAP(s->app), "problems_visible");
+    if (action) g_simple_action_set_state(G_SIMPLE_ACTION(action), g_variant_new_boolean(visible));
   }
 }
 
-/* Auto-hide: used when the problems list becomes empty. This should collapse
-   the panel and return space to the editor, but MUST NOT mark the panel as
-   user-hidden (otherwise future errors won't auto-show). */
+static void problems_hide(AppState *s) {
+  if (!s) return;
+  s->problems_user_hidden = TRUE;
+  problems_set_panel_visible(s, FALSE);
+}
+
+/* Empty diagnostics must not suppress a later automatic reappearance. */
 static void problems_autohide(AppState *s) {
-  if (!s || !s->problems_revealer)
-    return;
-
-  /* Same layout fix as problems_hide(), but without changing the
-     user-hidden state. */
-  gtk_widget_set_vexpand(s->problems_revealer, FALSE);
-  gtk_widget_set_size_request(s->problems_revealer, -1, 0);
-
-  gtk_revealer_set_reveal_child(GTK_REVEALER(s->problems_revealer), FALSE);
-
-  /* Collapse the end child so the editor gets the space back and the divider
-     disappears (as much as possible) when hidden. */
-  if (s->problems_paned && GTK_IS_PANED(s->problems_paned)) {
-    int h = gtk_widget_get_height(s->problems_paned);
-    if (h > 0) {
-      int pos = gtk_paned_get_position(GTK_PANED(s->problems_paned));
-      int end_h = h - pos;
-      if (!s->problems_collapsed && end_h > s->problems_min_end_px)
-        s->problems_last_end_px = end_h;
-
-      s->problems_collapsed_pos = pos;
-      gtk_paned_set_position(GTK_PANED(s->problems_paned), h);
-      s->problems_collapsed = TRUE;
-      gtk_widget_add_css_class(s->problems_paned, "problems-hidden");
-    }
-  }
-
-  s->problems_visible = FALSE;
-
-  /* Keep View->Problems panel toggle in sync. */
-  if (s && s->app) {
-    GAction *ga =
-        g_action_map_lookup_action(G_ACTION_MAP(s->app), "problems_visible");
-    if (ga)
-      g_simple_action_set_state(G_SIMPLE_ACTION(ga),
-                                g_variant_new_boolean(FALSE));
-  }
+  problems_set_panel_visible(s, FALSE);
 }
 
 static void problems_show(AppState *s) {
-  if (!s || !s->problems_revealer)
-    return;
+  if (!s) return;
   s->problems_user_hidden = FALSE;
-
-  /* Re-enable expansion now that the panel is visible. */
-  gtk_widget_set_vexpand(s->problems_revealer, TRUE);
-  gtk_widget_set_size_request(s->problems_revealer, -1, -1);
-
-  gtk_revealer_set_reveal_child(GTK_REVEALER(s->problems_revealer), TRUE);
-
-  /* Restore a reasonable size (prefer the last user size). */
-  if (s->problems_paned && GTK_IS_PANED(s->problems_paned)) {
-    int h = gtk_widget_get_height(s->problems_paned);
-    if (h > 0) {
-      int want_end = (s->problems_last_end_px > 0) ? s->problems_last_end_px
-                                                   : s->problems_default_end_px;
-      if (want_end < s->problems_min_end_px)
-        want_end = s->problems_min_end_px;
-      if (want_end > h - s->problems_min_end_px)
-        want_end = h - s->problems_min_end_px;
-      gtk_paned_set_position(GTK_PANED(s->problems_paned), h - want_end);
-      s->problems_collapsed = FALSE;
-      gtk_widget_remove_css_class(s->problems_paned, "problems-hidden");
-    }
-  }
-
-  s->problems_visible = TRUE;
-
-  /* Keep View->Problems panel toggle in sync. */
-  if (s && s->app) {
-    GAction *ga =
-        g_action_map_lookup_action(G_ACTION_MAP(s->app), "problems_visible");
-    if (ga)
-      g_simple_action_set_state(G_SIMPLE_ACTION(ga),
-                                g_variant_new_boolean(TRUE));
-  }
+  problems_set_panel_visible(s, TRUE);
 }
 /* ---------------- Memory viewer/editor ---------------- */
 
@@ -4109,6 +4059,7 @@ typedef struct MemViewState {
 
   gboolean dirty;
   asm_cpu_t cpu; /* CPU type for disassembly (from last assembly) */
+  gboolean source_6502u;
 
   /* When TRUE, selection updates must not auto-scroll the text view.
      Used to keep the view stable while typing hex bytes in DISASM mode. */
@@ -4611,7 +4562,7 @@ static void mem_view_free(MemViewState *mv) {
 
 /* Cleanup callback when the memory-viewer window is destroyed. */
 static void mem_view_destroy_cb(GtkWidget *w, gpointer user_data) {
-  (void)w;
+  g_object_set_data(G_OBJECT(w), "disasm-memory-view", NULL);
   MemViewState *mv = (MemViewState *)user_data;
   /* The window is gone; release state + clear the app pointer so Ctrl+M can
    * reopen. */
@@ -4707,7 +4658,8 @@ static int disasm_inst_len(MemViewState *mv, uint16_t pc) {
                 ? asm_disasm_65816(mv->work, pc, tmp, sizeof(tmp))
             : (mv->cpu == ASM_CPU_65C02)
                 ? asm_disasm_65c02(mv->work, pc, tmp, sizeof(tmp))
-                : asm_disasm_6502(mv->work, pc, tmp, sizeof(tmp));
+                : asm_disasm_6502_ex(mv->work, pc, tmp, sizeof(tmp),
+                    mv->source_6502u || mv->app->allow_undoc);
   if (len < 1)
     len = 1;
   return len;
@@ -5082,7 +5034,8 @@ static void mem_view_refresh(MemViewState *mv) {
               ? asm_disasm_65816(mv->work, (guint16)pc, opbuf, sizeof(opbuf))
           : (mv->cpu == ASM_CPU_65C02)
               ? asm_disasm_65c02(mv->work, (guint16)pc, opbuf, sizeof(opbuf))
-              : asm_disasm_6502(mv->work, (guint16)pc, opbuf, sizeof(opbuf));
+              : asm_disasm_6502_ex(mv->work, (guint16)pc, opbuf, sizeof(opbuf),
+                    mv->source_6502u || mv->app->allow_undoc);
       if (len < 1)
         len = 1;
 
@@ -5204,6 +5157,7 @@ static void action_memory_viewer(GSimpleAction *a, GVariant *p,
   MemViewState *mv = g_new0(MemViewState, 1);
   mv->app = s;
   mv->cpu = s->mem_cpu;
+  mv->source_6502u = s->mem_6502u;
   mv->orig = (guint8 *)g_malloc(65536);
   mv->work = (guint8 *)g_malloc(65536);
 
@@ -5314,6 +5268,7 @@ static void action_memory_viewer(GSimpleAction *a, GVariant *p,
 
   g_signal_connect(mv->win, "close-request", G_CALLBACK(mem_view_close_request),
                    mv);
+  g_object_set_data(G_OBJECT(mv->win), "disasm-memory-view", mv);
   g_signal_connect(mv->win, "destroy", G_CALLBACK(mem_view_destroy_cb), mv);
 
   s->mem_view = mv;
@@ -5676,10 +5631,11 @@ static GtkWidget *create_problems_panel(AppState *s) {
   GtkWidget *rev = gtk_revealer_new();
   s->problems_revealer = rev;
   gtk_revealer_set_transition_type(GTK_REVEALER(rev),
-                                   GTK_REVEALER_TRANSITION_TYPE_SLIDE_DOWN);
+                                   GTK_REVEALER_TRANSITION_TYPE_NONE);
   gtk_revealer_set_reveal_child(GTK_REVEALER(rev), FALSE);
   gtk_revealer_set_child(GTK_REVEALER(rev), panel);
-  gtk_widget_set_vexpand(rev, TRUE);
+  gtk_widget_set_visible(rev, FALSE);
+  gtk_widget_set_vexpand(rev, FALSE);
   return rev;
 }
 
@@ -5723,11 +5679,8 @@ static gboolean problems_paned_init_position_cb(gpointer user_data) {
   if (h <= 0)
     return G_SOURCE_CONTINUE;
 
-  int pos = h - s->problems_default_end_px;
-  if (pos < 0)
-    pos = 0;
-
-  gtk_paned_set_position(GTK_PANED(s->problems_paned), pos);
+  int end = s->problems_last_end_px > 0 ? s->problems_last_end_px : s->problems_default_end_px;
+  gtk_paned_set_position(GTK_PANED(s->problems_paned), problems_panel_target(s, h, end));
   s->problems_init_idle_id = 0;
   return G_SOURCE_REMOVE;
 }
@@ -5787,8 +5740,7 @@ static void problems_refresh(AppState *s, gboolean force_show) {
     return;
 
   if (!s->problems_enabled) {
-    if (s->problems_revealer)
-      gtk_revealer_set_reveal_child(GTK_REVEALER(s->problems_revealer), FALSE);
+    problems_autohide(s);
     problems_clear(s);
     return;
   }
@@ -5852,15 +5804,9 @@ static void problems_refresh(AppState *s, gboolean force_show) {
      paned position when problems reappear. Merely revealing the child isn't
      enough because the paned will still be stuck at the collapsed position. */
   if (show) {
-    if (s->problems_collapsed || !s->problems_visible) {
-      problems_show(s);
-    } else {
-      gtk_revealer_set_reveal_child(GTK_REVEALER(s->problems_revealer), TRUE);
-      s->problems_visible = TRUE;
-    }
+    problems_show(s);
   } else {
-    gtk_revealer_set_reveal_child(GTK_REVEALER(s->problems_revealer), FALSE);
-    s->problems_visible = FALSE;
+    problems_set_panel_visible(s, FALSE);
   }
 
   /* After Assemble, it is useful to jump to the first issue automatically.
@@ -5876,82 +5822,25 @@ static void problems_refresh(AppState *s, gboolean force_show) {
   }
 }
 
-/* Keep Problems pane size sensible using the GtkPaned "position" property.
-   We avoid the removed/invalid "size-allocate" signal on GTK4 widgets.
-
-   Rules:
-   - When Problems are hidden: keep the end pane tiny.
-   - When shown: enforce a small minimum end height and a max of ~1/2 window
-   height.
-*/
+/* GtkPaned owns the editor viewport size. Clamp only the divider; never
+ * manufacture text padding or change a document's scroll adjustment. */
 static void problems_paned_position_notify(GObject *obj, GParamSpec *pspec,
                                            gpointer user_data) {
   (void)pspec;
-  AppState *s = (AppState *)user_data;
-  if (!s || !GTK_IS_PANED(obj))
-    return;
-
+  AppState *s = user_data;
+  if (!s || s->problems_clamping || !GTK_IS_PANED(obj)) return;
+  int height = gtk_widget_get_height(GTK_WIDGET(obj));
+  if (height <= 0) return;
   GtkPaned *paned = GTK_PANED(obj);
-  GtkWidget *w = GTK_WIDGET(paned);
-  int height = gtk_widget_get_height(w);
-  if (height <= 0)
-    return;
-
-  if (!s->problems_enabled) {
-    /* Feature disabled: keep collapsed. */
-    if (!s->problems_clamping) {
-      s->problems_clamping = TRUE;
-      gtk_paned_set_position(paned, height);
-      s->problems_clamping = FALSE;
-    }
-    return;
-  }
-
-  gboolean visible =
-      s->problems_revealer
-          ? gtk_revealer_get_reveal_child(GTK_REVEALER(s->problems_revealer))
-          : FALSE;
-
-  int pos = gtk_paned_get_position(paned);
-
-  if (!visible) {
-    /* Hidden: collapse end pane. */
-    int want = height;
-    if (pos != want && !s->problems_clamping) {
-      s->problems_clamping = TRUE;
-      gtk_paned_set_position(paned, want);
-      s->problems_clamping = FALSE;
-    }
-    return;
-  }
-
-  int min_end = (s->problems_min_end_px > 0) ? s->problems_min_end_px : 80;
-  /* Clamp against current size to avoid negative/overflow positions. */
-  if (min_end > height)
-    min_end = height;
-  int max_end = height / 2;
-  if (max_end < min_end)
-    max_end = min_end;
-  if (max_end > height)
-    max_end = height;
-
-  /* end_h = height - pos */
-  int end_h = height - pos;
-  if (end_h < min_end)
-    pos = height - min_end;
-  if (end_h > max_end)
-    pos = height - max_end;
-
-  if (pos < 0)
-    pos = 0;
-  if (pos > height)
-    pos = height;
-
-  if (!s->problems_clamping) {
+  int current = gtk_paned_get_position(paned);
+  int target = problems_panel_target(s, height, height - current);
+  if (current != target) {
     s->problems_clamping = TRUE;
-    gtk_paned_set_position(paned, pos);
+    gtk_paned_set_position(paned, target);
     s->problems_clamping = FALSE;
   }
+  if (s->problems_visible && s->problems_enabled)
+    s->problems_last_end_px = height - target;
 }
 
 static void problems_set_from_diags(AppState *s, const diags_t *d) {
@@ -7721,7 +7610,8 @@ static int is_instruction_token(const char *t) {
       // WDC 65816 additions
       "XCE", "REP", "SEP", "JML", "JSL", "RTL", "BRL", "MVN", "MVP", "PEA",
       "PEI", "PER", "PHB", "PHD", "PHK", "PLB", "PLD", "TCD", "TCS", "TDC",
-      "TSC", "TXY", "TYX", "XBA", "WDM", NULL};
+      "TSC", "TXY", "TYX", "XBA", "WDM", "COP",
+      "RMB0", "RMB1", "RMB2", "RMB3", "RMB4", "RMB5", "RMB6", "RMB7", "SMB0", "SMB1", "SMB2", "SMB3", "SMB4", "SMB5", "SMB6", "SMB7", "BBR0", "BBR1", "BBR2", "BBR3", "BBR4", "BBR5", "BBR6", "BBR7", "BBS0", "BBS1", "BBS2", "BBS3", "BBS4", "BBS5", "BBS6", "BBS7", NULL};
   for (int i = 0; ops[i]; i++)
     if (streqi(t, ops[i]))
       return 1;
@@ -10532,6 +10422,17 @@ static void apply_semantic_errors(AppState *s) {
   if (!text)
     return;
 
+  /* An explicit option change is not a typing event: check every line,
+     including the line under the cursor. Normal typing keeps the existing
+     incomplete-line suppression. Inactive tabs consume their own flag
+     when they are next activated. */
+  EditorDoc *doc = app_get_active_doc(s);
+  gboolean full_check = s->undoc_recheck_pending ||
+                        (doc && doc->undoc_recheck_pending);
+  s->undoc_recheck_pending = FALSE;
+  if (doc)
+    doc->undoc_recheck_pending = FALSE;
+
   // Match CLI/TUI pipeline:
   // 1) strip comments (preserve layout)
   // 2) run preprocessor (.def/#def, $var substitution, includes)
@@ -10575,8 +10476,8 @@ static void apply_semantic_errors(AppState *s) {
     s->mem_cpu = st.cpu;
     {
       const char *_cv = defs_get((defs_t *)&defs, sv_from_cstr("cpu"));
-      st.allow_undoc =
-          (_cv && strcmp(_cv, "6502u") == 0) || (s->allow_undoc ? true : false);
+      s->mem_6502u = _cv && strcmp(_cv, "6502u") == 0;
+      st.allow_undoc = s->mem_6502u || s->allow_undoc;
     }
 
     // Disable optional outputs for this background pass.
@@ -10630,7 +10531,7 @@ static void apply_semantic_errors(AppState *s) {
 
     /* Don't highlight errors on the line currently being edited —
        wait until the cursor moves off it. */
-    if (line0 == cursor_line)
+    if (!full_check && line0 == cursor_line)
       continue;
 
     int col0 = (d->col > 0) ? ((int)d->col - 1) : 0;
@@ -10698,7 +10599,8 @@ static void apply_semantic_errors(AppState *s) {
   diags_init(&s->sem_diags);
   for (size_t _i = 0; _i < diags.count; _i++) {
     const diag_t *_d = &diags.items[_i];
-    if (_d->line > 0 && (int)_d->line - 1 == cursor_line)
+    if (!full_check && diag_file_matches_current(_d->file, file) &&
+        _d->line > 0 && (int)_d->line - 1 == cursor_line)
       continue;
     diag_addf(&s->sem_diags, _d->sev, _d->file ? _d->file : "(buffer)",
               _d->line, _d->col, _d->len, "%s", _d->msg ? _d->msg : "");
@@ -15503,8 +15405,7 @@ static void action_toggle_problems(GSimpleAction *a, GVariant *p,
 
   if (!s->problems_enabled) {
     /* Feature disabled: hide and clear. */
-    if (s->problems_revealer)
-      gtk_revealer_set_reveal_child(GTK_REVEALER(s->problems_revealer), FALSE);
+    problems_autohide(s);
     problems_clear(s);
   } else {
     /* Recompute from current sources; do not force-open if user hid it. */
@@ -15566,6 +15467,64 @@ static void action_toggle_asm_clear_mem(GSimpleAction *a, GVariant *p,
   s->asm_clear_mem = next;
 }
 
+/* Update open viewers immediately without changing their memory snapshots. */
+static void refresh_disasm_options(AppState *s) {
+  GListModel *windows = gtk_window_get_toplevels();
+  for (guint i=0; i<g_list_model_get_n_items(windows); ++i) {
+    GtkWindow *win = g_list_model_get_item(windows,i);
+    if (!win) continue;
+    MemViewState *mv = g_object_get_data(G_OBJECT(win),"disasm-memory-view");
+    if(mv && mv->app==s && mv->view_mode==1) {
+      mem_view_refresh(mv);
+      mem_view_update_selection(mv);
+    }
+#ifdef ED_BUILD_SIM
+    sim_win_t *simwin=g_object_get_data(G_OBJECT(win),"sim-owner");
+    if(simwin) sim_win_set_disasm_undoc(simwin,s->allow_undoc);
+#endif
+    g_object_unref(win);
+  }
+}
+
+/* Changing opcode policy invalidates diagnostics from the previous policy.
+   Run the editor's debounced, scratch-memory semantic pass instead of invoking
+   F5 (which may save the source file). Leave assembled ROMs and output files
+   untouched. Other tabs are checked when selected, as with normal editing. */
+static void recheck_undoc_option(AppState *s) {
+  refresh_disasm_options(s);
+  if (!s->buf)
+    return; /* preferences may be loaded before the first editor exists */
+
+  diags_free(&s->asm_diags);
+  diags_init(&s->asm_diags);
+  diags_free(&s->sem_diags);
+  diags_init(&s->sem_diags);
+  s->problems_autojump_pending = FALSE;
+
+  EditorDoc *active = app_get_active_doc(s);
+  if (s->docs) {
+    for (guint i = 0; i < s->docs->len; ++i) {
+      EditorDoc *doc = g_ptr_array_index(s->docs, i);
+      if (!doc)
+        continue;
+      doc->undoc_recheck_pending = TRUE;
+      /* Active diagnostics live in AppState, not the doc's swapped slots. */
+      if (doc == active)
+        continue;
+      diags_free(&doc->asm_diags);
+      diags_init(&doc->asm_diags);
+      diags_free(&doc->sem_diags);
+      diags_init(&doc->sem_diags);
+    }
+  }
+  if (active)
+    active->undoc_recheck_pending = TRUE;
+  else
+    s->undoc_recheck_pending = TRUE;
+
+  schedule_highlight(s);
+}
+
 // Toggle action: app.allow_undoc (stateful boolean)
 static void action_toggle_allow_undoc(GSimpleAction *a, GVariant *p,
                                       gpointer user_data) {
@@ -15573,9 +15532,11 @@ static void action_toggle_allow_undoc(GSimpleAction *a, GVariant *p,
   AppState *s = (AppState *)user_data;
   GVariant *state = g_action_get_state(G_ACTION(a));
   gboolean cur = state ? g_variant_get_boolean(state) : FALSE;
+  if (state) g_variant_unref(state);
   gboolean next = !cur;
   g_simple_action_set_state(a, g_variant_new_boolean(next));
   s->allow_undoc = next;
+  recheck_undoc_option(s);
 }
 
 // Toggle action: app.autocomplete
@@ -16148,8 +16109,7 @@ static void action_toggle_problems_visible(GSimpleAction *a, GVariant *p,
   if (!s->problems_enabled) {
     /* If the feature is disabled, keep hidden regardless of visibility toggle.
      */
-    if (s->problems_revealer)
-      gtk_revealer_set_reveal_child(GTK_REVEALER(s->problems_revealer), FALSE);
+    problems_autohide(s);
     return;
   }
 
@@ -16702,6 +16662,7 @@ typedef struct AssembleFlow {
   char *listing_text;
   char *source_text; /* Unstripped source for the selected assembly profile. */
   asm_cpu_t cpu;
+  gboolean source_6502u;
 
   // Assembler scratch output
   uint8_t *mem;
@@ -17034,8 +16995,11 @@ static void apply_embedded_profile_override(AppState *s, simcfg_t *cfg,
     int tlen = (strncmp(open_pos, tag_open2, strlen(tag_open2)) == 0)
                ? (int)strlen(tag_open2) : (int)strlen(tag_open);
     const char *block = open_pos + tlen;
-    char tmp[512];
-    snprintf(tmp, sizeof(tmp), "%s/.6502caed_embedded.simprofile", g_get_home_dir());
+    gchar *tmp=NULL;
+    int fd=g_file_open_tmp("6502caed_embedded.simprofile-XXXXXX",&tmp,NULL);
+    if(fd<0) { g_free((gpointer)src_text); return; }
+    g_close(fd,NULL);
+    if(strlen(tmp)>=sizeof(cfg->override_profile)) { remove(tmp); g_free(tmp); g_free((gpointer)src_text); return; }
     simprofile_t base; simprofile_defaults(&base);
     if (cfg->last_profile[0]) {
       simprofile_load(&base, cfg->last_profile);
@@ -17045,8 +17009,7 @@ static void apply_embedded_profile_override(AppState *s, simcfg_t *cfg,
       if (found) { base = *found; free(found); }
     }
     snprintf(base.filepath, sizeof(base.filepath), "%s", tmp);
-    simprofile_save_as(&base, tmp);
-    FILE *f = fopen(tmp, "a");
+    FILE *f = simprofile_save_as(&base,tmp) ? fopen(tmp,"a") : NULL;
     if (f) {
       fprintf(f, "\n# embedded overrides\n[profile]\n");
       gboolean in_sd = FALSE;
@@ -17088,7 +17051,8 @@ static void apply_embedded_profile_override(AppState *s, simcfg_t *cfg,
       }
       fclose(f);
       snprintf(cfg->override_profile, sizeof(cfg->override_profile), "%s", tmp);
-    }
+    } else remove(tmp);
+    g_free(tmp);
   }
   g_free((gpointer)src_text);
 }
@@ -17108,27 +17072,33 @@ static void launch_simulator(AppState *s, const char *source_file,
   snprintf(cfgpath, sizeof(cfgpath), "%s/sim.cfg", g_get_home_dir());
   simcfg_load(&cfg, cfgpath);
 
+  cfg.disasm_undoc = s->allow_undoc;
+  cfg.disasm_source_6502u = s->mem_6502u;
+
   /* Set CPU type from last assembly */
   if (s->mem_cpu == ASM_CPU_65816)      cfg.cpu_type = CPU_65816;
   else if (s->mem_cpu == ASM_CPU_65C02) cfg.cpu_type = CPU_65C02;
   else                                   cfg.cpu_type = CPU_6502;
 
   /* Never fall back to an old configured ROM after a write failure. */
-  char tmp_path[512];
-  snprintf(tmp_path, sizeof(tmp_path), "%s/.6502caed_sim_tmp.bin",
-           g_get_home_dir());
-  FILE *tf = fopen(tmp_path, "wb");
+  gchar *tmp_path=NULL;
+  int fd=g_file_open_tmp("6502caed-rom-XXXXXX",&tmp_path,NULL);
+  FILE *tf=fd>=0 ? fdopen(fd,"wb") : NULL;
+  if(!tf && fd>=0) g_close(fd,NULL);
   if (!tf) {
+    if(tmp_path) { remove(tmp_path); g_free(tmp_path); }
     show_error(s, "Could not create the simulator ROM image.");
     return;
   }
   size_t written = fwrite(s->mem_image, 1, 65536, tf);
   int close_result = fclose(tf);
-  if (written != 65536 || close_result != 0) {
+  if (written != 65536 || close_result != 0 || strlen(tmp_path)>=sizeof(cfg.roms[0].path)) {
+    remove(tmp_path); g_free(tmp_path);
     show_error(s, "Could not write the complete simulator ROM image.");
     return;
   }
   snprintf(cfg.roms[0].path, sizeof(cfg.roms[0].path), "%s", tmp_path);
+  cfg.roms[0].bank = 0;
   cfg.roms[0].load_addr = 0;
   cfg.roms[0].enabled = TRUE;
   /* Set project_dir in cfg so sim_win_create finds the right profile */
@@ -17143,11 +17113,15 @@ static void launch_simulator(AppState *s, const char *source_file,
   apply_embedded_profile_override(s, &cfg, source_text);
 
   sim_win_t *simwin = sim_win_create(s->win, &cfg, s->dark_mode);
+  remove(tmp_path); g_free(tmp_path);
+  if(cfg.override_profile[0]) remove(cfg.override_profile);
   if (simwin && s->mem_valid && s->mem_image) {
     GBytes *snap = g_bytes_new(s->mem_image, 65536);
     g_object_set_data_full(G_OBJECT(sim_win_get_window(simwin)),
                            "mem_snapshot", snap,
                            (GDestroyNotify)g_bytes_unref);
+    g_object_set_data(G_OBJECT(sim_win_get_window(simwin)), "mem_snapshot_6502u",
+                      GINT_TO_POINTER(s->mem_6502u));
     sim_win_set_app_state(simwin, s);
     /* Track active sim window on app for snapshot updates */
     g_object_set_data(G_OBJECT(s->app), "active_sim_window",
@@ -17178,6 +17152,7 @@ static void listing_emulate_clicked(GtkButton *b, gpointer user_data) {
     s->mem_valid = TRUE;
     s->mem_dirty = FALSE;
     s->mem_cpu = f->cpu;
+    s->mem_6502u = f->source_6502u;
     s->mem_asm_start = f->min_written;
     s->mem_asm_valid = TRUE;
     launch_simulator(s, f->file, f->source_text);
@@ -18367,8 +18342,8 @@ static void assemble_source_flow(AppState *s, gboolean emulate_after) {
   f->cpu = st.cpu;
   {
     const char *_cv = defs_get((defs_t *)&defs, sv_from_cstr("cpu"));
-    st.allow_undoc =
-        (_cv && strcmp(_cv, "6502u") == 0) || (s->allow_undoc ? true : false);
+    f->source_6502u = _cv && strcmp(_cv, "6502u") == 0;
+    st.allow_undoc = f->source_6502u || s->allow_undoc;
   }
 
   // Match CLI defaults for the BBC-style stdout trace.
@@ -18451,6 +18426,7 @@ static void assemble_source_flow(AppState *s, gboolean emulate_after) {
     s->mem_valid = TRUE;
     s->mem_dirty = FALSE;
     s->mem_cpu = f->cpu;
+    s->mem_6502u = f->source_6502u;
     s->mem_asm_valid = FALSE;
     if (f->min_written <= f->max_written) {
       s->mem_asm_start = f->min_written;
@@ -18466,6 +18442,8 @@ static void assemble_source_flow(AppState *s, gboolean emulate_after) {
         GBytes *snap = g_bytes_new(s->mem_image, 65536);
         g_object_set_data_full(G_OBJECT(simwin_gtk), "mem_snapshot",
                                snap, (GDestroyNotify)g_bytes_unref);
+        g_object_set_data(G_OBJECT(simwin_gtk), "mem_snapshot_6502u",
+                          GINT_TO_POINTER(s->mem_6502u));
       }
     }
 #endif
@@ -21811,16 +21789,16 @@ static void on_activate(GtkApplication *app, gpointer user_data) {
   gtk_widget_set_hexpand(paned, TRUE);
   gtk_paned_set_start_child(GTK_PANED(paned), scroller);
   gtk_paned_set_resize_start_child(GTK_PANED(paned), TRUE);
-  gtk_paned_set_shrink_start_child(GTK_PANED(paned), FALSE);
+  /* The editor scroller must accept the smaller viewport when Problems opens. */
+  gtk_paned_set_shrink_start_child(GTK_PANED(paned), TRUE);
 
   /* Problems panel defaults */
   s->problems_filter = 0; /* All */
 
   GtkWidget *problems = create_problems_panel(s);
   gtk_paned_set_end_child(GTK_PANED(paned), problems);
-  /* End child must be resizable so the Problems list grows/shrinks with the
-   * splitter. */
-  gtk_paned_set_resize_end_child(GTK_PANED(paned), TRUE);
+  /* Keep the Problems height on window resize; dragging still changes it. */
+  gtk_paned_set_resize_end_child(GTK_PANED(paned), FALSE);
   gtk_paned_set_shrink_end_child(GTK_PANED(paned), TRUE);
 
   /* Keep a compact default height (~3 rows), but allow user resizing.
@@ -21837,7 +21815,7 @@ static void on_activate(GtkApplication *app, gpointer user_data) {
   s->problems_last_end_px = 0;
   s->problems_want_end_px = s->problems_default_end_px;
   s->problems_collapsed_pos = -1;
-  s->problems_collapsed = FALSE;
+  s->problems_collapsed = TRUE;
 
   gtk_box_append(GTK_BOX(vbox), paned);
   // Set initial position after first layout; keep id so we can cancel on close.

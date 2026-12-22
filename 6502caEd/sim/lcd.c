@@ -229,15 +229,16 @@ static int ddram_addr(const lcd_t *lcd, int col, int row) {
      * 2-line: row 0 starts at $00, row 1 starts at $40
      * 4-line (20×4): row 0=$00, row 1=$40, row 2=$14, row 3=$54 */
     static const int row_base[4] = {0x00, 0x40, 0x14, 0x54};
-    if (row < 0 || row >= lcd->rows) return -1;
+    if (row < 0 || row >= lcd->rows || row >= 4) return -1;
     if (col < 0 || col >= lcd->cols) return -1;
     return row_base[row] + col;
 }
 
 /* Set busy flag for a given duration in nanoseconds */
 static void set_busy(lcd_t *lcd, uint64_t duration_ns) {
-    if (!lcd->strict_timing) return;
     uint64_t cycles = (duration_ns * lcd->cpu_hz) / 1000000000UL;
+    lcd->diagnostic_busy_until_cycles = lcd->cpu_cycles + cycles;
+    if (!lcd->strict_timing) return;
     lcd->busy_until_cycles = lcd->cpu_cycles + cycles;
 }
 
@@ -364,8 +365,8 @@ static void execute_command(lcd_t *lcd, bool rs, uint8_t data) {
 
 void lcd_init(lcd_t *lcd, int cols, int rows, uint64_t cpu_hz) {
     memset(lcd, 0, sizeof(*lcd));
-    lcd->cols    = cols > 0 ? cols : 20;
-    lcd->rows    = rows > 0 ? rows : 4;
+    lcd->cols    = cols > 0 && cols <= 40 ? cols : 20;
+    lcd->rows    = rows > 0 && rows <= 4 ? rows : 4;
     lcd->cpu_hz  = cpu_hz > 0 ? cpu_hz : 1000000;
     lcd_reset(lcd);
 }
@@ -389,6 +390,10 @@ void lcd_reset(lcd_t *lcd) {
     lcd->busy_until_cycles = 0;
     lcd->init_step      = 0;
     lcd->initialised    = false;
+    lcd->warning = LCD_WARNING_NONE;
+    lcd->warning_sequence = lcd->warning_cycle = 0;
+    lcd->diagnostic_busy_until_cycles = 0;
+    lcd->diagnostic_rs = lcd->diagnostic_rw = false;
     lcd->blink_cycle    = 0;
     lcd->blink_state    = false;
 }
@@ -405,7 +410,40 @@ void lcd_tick(lcd_t *lcd) {
     }
 }
 
+void lcd_clear_warning(lcd_t *lcd) {
+    lcd->warning = LCD_WARNING_NONE;
+    lcd->warning_cycle = 0;
+}
+
+const char *lcd_warning_message(lcd_warning_t warning) {
+    switch (warning) {
+    case LCD_WARNING_BUSY_WRITE: return "Write while LCD busy";
+    case LCD_WARNING_UNINITIALISED_DATA: return "Display data before LCD initialisation";
+    case LCD_WARNING_NIBBLE_CONTROL: return "RS/RW changed between 4-bit nibbles";
+    default: return "OK";
+    }
+}
+
 uint8_t lcd_strobe(lcd_t *lcd, bool rs, bool rw, uint8_t data, bool *busy_out) {
+    lcd_warning_t warning = LCD_WARNING_NONE;
+    if (!rw && rs && !lcd->initialised)
+        warning = LCD_WARNING_UNINITIALISED_DATA;
+    else if (!rw && lcd->initialised && lcd->cpu_cycles < lcd->diagnostic_busy_until_cycles)
+        warning = LCD_WARNING_BUSY_WRITE;
+    if (!lcd->bus_8bit) {
+        if (lcd->nibble_pending) {
+            if (rs != lcd->diagnostic_rs || rw != lcd->diagnostic_rw)
+                warning = LCD_WARNING_NIBBLE_CONTROL;
+        } else {
+            lcd->diagnostic_rs = rs;
+            lcd->diagnostic_rw = rw;
+        }
+    }
+    if (warning != LCD_WARNING_NONE) {
+        lcd->warning = warning;
+        lcd->warning_cycle = lcd->cpu_cycles;
+        lcd->warning_sequence++;
+    }
     bool busy = lcd->strict_timing &&
                 (lcd->cpu_cycles < lcd->busy_until_cycles);
     if (busy_out) *busy_out = busy;
@@ -504,11 +542,11 @@ uint8_t lcd_get_char(const lcd_t *lcd, int col, int row) {
      * Display shift applies within each row's 40-column logical space.
      * We compute the shifted column then map to the correct DDRAM address. */
     static const int row_base[4] = {0x00, 0x40, 0x14, 0x54};
-    if (row < 0 || row >= lcd->rows) return 0x20;
+    if (row < 0 || row >= lcd->rows || row >= 4) return 0x20;
     if (col < 0 || col >= lcd->cols) return 0x20;
     int shifted_col = (col + lcd->shift_offset + 40) % 40;
     int addr = row_base[row] + shifted_col;
-    if (addr >= LCD_DDRAM_SIZE) return 0x20;
+    if (addr < 0 || addr >= LCD_DDRAM_SIZE) return 0x20;
     return lcd->ddram[addr];
 }
 

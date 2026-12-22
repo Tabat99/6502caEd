@@ -1,3 +1,4 @@
+#include <glib/gstdio.h>
 /* sd_gtk.c — GTK4 SD card emulation panel */
 #include "sd_gtk.h"
 #include "sim_gtk.h"
@@ -29,20 +30,17 @@ static void write_spi_pin(struct sim_win_t *w, const spi_pin_t *pin, int val) {
  * Diagnostics — print SPI bytes to terminal when enabled
  * ---------------------------------------------------------------------- */
 
-static bool sd_diag_enabled = false;  /* toggle with SD diag checkbox */
-
-static FILE *sd_diag_fp = NULL;  /* log file, NULL = stderr */
 
 static void sd_diag_push(struct sim_win_t *w, const char *s) {
     (void)w;
-    FILE *f = sd_diag_fp ? sd_diag_fp : stderr;
+    FILE *f = w->sd_ui.diag_fp ? w->sd_ui.diag_fp : stderr;
     fputs(s, f);
     fflush(f);
 }
 
 static void sd_diag_byte(struct sim_win_t *w, const char *prefix,
                          uint8_t mosi_byte, uint8_t miso_byte) {
-    if (!sd_diag_enabled) return;
+    if (!w->sd_ui.diag_enabled) return;
     char buf[32];
     snprintf(buf, sizeof(buf), "%s MOSI:%02X MISO:%02X\n",
              prefix, mosi_byte, miso_byte);
@@ -71,26 +69,26 @@ void sd_ui_via_changed(struct sim_win_t *w, int via_idx) {
 
     if (!ui->sd.fp) {
         /* No card — drive MISO high, log state if diag on */
-        if (sd_diag_enabled) {
-            static bool last_cs2 = true;
-            static int  no_card_sck_count = 0;
-            if (cs != last_cs2) {
+        if (w->sd_ui.diag_enabled) {
+            
+            
+            if (cs != ui->last_cs2) {
                 char buf[64];
                 snprintf(buf, sizeof(buf),
-                         "[SD] NO CARD  CS=%d->%d\n", last_cs2, cs);
+                         "[SD] NO CARD  CS=%d->%d\n", ui->last_cs2, cs);
                 sd_diag_push(w, buf);
-                last_cs2 = cs;
-                no_card_sck_count = 0;
+                ui->last_cs2 = cs;
+                ui->no_card_sck_count = 0;
             } else if (!cs) {
                 /* CS selected but no card — count SCK pulses */
                 bool sck_last2 = ui->sd.sck_last;
                 if (!sck_last2 && sck) {
-                    no_card_sck_count++;
-                    if (no_card_sck_count <= 16 || (no_card_sck_count % 8)==0) {
+                    ui->no_card_sck_count++;
+                    if (ui->no_card_sck_count <= 16 || (ui->no_card_sck_count % 8)==0) {
                         char buf[48];
                         snprintf(buf, sizeof(buf),
                                  "[SD] NO CARD  SCK pulse #%d\n",
-                                 no_card_sck_count);
+                                 ui->no_card_sck_count);
                         sd_diag_push(w, buf);
                     }
                 }
@@ -104,47 +102,46 @@ void sd_ui_via_changed(struct sim_win_t *w, int via_idx) {
     }
 
     /* Track bit count for diagnostics */
-    static uint8_t diag_mosi_byte = 0;
-    static uint8_t diag_miso_byte = 0;
-    static int     diag_bits = 0;
-    static bool    diag_cs_last = true;
+    
+    
+    
+    
 
     bool sck_last = ui->sd.sck_last;
     bool sck_rise = !sck_last && sck;
-    bool cs_fall  = diag_cs_last && !cs;
+    bool cs_fall  = ui->diag_cs_last && !cs;
 
     if (cs_fall) {
-        diag_bits = 0;
-        diag_mosi_byte = 0;
-        diag_miso_byte = 0;
-        if (sd_diag_enabled) sd_diag_push(w, "[SD] CS low\n");
+        ui->diag_bits = 0;
+        ui->diag_mosi_byte = 0;
+        ui->diag_miso_byte = 0;
+        if (w->sd_ui.diag_enabled) sd_diag_push(w, "[SD] CS low\n");
     }
-    if (!cs && diag_cs_last != cs)
-        if (cs && sd_diag_enabled) sd_diag_push(w, "[SD] CS high\n");
-    diag_cs_last = cs;
+    if (cs && !ui->diag_cs_last && w->sd_ui.diag_enabled) sd_diag_push(w, "[SD] CS high\n");
+    ui->diag_cs_last = cs;
 
     int miso = sd_update(&ui->sd, cs, sck, mosi);
     write_spi_pin(w, &c->miso, miso);
     ui->miso_last = miso;
 
     /* Accumulate bits for diagnostics — limit to first 64 bytes */
-    if (sd_diag_enabled && !cs && sck_rise) {
-        static int diag_total_bytes = 0;
-        if (cs_fall) diag_total_bytes = 0;
-        diag_mosi_byte = (diag_mosi_byte << 1) | (mosi ? 1 : 0);
-        diag_miso_byte = (diag_miso_byte << 1) | (miso ? 1 : 0);
-        diag_bits++;
-        if (diag_bits == 8) {
-            if (diag_total_bytes < 64) {
-                sd_diag_byte(w, "[SD]", diag_mosi_byte, diag_miso_byte);
-                diag_total_bytes++;
-                if (diag_total_bytes == 64) {
+    if (w->sd_ui.diag_enabled && !cs && sck_rise) {
+        
+        if (cs_fall) ui->diag_total_bytes = 0;
+        ui->diag_mosi_byte = (ui->diag_mosi_byte << 1) | (mosi ? 1 : 0);
+        ui->diag_miso_byte = (ui->diag_miso_byte << 1) | (miso ? 1 : 0);
+        ui->diag_bits++;
+        if (ui->diag_bits == 8) {
+            if (ui->diag_total_bytes < 64) {
+                sd_diag_byte(w, "[SD]", ui->diag_mosi_byte, ui->diag_miso_byte);
+                ui->diag_total_bytes++;
+                if (ui->diag_total_bytes == 64) {
                     sd_diag_push(w, "[SD] ... (truncated at 64 bytes)\n");
                 }
             }
-            diag_bits = 0;
-            diag_mosi_byte = 0;
-            diag_miso_byte = 0;
+            ui->diag_bits = 0;
+            ui->diag_mosi_byte = 0;
+            ui->diag_miso_byte = 0;
         }
     }
 }
@@ -194,7 +191,9 @@ static void remember_sd_image(struct sim_win_t *w) {
 }
 
 static void attach_response_cb(GObject *src, GAsyncResult *res, gpointer ud) {
-    struct sim_win_t *w = (struct sim_win_t *)ud;
+    g_autoptr(GtkWindow) parent = GTK_WINDOW(ud);
+    struct sim_win_t *w = g_object_get_data(G_OBJECT(parent),"sim-owner");
+    if (!w || w->closing) return;
     GtkFileDialog *dlg = GTK_FILE_DIALOG(src);
     GError *err = NULL;
     GFile *file = gtk_file_dialog_open_finish(dlg, res, &err);
@@ -202,6 +201,7 @@ static void attach_response_cb(GObject *src, GAsyncResult *res, gpointer ud) {
     char *path = g_file_get_path(file);
     g_object_unref(file);
     if (path) {
+        sim_pause(&w->sim);
         if (sd_open(&w->sd_ui.sd, path)) {
             remember_sd_image(w);
             update_status_label(w);
@@ -217,14 +217,14 @@ static void attach_response_cb(GObject *src, GAsyncResult *res, gpointer ud) {
 
 static void on_sd_diag_toggled(GtkCheckButton *chk, gpointer ud) {
     struct sim_win_t *w = (struct sim_win_t *)ud;
-    sd_diag_enabled = gtk_check_button_get_active(chk);
-    if (sd_diag_enabled) {
-        /* Open log file in home dir */
-        char path[512];
-        snprintf(path, sizeof(path), "%s/sd_diag.log", g_get_home_dir());
-        sd_diag_fp = fopen(path, "w");
-        if (!sd_diag_fp) sd_diag_fp = NULL; /* fall back to stderr */
-        FILE *f = sd_diag_fp ? sd_diag_fp : stderr;
+    pthread_mutex_lock(&w->sim.state_lock);
+    w->sd_ui.diag_enabled = gtk_check_button_get_active(chk);
+    if (w->sd_ui.diag_enabled) {
+        gchar *path=NULL;
+        int fd=g_file_open_tmp("6502caed-sd-diag-XXXXXX",&path,NULL);
+        w->sd_ui.diag_fp=fd>=0 ? fdopen(fd,"w") : NULL;
+        if(fd>=0 && !w->sd_ui.diag_fp) { g_close(fd,NULL); if(path) remove(path); }
+        FILE *f = w->sd_ui.diag_fp ? w->sd_ui.diag_fp : stderr;
         if (w) {
             sd_ui_t *ui = &w->sd_ui;
             fprintf(f, "[SD] Diag ON  enabled=%d fp=%s cfg.enabled=%d\n",
@@ -235,13 +235,15 @@ static void on_sd_diag_toggled(GtkCheckButton *chk, gpointer ud) {
         }
         /* Print log path to stderr so user knows where to look */
         fprintf(stderr, "[SD] Logging to: %s\n",
-                sd_diag_fp ? path : "stderr");
+                w->sd_ui.diag_fp ? path : "stderr");
+        g_free(path);
         fflush(stderr);
     } else {
-        if (sd_diag_fp) { fclose(sd_diag_fp); sd_diag_fp = NULL; }
+        if (w->sd_ui.diag_fp) { fclose(w->sd_ui.diag_fp); w->sd_ui.diag_fp = NULL; }
         fprintf(stderr, "[SD] Diag OFF\n");
         fflush(stderr);
     }
+    pthread_mutex_unlock(&w->sim.state_lock);
 }
 
 static void on_attach_clicked(GtkButton *btn, gpointer ud) {
@@ -258,7 +260,7 @@ static void on_attach_clicked(GtkButton *btn, gpointer ud) {
     g_list_store_append(filters, ff);
     gtk_file_dialog_set_filters(dlg, G_LIST_MODEL(filters));
     gtk_file_dialog_open(dlg, GTK_WINDOW(w->window), NULL,
-                         attach_response_cb, w);
+                         attach_response_cb, g_object_ref(w->window));
     g_object_unref(ff);
     g_object_unref(filters);
     g_object_unref(dlg);
@@ -267,6 +269,7 @@ static void on_attach_clicked(GtkButton *btn, gpointer ud) {
 static void on_eject_clicked(GtkButton *btn, gpointer ud) {
     (void)btn;
     struct sim_win_t *w = (struct sim_win_t *)ud;
+    sim_pause(&w->sim);
     sd_close(&w->sd_ui.sd);
     remember_sd_image(w);
     update_status_label(w);
@@ -330,7 +333,8 @@ static void create_ok_cb(GtkButton *btn, gpointer ud) {
         g_object_unref(ad);
         return;
     }
-    if (sd_open(&w->sd_ui.sd, path)) {
+    sim_pause(&w->sim);
+        if (sd_open(&w->sd_ui.sd, path)) {
         remember_sd_image(w);
         update_status_label(w);
     } else {
@@ -351,6 +355,7 @@ static void on_create_clicked(GtkButton *btn, gpointer ud) {
     GtkWidget *dlg = gtk_window_new();
     gtk_window_set_title(GTK_WINDOW(dlg), "Create SD Card Image");
     gtk_window_set_transient_for(GTK_WINDOW(dlg), GTK_WINDOW(w->window));
+    gtk_window_set_destroy_with_parent(GTK_WINDOW(dlg), TRUE);
     gtk_window_set_modal(GTK_WINDOW(dlg), TRUE);
     gtk_window_set_default_size(GTK_WINDOW(dlg), 420, -1);
     ctx->dialog = dlg;
@@ -425,7 +430,9 @@ static void on_create_clicked(GtkButton *btn, gpointer ud) {
 }
 
 static void duplicate_save_cb(GObject *src, GAsyncResult *res, gpointer ud) {
-    struct sim_win_t *w = (struct sim_win_t *)ud;
+    g_autoptr(GtkWindow) parent = GTK_WINDOW(ud);
+    struct sim_win_t *w = g_object_get_data(G_OBJECT(parent),"sim-owner");
+    if (!w || w->closing) return;
     GtkFileDialog *dlg = GTK_FILE_DIALOG(src);
     GError *err = NULL;
     GFile *file = gtk_file_dialog_save_finish(dlg, res, &err);
@@ -434,17 +441,12 @@ static void duplicate_save_cb(GObject *src, GAsyncResult *res, gpointer ud) {
     g_object_unref(file);
     if (!dest) return;
 
-    /* Copy the image file */
-    FILE *src_f = fopen(w->sd_ui.sd.image_path, "rb");
-    FILE *dst_f = fopen(dest, "wb");
-    if (src_f && dst_f) {
-        uint8_t buf[65536];
-        size_t n;
-        while ((n = fread(buf, 1, sizeof(buf), src_f)) > 0)
-            fwrite(buf, 1, n, dst_f);
+    sim_pause(&w->sim);
+    if (!w->sd_ui.sd.fp || fflush(w->sd_ui.sd.fp)!=0 ||
+        !sd_duplicate_image(w->sd_ui.sd.image_path,dest)) {
+        GtkAlertDialog *ad=gtk_alert_dialog_new("Duplicate failed. Choose a new filename and check disk space.");
+        gtk_alert_dialog_show(ad,GTK_WINDOW(w->window)); g_object_unref(ad);
     }
-    if (src_f) fclose(src_f);
-    if (dst_f) fclose(dst_f);
     g_free(dest);
 }
 
@@ -457,7 +459,7 @@ static void on_duplicate_clicked(GtkButton *btn, gpointer ud) {
     gtk_file_dialog_set_title(dlg, "Save Duplicate Image As");
     gtk_file_dialog_set_initial_name(dlg, "sdcard_copy.img");
     gtk_file_dialog_save(dlg, GTK_WINDOW(w->window), NULL,
-                         duplicate_save_cb, w);
+                         duplicate_save_cb, g_object_ref(w->window));
     g_object_unref(dlg);
 }
 
@@ -483,26 +485,32 @@ static void timing_changed(GtkSpinButton *spin, gpointer ud) {
         (uint32_t)gtk_spin_button_get_value(GTK_SPIN_BUTTON(ui->timing_spin[2])),
         (uint32_t)gtk_spin_button_get_value(GTK_SPIN_BUTTON(ui->timing_spin[3]))
     };
+    pthread_mutex_lock(&w->sim.state_lock);
     sd_set_timing(&ui->sd, &t);
     ui->cfg.timing = ui->sd.timing;
     w->profile.sd.timing = ui->cfg.timing;
+    pthread_mutex_unlock(&w->sim.state_lock);
 }
 
 static void timing_defaults(GtkButton *button, gpointer ud) {
     (void)button;
     struct sim_win_t *w = ud;
+    pthread_mutex_lock(&w->sim.state_lock);
     w->sd_ui.cfg.timing = (sd_timing_t)SD_TIMING_DEFAULTS;
     sd_set_timing(&w->sd_ui.sd, &w->sd_ui.cfg.timing);
     w->profile.sd.timing = w->sd_ui.cfg.timing;
+    pthread_mutex_unlock(&w->sim.state_lock);
     timing_sync_widgets(w);
 }
 
 static void on_strict_toggled(GtkCheckButton *chk, gpointer ud) {
     struct sim_win_t *w = (struct sim_win_t *)ud;
     bool strict = gtk_check_button_get_active(chk);
+    pthread_mutex_lock(&w->sim.state_lock);
     w->sd_ui.cfg.strict = strict;
     w->profile.sd.strict = strict;
     w->sd_ui.sd.strict  = strict;
+    pthread_mutex_unlock(&w->sim.state_lock);
 }
 
 /* -------------------------------------------------------------------------
@@ -663,8 +671,10 @@ void sd_ui_apply_cfg(struct sim_win_t *w, const spi_cfg_t *cfg) {
     if (path[0] && (!ui->sd.fp || old_mode != ui->sd.card_mode ||
                     old_read_only != cfg->read_only ||
                     strcmp(path, mounted_path) != 0)) {
-        if (!sd_open(&ui->sd, path))
+        if (!sd_open(&ui->sd, path)) {
+            sd_close(&ui->sd);
             g_warning("SD profile: unable to open image: %s", path);
+        }
     }
     if (ui->btn_strict)
         gtk_check_button_set_active(GTK_CHECK_BUTTON(ui->btn_strict),

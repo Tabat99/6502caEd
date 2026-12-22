@@ -99,10 +99,21 @@ struct sim_win_t {
     uint8_t ifr;
   } via_snap[2];
 
+  /* Eight-byte debugger memory editor (GUI state; memory access is locked). */
+  GtkWidget *mini_address, *mini_go, *mini_bytes[128], *mini_write, *mini_status;
+  uint32_t mini_base;
+  unsigned mini_mask;
+  GtkWidget *mini_rows[32], *mini_ascii[32], *mini_prev, *mini_next;
+  bool mini_pending[128];
+  bool mini_sync, mini_dirty;
+  char mini_message[128];
+
   /* Simulator state */
   sim_t sim;
   simcfg_t cfg;
   guint update_timer;
+  bool closing;
+  bool disasm_refresh_pending;
 
   /* Per-ROM-range userdata for IO dispatch callbacks */
   struct {
@@ -147,5 +158,6 @@ void sim_win_send_key(sim_win_t *w, char ch);
 
 /* Accessors for main.c to attach data to simulator window */
 GtkWidget *sim_win_get_window(sim_win_t *w);
+void       sim_win_set_disasm_undoc(sim_win_t *w, bool enabled);
 void       sim_win_set_app_state(sim_win_t *w, void *app_state);
 void       sim_win_set_project_dir(sim_win_t *w, const char *dir);

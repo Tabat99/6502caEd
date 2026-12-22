@@ -110,6 +110,7 @@ typedef struct {
     bool        crc_enabled;    /* CMD59: command and write-data CRC checking */
     uint8_t     status;         /* sticky second byte of CMD13 R2 */
     uint64_t    erase_start, erase_end;
+    uint64_t    erase_offset, erase_remaining, erase_next_cycle;
     bool        erase_start_valid, erase_end_valid;
     uint32_t    written_blocks; /* successful writes since CMD25/CMD24 */
 
@@ -155,6 +156,7 @@ void sd_close(sd_t *sd);
 
 /* Create a new card image file of given size — returns true on success */
 bool sd_create(const char *path, uint64_t size_bytes);
+bool sd_duplicate_image(const char *src, const char *dest);
 
 /* Advance internal timers by one CPU cycle */
 void sd_tick(sd_t *sd);

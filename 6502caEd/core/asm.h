@@ -15,6 +15,9 @@
 int asm_disasm_6502(const uint8_t *mem, uint16_t pc,
                     char *out, size_t out_sz);
 
+int asm_disasm_6502_ex(const uint8_t *mem, uint16_t pc, char *out,
+                       size_t out_sz, bool allow_undoc);
+
 // 65C02 disassembly helper (same format/contract as asm_disasm_6502).
 int asm_disasm_65c02(const uint8_t *mem, uint16_t pc,
                      char *out, size_t out_sz);

@@ -23,6 +23,33 @@ static uint64_t timing_cycles(const sd_t *sd, uint32_t us);
 #include <string.h>
 #include <stdlib.h>
 #include <stdio.h>
+#include <sys/stat.h>
+#ifndef _WIN32
+#include <fcntl.h>
+#include <unistd.h>
+#endif
+static bool regular_file(FILE *f) {
+    struct stat st;
+    return f && fstat(fileno(f), &st)==0 && S_ISREG(st.st_mode);
+}
+
+/* Reject devices/FIFOs before reading; POSIX nonblocking open avoids FIFO hangs
+ * if a path is exchanged between validation and open. */
+static FILE *open_image_file(const char *path, bool read_only) {
+    struct stat st;
+    if (!path || stat(path,&st)!=0 || !S_ISREG(st.st_mode)) return NULL;
+#ifdef _WIN32
+    FILE *f=fopen(path,read_only?"rb":"r+b");
+#else
+    int fd=open(path,(read_only?O_RDONLY:O_RDWR)|O_NONBLOCK);
+    if(fd<0) return NULL;
+    if(fstat(fd,&st)!=0 || !S_ISREG(st.st_mode)) { close(fd); return NULL; }
+    FILE *f=fdopen(fd,read_only?"rb":"r+b");
+    if(!f) close(fd);
+#endif
+    if(f && !regular_file(f)) { fclose(f); return NULL; }
+    return f;
+}
 
 /* Use 64-bit offsets on Windows as well as POSIX. */
 static bool image_seek(FILE *fp, uint64_t offset) {
@@ -444,22 +471,13 @@ static void execute_cmd(sd_t *sd) {
         } else if (!sd->erase_start_valid || !sd->erase_end_valid || sd->erase_end < sd->erase_start) {
             resp_r1(sd, SD_R1_ERASE_SEQ);
         } else {
-            uint8_t erased[4096];memset(erased, 0xFF, sizeof erased);
-            uint64_t left = sd->erase_end - sd->erase_start + SD_BLOCK_SIZE;
-            bool ok = image_seek(sd->fp, sd->erase_start);
-            while (ok && left) {
-                size_t n = left > sizeof erased ? sizeof erased : (size_t)left;
-                ok = fwrite(erased, 1, n, sd->fp) == n;
-                left -= n;
-            }
-            if (ok) ok = fflush(sd->fp) == 0;
-            resp_r1(sd, ok ? SD_R1_READY : SD_R1_PARAM_ERR);
-            if (!ok) sd->status |= 0x04;
-            if (ok && sd->strict) {
-                sd->pending_data_state = SD_STATE_BUSY;
-                sd->busy_next_state = SD_STATE_IDLE;
-                sd->busy_until = sd->cpu_cycles + timing_cycles(sd, sd->timing.erase_us);
-            }
+            sd->erase_offset = sd->erase_start;
+            sd->erase_remaining = sd->erase_end - sd->erase_start + SD_BLOCK_SIZE;
+            sd->erase_next_cycle = sd->cpu_cycles;
+            resp_r1(sd, SD_R1_READY);
+            sd->pending_data_state = SD_STATE_BUSY;
+            sd->busy_next_state = SD_STATE_IDLE;
+            sd->busy_until = sd->cpu_cycles + timing_cycles(sd, sd->timing.erase_us);
         }
         sd->erase_start_valid = sd->erase_end_valid = false;
         sd->state = SD_STATE_RESPONSE;
@@ -566,9 +584,12 @@ void sd_reset(sd_t *sd) {
 }
 
 bool sd_open(sd_t *sd, const char *path) {
-    sd_close(sd);
-    FILE *f = fopen(path, sd->read_only ? "rb" : "r+b");
+    if (!path || strlen(path) >= sizeof sd->image_path) return false;
+    char saved_path[sizeof sd->image_path];
+    strcpy(saved_path,path);
+    FILE *f = open_image_file(saved_path,sd->read_only);
     if (!f) return false;
+    if (!regular_file(f)) { fclose(f); return false; }
 #ifdef _WIN32
     if (_fseeki64(f, 0, SEEK_END) != 0) { fclose(f); return false; }
     int64_t sz = _ftelli64(f);
@@ -594,6 +615,7 @@ bool sd_open(sd_t *sd, const char *path) {
         }
     }
     rewind(f);
+    sd_close(sd);
     sd->fp = f;
     sd->capacity = (uint64_t)sz;
     if (sd->card_mode == 1)
@@ -602,7 +624,7 @@ bool sd_open(sd_t *sd, const char *path) {
         sd->is_sdhc = true;
     else
         sd->is_sdhc = (sd->capacity > 2ULL * 1024 * 1024 * 1024);
-    strncpy(sd->image_path, path, sizeof(sd->image_path) - 1);
+    strncpy(sd->image_path, saved_path, sizeof(sd->image_path) - 1);
 
     sd->image_path[sizeof(sd->image_path) - 1] = 0;
     build_csd(sd);
@@ -623,7 +645,7 @@ bool sd_create(const char *path, uint64_t size_bytes) {
     /* Round to block boundary */
     size_bytes = (size_bytes / SD_BLOCK_SIZE) * SD_BLOCK_SIZE;
 
-    FILE *f = fopen(path, "wb");
+    FILE *f = fopen(path, "wbx");
     if (!f) return false;
 
     /* Write in chunks to avoid huge malloc */
@@ -632,15 +654,45 @@ bool sd_create(const char *path, uint64_t size_bytes) {
     uint64_t remaining = size_bytes;
     while (remaining > 0) {
         size_t n = (remaining > sizeof(chunk)) ? sizeof(chunk) : (size_t)remaining;
-        if (fwrite(chunk, 1, n, f) != n) { fclose(f); return false; }
+        if (fwrite(chunk, 1, n, f) != n) { fclose(f); remove(path); return false; }
         remaining -= n;
     }
-    fclose(f);
+    if (fclose(f)!=0) { remove(path); return false; }
     return true;
 }
 
+bool sd_duplicate_image(const char *src, const char *dest) {
+    if (!src || !dest) return false;
+    FILE *in=open_image_file(src,true);
+    if (!regular_file(in)) { if(in) fclose(in); return false; }
+    FILE *out=fopen(dest,"wbx");
+    if (!out) { fclose(in); return false; }
+    unsigned char buf[65536]; size_t n; bool ok=true;
+    while ((n=fread(buf,1,sizeof buf,in))>0) {
+        if (fwrite(buf,1,n,out)!=n) { ok=false; break; }
+    }
+    if (ferror(in)) ok=false;
+    if (fclose(in)!=0) ok=false;
+    if (fclose(out)!=0) ok=false;
+    if (!ok) remove(dest);
+    return ok;
+}
+
 void sd_tick(sd_t *sd) {
-    if (sd->enabled) sd->cpu_cycles++;
+    if (!sd->enabled) return;
+    sd->cpu_cycles++;
+    if (sd->erase_remaining && sd->cpu_cycles >= sd->erase_next_cycle) {
+        uint8_t erased[4096]; memset(erased,0xff,sizeof erased);
+        size_t n=sd->erase_remaining > sizeof erased ? sizeof erased : (size_t)sd->erase_remaining;
+        if (sd->read_only || !image_seek(sd->fp,sd->erase_offset) ||
+            fwrite(erased,1,n,sd->fp)!=n) {
+            sd->status |= 0x04; sd->erase_remaining=0;
+        } else {
+            sd->erase_offset+=n; sd->erase_remaining-=n;
+            if (!sd->erase_remaining && fflush(sd->fp)!=0) sd->status |= 0x04;
+        }
+        sd->erase_next_cycle=sd->cpu_cycles+1024;
+    }
 }
 
 void sd_set_cpu_hz(sd_t *sd, uint64_t cpu_hz) {
@@ -726,7 +778,7 @@ static void load_next_miso(sd_t *sd) {
         break;
 
     case SD_STATE_BUSY:
-        if (!sd->strict || sd->cpu_cycles >= sd->busy_until) {
+        if (!sd->erase_remaining && (!sd->strict || sd->cpu_cycles >= sd->busy_until)) {
             sd->miso_byte = 0xFF;
             sd->state = sd->busy_next_state;
             sd->busy_next_state = SD_STATE_IDLE;

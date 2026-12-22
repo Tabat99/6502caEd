@@ -1,6 +1,7 @@
 /* lcd_gtk.c — GTK4 rendering for HD44780 LCD emulation */
 #include "lcd_gtk.h"
 #include "sim_gtk.h"
+#include "lcd_warning_gtk.h"
 #include <math.h>
 #include <string.h>
 #include <stdio.h>
@@ -109,7 +110,9 @@ void lcd_ui_via_changed(struct sim_win_t *w, int via_idx) {
             data >>= 4;
 
         bool busy = false;
-        uint8_t result = lcd_strobe(&ui->lcd, rs, rw, data, &busy);
+        uint64_t previous_warning = ui->lcd.warning_sequence;
+    uint8_t result = lcd_strobe(&ui->lcd, rs, rw, data, &busy);
+    lcd_warning_maybe_pause(w, previous_warning);
 
         /* For read operations, leave the final value on the VIA input pins. */
         if (rw) {
@@ -275,7 +278,7 @@ GtkWidget *lcd_ui_create(struct sim_win_t *w) {
     lcd_cfg_t *cfg = &ui->cfg;
 
     /* Initialise LCD core */
-    lcd_init(&ui->lcd, cfg->cols, cfg->rows, 1000000);
+    lcd_init(&ui->lcd, cfg->cols, cfg->rows, ui->lcd.cpu_hz ? ui->lcd.cpu_hz : 1000000);
     lcd_set_strict(&ui->lcd, cfg->strict);
     ui->e_last = false;
 
@@ -332,6 +335,7 @@ GtkWidget *lcd_ui_create(struct sim_win_t *w) {
     gtk_box_append(GTK_BOX(panel), da);
     ui->drawing = da;
 
+    lcd_warning_controls(w, panel);
     return panel;
 }
 
@@ -339,6 +343,7 @@ GtkWidget *lcd_ui_create(struct sim_win_t *w) {
  * Public API
  * ------------------------------------------------------------------------- */
 void lcd_ui_update(struct sim_win_t *w) {
+    lcd_warning_refresh(w);
     lcd_ui_t *ui = &w->lcd_ui;
     if (!ui->cfg.enabled) return;
 

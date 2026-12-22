@@ -49,7 +49,7 @@ void spi_cfg_defaults(spi_cfg_t *cfg) {
 }
 
 bool spi_pin_parse(const char *s, spi_pin_t *pin) {
-    if (!s || !pin) return false;
+    if (!s || !pin || strlen(s)!=3 || (toupper((unsigned char)s[1])!='A' && toupper((unsigned char)s[1])!='B')) return false;
     /* Format: "1B3" — digit, A/B, digit */
     int via  = s[0] - '0';
     int port = (toupper((unsigned char)s[1]) == 'B') ? 1 : 0;

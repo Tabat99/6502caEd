@@ -20,7 +20,7 @@ static void usage(void) {
       stderr,
       "6502ca - 6502/65C02 assembler (WIP)\n"
       "Usage: 6502ca <input.asm> [-o out.bin|--out out.bin] [--cpu "
-      "6502|6502u|65c02] [--undoc]\n"
+      "6502|6502u|65c02|65816] [--undoc]\n"
       "              [--start <expr>] [--end <expr>]\n"
       "              [-I <dir>]...\n"
       "\n"
@@ -82,7 +82,7 @@ static bool push_include_path(const char ***paths, size_t *count, size_t *cap,
 int main(int argc, char **argv) {
   const char *in_path = NULL;
   const char *out_path = NULL;
-  const char *cpu_name = "6502";
+  const char *cpu_name = "65c02";
   const char *start_expr = NULL;
   const char *end_expr = NULL;
   bool allow_undoc = false;
@@ -379,6 +379,11 @@ int main(int argc, char **argv) {
   diags_init(&diags);
   defs_t defs;
   defs_init(&defs);
+  /* Seed the preprocessor with the selected CPU; a .cpu directive may override it. */
+  const char *cpu_seed = asm_cpu_from_name(cpu_name) == ASM_CPU_65816 ? "65816" :
+                         asm_cpu_from_name(cpu_name) == ASM_CPU_65C02 ? "65c02" :
+                         strcmp(cpu_name, "6502u") == 0 ? "6502u" : "6502";
+  defs_set(&defs, "cpu", cpu_seed);
 
   char *pp = preproc_run(in_path, src.text, &diags, &defs, &list_hex_prefix,
                          list_hex_prefix_cli, list_bin_prefix, include_paths,
@@ -398,6 +403,8 @@ int main(int argc, char **argv) {
   if (cpuv && (strcmp(cpuv, "6503") == 0 || strcmp(cpuv, "65c02") == 0 ||
                strcmp(cpuv, "65C02") == 0)) {
     cpu_name = "65c02";
+  } else if (cpuv && strcmp(cpuv, "65816") == 0) {
+    cpu_name = "65816";
   } else if (cpuv && strcmp(cpuv, "6502") == 0) {
     cpu_name = "6502";
   } else if (cpuv && strcmp(cpuv, "6502u") == 0) {

@@ -82,6 +82,7 @@ void via_tick(via_t *v);
 
 /* Bus access from CPU */
 uint8_t via_read (via_t *v, uint8_t reg);
+uint8_t via_peek (const via_t *v, uint8_t reg); /* no IRQ acknowledgement */
 void    via_write(via_t *v, uint8_t reg, uint8_t val);
 
 /* Set port input pin states (call before via_tick for accurate timing) */

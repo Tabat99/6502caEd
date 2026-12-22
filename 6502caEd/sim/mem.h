@@ -30,10 +30,15 @@ typedef struct {
     uint32_t          size;    /* Size in bytes */
     mem_region_type_t type;
     uint8_t          *data;    /* For RAM/ROM: pointer into mem_t.ram */
+    io_read_fn        io_peek;  /* optional side-effect-free debugger read */
     io_read_fn        io_rd;   /* For IO regions */
     io_write_fn       io_wr;
     void             *io_ud;
     char              label[24];
+    bool              mirror_16; /* repeat an IO range in each 64 KiB bank */
+    const bool       *bank_enabled;
+    const uint8_t    *bank_select;
+    int               bank_filter;
 } mem_region_t;
 
 /* ---------------------------------------------------------------------------
@@ -65,6 +70,20 @@ bool mem_add_io (mem_t *m, uint32_t base, uint32_t size,
                  io_read_fn rd, io_write_fn wr, void *ud,
                  const char *label);
 
+/* Register an IO region with an explicit non-destructive debugger callback. */
+bool mem_add_io_peek(mem_t *m, uint32_t base, uint32_t size,
+                     io_read_fn rd, io_write_fn wr, io_read_fn peek,
+                     void *ud, const char *label);
+/* Profile ROM ranges: for native 24-bit memory, bank -1 mirrors the range
+ * into every bank; otherwise bank selects a physical bank. For a 16-bit
+ * banked window, match the active bank dynamically (bank 0 when disabled). */
+bool mem_add_banked_io_peek(mem_t *m, uint16_t base, uint32_t size,
+                            int bank, bool native24,
+                            const bool *bank_enabled, const uint8_t *bank_select,
+                            io_read_fn rd, io_write_fn wr, io_read_fn peek,
+                            void *ud, const char *label);
+uint8_t mem_debug_read(uint32_t addr, void *ud);
+
 /* Load a binary file into RAM at given offset, returns bytes loaded or -1 */
 int  mem_load_bin(mem_t *m, uint32_t data_offset, const char *path);
 
@@ -72,6 +91,6 @@ int  mem_load_bin(mem_t *m, uint32_t data_offset, const char *path);
 uint8_t mem_read (uint32_t addr, void *ud);   /* ud = mem_t* */
 void    mem_write(uint32_t addr, uint8_t val, void *ud);
 
-/* Direct RAM access (bypasses region dispatch, for debugger) */
+/* Debugger access: peek honours mappings without bus-read side effects. */
 uint8_t mem_peek(mem_t *m, uint32_t addr);
 void    mem_poke(mem_t *m, uint32_t addr, uint8_t val);

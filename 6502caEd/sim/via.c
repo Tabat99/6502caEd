@@ -130,6 +130,12 @@ uint8_t via_read(via_t *v, uint8_t reg) {
     return 0xFF;
 }
 
+uint8_t via_peek(const via_t *v, uint8_t reg) {
+    via_t copy = *v;
+    copy.irq_fn = NULL;
+    return via_read(&copy,reg);
+}
+
 void via_write(via_t *v, uint8_t reg, uint8_t val) {
     reg &= 0xF;
     switch (reg) {

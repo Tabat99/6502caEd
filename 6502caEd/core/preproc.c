@@ -39,6 +39,18 @@ static void once_add(const char *path) {
 
 // Forward decls (sbuf is defined later in this file)
 typedef struct sbuf_t sbuf_t;
+struct sbuf_t {
+    char* p;
+    size_t len;
+    size_t cap;
+    size_t expansions;
+    bool failed;
+};
+
+#define PP_MAX_BYTES (16u * 1024u * 1024u)
+#define PP_MAX_EXPANSIONS 262144u
+
+
 /* Append a single character to the string buffer. */
 static bool sbuf_putc(sbuf_t* b, char c);
 /* Append n bytes from s to the string buffer. */
@@ -547,6 +559,7 @@ static bool pp_expand_includes_rec(const char* file, const char* in_text, sbuf_t
     const char* p = in_text;
     unsigned line_no = 1;
     while (*p) {
+        if (out->failed) return false;
         const char* ls = p;
         const char* le = ls;
         while (*le && *le != '\n') le++;
@@ -966,21 +979,19 @@ static const macro_entry_t* macros_get(const macros_t* m, sv_t name) {
     }
 }
 // --- tiny growable buffer ---
-struct sbuf_t {
-    char* p;
-    size_t len;
-    size_t cap;
-};
-
 /* Ensure the string buffer has room for add more bytes.
  * Doubles capacity until sufficient, starting at 4096. */
 static bool sbuf_reserve(sbuf_t* b, size_t add) {
+    if (b->failed || b->len > PP_MAX_BYTES || add > PP_MAX_BYTES - b->len) {
+        b->failed = true;
+        return false;
+    }
     size_t need = b->len + add + 1;
     if (need <= b->cap) return true;
     size_t ncap = b->cap ? b->cap * 2 : 4096;
     while (ncap < need) ncap *= 2;
     char* np = (char*)realloc(b->p, ncap);
-    if (!np) return false;
+    if (!np) { b->failed = true; return false; }
     b->p = np;
     b->cap = ncap;
     return true;
@@ -995,7 +1006,7 @@ static bool sbuf_putc(sbuf_t* b, char c) {
 /* Append n bytes from s to the string buffer. */
 static bool sbuf_puts_n(sbuf_t* b, const char* s, size_t n) {
     if (!sbuf_reserve(b, n)) return false;
-    memcpy(b->p + b->len, s, n);
+    if (n) memcpy(b->p + b->len, s, n);
     b->len += n;
     b->p[b->len] = 0;
     return true;
@@ -1577,10 +1588,14 @@ static bool pp_eval_if_expr(const char* file, unsigned line_no,
  *      *io_hex_prefix   — may be updated by .hexprefix directives
  * ret: newly allocated NUL-terminated preprocessed text, or empty string on error.
  *      Caller must free. */
-char* preproc_run_ex(const char* file, const char* in_text, diags_t* diags, defs_t* out_defs,
+static char* preproc_run_impl(const char* file, const char* in_text, diags_t* diags, defs_t* out_defs,
                      char* io_hex_prefix, bool hex_prefix_cli, char bin_prefix,
                      bool expand_includes,
-                     const char** include_paths, size_t include_path_count) {
+                     const char** include_paths, size_t include_path_count, unsigned pass) {
+    if (pass >= 8) {
+        diag_addf(diags, DIAG_ERROR, file, 1, 1, 1, "preprocessor pass limit exceeded");
+        return xstrdup_n("", 0);
+    }
     // First, expand .include/include directives (recursively) so later stages
     // (macros, #def, $name substitution) see a single logical stream.
     once_reset();
@@ -1598,7 +1613,8 @@ char* preproc_run_ex(const char* file, const char* in_text, diags_t* diags, defs
     if (!pp_expand_includes_rec(root_for_expand, in_text, &inc, diags, 0, expand_includes,
                                 include_paths, include_path_count,
                                 root_dir, &includeroot_dir,
-                                stack0, 1)) {
+                                stack0, 1) || inc.failed) {
+        if (inc.failed) diag_addf(diags, DIAG_ERROR, file, 1, 1, 1, "preprocessor output limit or allocation failure");
         free(root_norm);
         free(root_dir);
         free(includeroot_dir);
@@ -1631,9 +1647,11 @@ char* preproc_run_ex(const char* file, const char* in_text, diags_t* diags, defs
     // Set the default CPU to 65c02 so that `cpu` is always defined even
     // when no .cpu directive appears in the source.  A .cpu directive later
     // in the file will overwrite this via defs_set.
-    defs_set(out_defs, "cpu", "65c02");
+    if (!defs_get(out_defs, sv_from_cstr("cpu")))
+        defs_set(out_defs, "cpu", "65c02");
 
     while (*p) {
+        if (out.failed) goto expansion_failed;
         // file marker lines pass through unchanged
         if ((unsigned char)*p == PP_FILE_MARK) {
             const char* line_end = strchr(p, '\n');
@@ -2007,6 +2025,7 @@ char* preproc_run_ex(const char* file, const char* in_text, diags_t* diags, defs
                             free_split(arg_names, arg_count);
                         }
                         free(name_c);
+                        if (body.failed) out.failed = true;
                         free(body.p);
                         // consume end line and continue outer loop
                         p = line_end ? line_end + 1 : p + line_len;
@@ -2156,8 +2175,11 @@ char* preproc_run_ex(const char* file, const char* in_text, diags_t* diags, defs
                     while (*bp2) {
                         const char* be2 = strchr(bp2, '\n');
                         size_t bl2 = be2 ? (size_t)(be2 - bp2) : strlen(bp2);
-                        process_line_expand(&out, file, line - rbody_lines - 1,
-                                            bp2, bl2, out_defs, &macros, diags, 0, false);
+                        if (!process_line_expand(&out, file, line - rbody_lines - 1,
+                                            bp2, bl2, out_defs, &macros, diags, 0, false)) {
+                            free(rbody.p);
+                            goto expansion_failed;
+                        }
                         if (!be2) break;
                         bp2 = be2 + 1;
                     }
@@ -2167,6 +2189,7 @@ char* preproc_run_ex(const char* file, const char* in_text, diags_t* diags, defs
                 // but we still need blank lines to preserve count
                 // (they were already blanked during collection above)
             }
+            if (rbody.failed) out.failed = true;
             free(rbody.p);
             goto next_outer;
         }
@@ -2338,7 +2361,8 @@ char* preproc_run_ex(const char* file, const char* in_text, diags_t* diags, defs
         } else {
             // normal line or macro call (possibly with leading label), with recursive macro expansion.
             size_t out_len_before = out.len;
-            process_line_expand(&out, file, line, p, line_len, out_defs, &macros, diags, 0, false);
+            if (!process_line_expand(&out, file, line, p, line_len, out_defs, &macros, diags, 0, false))
+                goto expansion_failed;
             if (line_end) {
                 // process_line_expand always emits at least one '\n' for normal lines; for safety,
                 // ensure we end this input line with a newline if it had one and expansion didn't.
@@ -2363,6 +2387,7 @@ char* preproc_run_ex(const char* file, const char* in_text, diags_t* diags, defs
         ;
     }
 
+    if (out.failed) goto expansion_failed;
     macros_free(&macros);
     // Macro-expanded lines may themselves contain preprocessor directives
     // (.if/.else/.endif and #if variants). Because macro expansion emits text
@@ -2390,9 +2415,9 @@ char* preproc_run_ex(const char* file, const char* in_text, diags_t* diags, defs
             // GTK editor mode (which typically runs with expand_includes=false)
             // and to avoid re-entering include processing for already-flattened
             // sources.
-            char* pass2 = preproc_run_ex(file, ret, diags, out_defs,
+            char* pass2 = preproc_run_impl(file, ret, diags, out_defs,
                                          io_hex_prefix, hex_prefix_cli, bin_prefix,
-                                         false, include_paths, include_path_count);
+                                         false, include_paths, include_path_count, pass + 1);
             free(ret);
             ret = pass2;
         }
@@ -2400,6 +2425,24 @@ char* preproc_run_ex(const char* file, const char* in_text, diags_t* diags, defs
 
     free(inc.p);
     return ret;
+
+expansion_failed:
+    if (out.failed)
+        diag_addf(diags, DIAG_ERROR, file, line, 1, 1,
+                  "preprocessor expansion limit or allocation failure");
+    macros_free(&macros);
+    free(out.p);
+    free(inc.p);
+    return xstrdup_n("", 0);
+}
+
+char* preproc_run_ex(const char* file, const char* in_text, diags_t* diags,
+                     defs_t* out_defs, char* io_hex_prefix, bool hex_prefix_cli,
+                     char bin_prefix, bool expand_includes,
+                     const char** include_paths, size_t include_path_count) {
+    return preproc_run_impl(file, in_text, diags, out_defs, io_hex_prefix,
+                           hex_prefix_cli, bin_prefix, expand_includes,
+                           include_paths, include_path_count, 0);
 }
 
 // Expand a single source line, handling:
@@ -2429,11 +2472,12 @@ static bool process_line_expand(sbuf_t* out, const char* file, unsigned line_no,
                                 diags_t* diags,
                                 unsigned depth,
                                 bool from_macro) {
+    if (out->failed || ++out->expansions > PP_MAX_EXPANSIONS) {
+        out->failed = true;
+        return false;
+    }
     if (depth > 32) {
         diag_addf(diags, DIAG_ERROR, file, line_no, 1, 1, "macro expansion too deep (possible recursion)");
-        // still emit a blanked line to keep output moving
-        for (size_t i = 0; i < line_len; ++i) sbuf_putc(out, ' ');
-        sbuf_putc(out, '\n');
         return false;
     }
 
@@ -2457,6 +2501,7 @@ static bool process_line_expand(sbuf_t* out, const char* file, unsigned line_no,
         sbuf_t tmp = {0};
         if (!substitute_defs_into(&tmp, line, line_len, defs)) {
             free(tmp.p);
+            out->failed = true;
             return false;
         }
         if (from_macro) sbuf_putc(out, '\x1e');
@@ -2492,6 +2537,7 @@ static bool process_line_expand(sbuf_t* out, const char* file, unsigned line_no,
         char** nv = (char**)realloc(vals, me->arg_count * sizeof(char*));
         if (!nv) {
             free_split(vals, val_count);
+            out->failed = true;
             return false;
         }
         for (size_t i = val_count; i < me->arg_count; ++i) nv[i] = xstrdup_n("", 0);
@@ -2507,10 +2553,15 @@ static bool process_line_expand(sbuf_t* out, const char* file, unsigned line_no,
         size_t bl = be ? (size_t)(be - bp) : strlen(bp);
 
         sbuf_t t1 = {0};
-        substitute_macro_line(&t1, bp, bl, me->arg_names, me->arg_count, vals, val_count);
+        if (!substitute_macro_line(&t1, bp, bl, me->arg_names, me->arg_count, vals, val_count)) {
+            free(t1.p); free_split(vals, val_count); out->failed = true; return false;
+        }
 
         sbuf_t t2 = {0};
-        substitute_defs_into(&t2, t1.p ? t1.p : "", t1.len, defs);
+        if (!substitute_defs_into(&t2, t1.p ? t1.p : "", t1.len, defs)) {
+            free(t1.p); free(t2.p); free_split(vals, val_count); out->failed = true; return false;
+        }
+        bool ok;
 
         // Recursively expand any macro calls in the expanded line.
         // For the first expanded line, preserve the original label prefix.
@@ -2518,15 +2569,17 @@ static bool process_line_expand(sbuf_t* out, const char* file, unsigned line_no,
             sbuf_t joined = {0};
             sbuf_puts_n(&joined, prefix, prefix_n);
             sbuf_puts_n(&joined, t2.p ? t2.p : "", t2.len);
-            process_line_expand(out, file, line_no, joined.p ? joined.p : "", joined.len, defs, macros, diags, depth + 1, true);
+            ok = !joined.failed && process_line_expand(out, file, line_no, joined.p ? joined.p : "", joined.len, defs, macros, diags, depth + 1, true);
+            if (joined.failed) out->failed = true;
             free(joined.p);
         } else {
-            process_line_expand(out, file, line_no, t2.p ? t2.p : "", t2.len, defs, macros, diags, depth + 1, true);
+            ok = process_line_expand(out, file, line_no, t2.p ? t2.p : "", t2.len, defs, macros, diags, depth + 1, true);
         }
 
         first_line = false;
         free(t1.p);
         free(t2.p);
+        if (!ok) { free_split(vals, val_count); return false; }
         if (!be) break;
         bp = be + 1;
     }

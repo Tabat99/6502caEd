@@ -72,6 +72,7 @@ bool parse_int_literal(sv_t tok, int64_t* out) {
         if (c == '_') continue;  /* allow underscore separators */
         int d = digit_val(c);
         if (d < 0 || d >= base) return false;
+        if (v > (INT64_MAX - d) / base) return false;
         v = v * base + d;
     }
     *out = v;

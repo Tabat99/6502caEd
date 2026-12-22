@@ -14,6 +14,8 @@
  */
 #include "sim_gtk.h"
 #include "cpu.h"
+#include "lcd_warning_gtk.h"
+#include "mini_memory_gtk.h"
 #include "simprofile.h"
 #include <ctype.h>
 #include <pthread.h>
@@ -178,7 +180,9 @@ void lcd_ui_via_changed(struct sim_win_t *w, int via_idx) {
       data >>= 4;
 
     bool busy = false;
+    uint64_t previous_warning = ui->lcd.warning_sequence;
     uint8_t result = lcd_strobe(&ui->lcd, rs, rw, data, &busy);
+    lcd_warning_maybe_pause(w, previous_warning);
 
     /* For read operations, leave the final value on the VIA input pins. */
     if (rw) {
@@ -297,6 +301,7 @@ static void on_popout_clicked(GtkButton *btn, gpointer ud) {
   GtkWidget *win = gtk_window_new();
   gtk_window_set_title(GTK_WINDOW(win), "LCD Display");
   gtk_window_set_transient_for(GTK_WINDOW(win), GTK_WINDOW(w->window));
+  gtk_window_set_destroy_with_parent(GTK_WINDOW(win), TRUE);
   gtk_window_set_resizable(GTK_WINDOW(win), FALSE);
 
   /* Match dark/light */
@@ -394,7 +399,8 @@ GtkWidget *lcd_ui_create(struct sim_win_t *w) {
   lcd_cfg_t *cfg = &ui->cfg;
 
   /* Initialise LCD core */
-  lcd_init(&ui->lcd, cfg->cols, cfg->rows, 1000000);
+  lcd_init(&ui->lcd, cfg->cols, cfg->rows,
+           ui->lcd.cpu_hz ? ui->lcd.cpu_hz : 1000000);
   lcd_set_strict(&ui->lcd, cfg->strict);
   ui->lcd.is_4bit_iface = (cfg->bus_width == 4);
   ui->e_last = false;
@@ -462,6 +468,7 @@ GtkWidget *lcd_ui_create(struct sim_win_t *w) {
   gtk_box_append(GTK_BOX(panel), da);
   ui->drawing = da;
 
+  lcd_warning_controls(w, panel);
   return panel;
 }
 
@@ -469,6 +476,7 @@ GtkWidget *lcd_ui_create(struct sim_win_t *w) {
  * Public API
  * ------------------------------------------------------------------------- */
 void lcd_ui_update(struct sim_win_t *w) {
+  lcd_warning_refresh(w);
   lcd_ui_t *ui = &w->lcd_ui;
   if (!ui->cfg.enabled)
     return;
@@ -552,38 +560,18 @@ static void acia_wr(uint32_t addr, uint8_t val, void *ud) {
   sim_win_t *w = (sim_win_t *)ud;
   acia_write(&w->sim.acia, (uint8_t)(addr - w->cfg.acia_base), val);
 }
-static uint8_t simio_rd(uint32_t addr, void *ud) {
-  sim_win_t *w = (sim_win_t *)ud;
-  if ((w->profile.simio_rx.enabled || w->cfg.simio_enable) &&
-      addr == (uint32_t)(w->profile.simio_rx.enabled ? w->profile.simio_rx.addr
-                                                     : w->cfg.simio_rx_addr)) {
-    /* Block until a keypress arrives in term_in.
-     * IMPORTANT: the sim thread holds state_lock while executing.
-     * We must RELEASE it while waiting so the UI thread can still
-     * update the display and push keypresses. Reacquire after. */
-    char c = 0;
-    while (w->sim.running && !w->sim.paused) {
-      /* Release lock so UI thread can run */
-      pthread_mutex_unlock(&w->sim.state_lock);
-
-      /* Short sleep — 1ms for responsiveness */
-      struct timespec ts = {0, 1000000}; /* 1ms */
-      nanosleep(&ts, NULL);
-
-      /* Check running/paused before reacquiring */
-      if (!w->sim.running || w->sim.paused)
-        return 0xFF;
-
-      /* Reacquire state_lock and check for input */
-      pthread_mutex_lock(&w->sim.state_lock);
-      int got = sim_term_in_pop(&w->sim, &c);
-      if (got) {
-        return (uint8_t)c;
-      }
-    }
-    return 0xFF;
-  }
-  return 0xFF;
+/* Debugger peeks must never acknowledge interrupts or consume serial data. */
+static uint8_t via1_peek(uint32_t addr, void *ud) {
+  sim_win_t *w = ud;
+  return via_peek(&w->sim.via[0],(uint8_t)(addr-w->cfg.via1_base));
+}
+static uint8_t via2_peek(uint32_t addr, void *ud) {
+  sim_win_t *w = ud;
+  return via_peek(&w->sim.via[1],(uint8_t)(addr-w->cfg.via2_base));
+}
+static uint8_t acia_peek_io(uint32_t addr, void *ud) {
+  sim_win_t *w = ud;
+  return acia_peek(&w->sim.acia,(uint8_t)(addr-w->cfg.acia_base));
 }
 /* LCD per-cycle tick callback — called from sim thread */
 static void lcd_tick_cb(void *ud) {
@@ -601,9 +589,8 @@ static uint8_t via2_rd(uint32_t addr, void *ud);
 static void via2_wr(uint32_t addr, uint8_t val, void *ud);
 static uint8_t acia_rd(uint32_t addr, void *ud);
 static void acia_wr(uint32_t addr, uint8_t val, void *ud);
-static uint8_t simio_rd(uint32_t addr, void *ud);
-static void simio_wr(uint32_t addr, uint8_t val, void *ud);
 static void bank_wr(uint32_t addr, uint8_t val, void *ud);
+static bool ensure_65816_ram(sim_win_t *w);
 static void acia_irq_cb(bool asserted, void *ud);
 static bool profile_ed_save_and_apply(GtkWidget *dlg, void *ctx);
 static void on_profile_changed(GtkDropDown *dd, GParamSpec *ps, gpointer ud);
@@ -667,7 +654,7 @@ static uint8_t rom_range_rd(uint32_t addr, void *ud) {
   sim_win_t *w = ru->w;
   int idx = ru->idx;
   const profile_rom_t *r = &w->profile.rom[idx];
-  uint16_t a = addr & 0xFFFF;
+  uint32_t a = addr;
 
   if (!r->rw_state) {
     /* rw_state=0: ROM mode — read from the immutable ROM image snapshot.
@@ -677,7 +664,7 @@ static uint8_t rom_range_rd(uint32_t addr, void *ud) {
     return 0xFF;
   } else {
     /* rw_state=1: RAM overlay mode — read from live mem.ram */
-    return w->sim.mem.ram[a];
+    return a < w->sim.mem.ram_size ? w->sim.mem.ram[a] : 0xff;
   }
 }
 
@@ -689,7 +676,7 @@ static void rom_range_wr(uint32_t addr, uint8_t val, void *ud) {
 
   if (!r->rw_state) {
     /* rw_state=0: shadow write — goes to backing RAM beneath the ROM */
-    w->sim.mem.ram[addr & 0xFFFF] = val;
+    if (addr < w->sim.mem.ram_size) w->sim.mem.ram[addr] = val;
   }
   /* rw_state=1: RAM overlay — writes are lost (hardware behaviour) */
 }
@@ -699,12 +686,17 @@ static void acia_sync_controls(sim_win_t *w);
 static void sim_apply_profile(sim_win_t *w, const simprofile_t *prof,
                               const simcfg_t *cfg) {
   simcfg_t effective = cfg ? *cfg : w->cfg;
-  if (prof->acia_model >= 0) effective.acia_model = (acia_model_t)prof->acia_model;
-  if (prof->acia_tx_bug >= 0) effective.acia_w65c51n_tx_fault = prof->acia_tx_bug != 0;
-  if (prof->acia_transport >= 0) effective.acia_transport = prof->acia_transport;
-  if (prof->acia_tcp_port) effective.acia_tcp_port = prof->acia_tcp_port;
+  if (prof->acia_model >= 0)
+    effective.acia_model = (acia_model_t)prof->acia_model;
+  if (prof->acia_tx_bug >= 0)
+    effective.acia_w65c51n_tx_fault = prof->acia_tx_bug != 0;
+  if (prof->acia_transport >= 0)
+    effective.acia_transport = prof->acia_transport;
+  if (prof->acia_tcp_port)
+    effective.acia_tcp_port = prof->acia_tcp_port;
   if (prof->acia_serial_device[0])
-    snprintf(effective.acia_serial_device,sizeof(effective.acia_serial_device),"%s",prof->acia_serial_device);
+    snprintf(effective.acia_serial_device, sizeof(effective.acia_serial_device),
+             "%s", prof->acia_serial_device);
   cfg = &effective;
   /* Copy profile into window */
   w->profile = *prof;
@@ -729,53 +721,57 @@ static void sim_apply_profile(sim_win_t *w, const simprofile_t *prof,
     w->rom_ud[i].w = w;
     w->rom_ud[i].idx = i;
     uint32_t sz = (uint32_t)(r->to - r->from + 1);
-    mem_add_io(&w->sim.mem, r->from, sz, rom_range_rd, rom_range_wr,
-               &w->rom_ud[i], "ROM");
+    if (!mem_add_banked_io_peek(&w->sim.mem, r->from, sz, r->bank,
+                        p->cpu_type == PROFILE_CPU_65816,
+                        &w->sim.bank_enable, &w->sim.bank_reg,
+                        rom_range_rd, rom_range_wr, rom_range_rd,
+                        &w->rom_ud[i], "ROM"))
+      g_warning("Simulator: cannot map ROM range %d", i);
   }
 
   /* VIA1: mapping alone is not enough; the execution loop gates its clock. */
   w->sim.via_enable[0] = p->via1.enabled;
   if (p->via1.enabled)
-    mem_add_io(&w->sim.mem, p->via1.addr, 16, via1_rd, via1_wr, w, "VIA1");
+    mem_add_io_peek(&w->sim.mem, p->via1.addr, 16, via1_rd, via1_wr, via1_peek, w, "VIA1");
 
   /* VIA2: also clear the clock gate when a profile disables the device. */
   w->sim.via_enable[1] = p->via2.enabled;
   if (p->via2.enabled)
-    mem_add_io(&w->sim.mem, p->via2.addr, 16, via2_rd, via2_wr, w, "VIA2");
+    mem_add_io_peek(&w->sim.mem, p->via2.addr, 16, via2_rd, via2_wr, via2_peek, w, "VIA2");
+
+  /* Use the same clock as the CPU throttle for every timed peripheral. */
+  int cpu_hz = (int)sim_speed_hz(w->sim.speed);
+  lcd_ui_set_cpu_hz(w, (uint64_t)cpu_hz);
+  sd_ui_set_cpu_hz(w, (uint64_t)cpu_hz);
 
   /* ACIA */
-  int cpu_hz = 1000000;
-  if (cfg) {
-    const long hz_table[] = {2000000, 1000000, 512000, 128000, 32000,
-                             8000,    2000,    512,    128,    32,
-                             8,       2,       1,      0};
-    int spd = (int)cfg->speed;
-    if (spd >= 0 && spd <= 13)
-      cpu_hz = (int)hz_table[spd];
-  }
   acia_init(&w->sim.acia, cfg ? cfg->acia_tcp_port : 6551, cpu_hz, acia_irq_cb,
             w);
   acia_set_model(&w->sim.acia, cfg ? cfg->acia_model : w->cfg.acia_model);
-  acia_set_w65c51n_tx_fault(&w->sim.acia, cfg ? cfg->acia_w65c51n_tx_fault : w->cfg.acia_w65c51n_tx_fault);
-  w->sim.acia.transport = cfg->acia_transport ? ACIA_TRANSPORT_SERIAL : ACIA_TRANSPORT_TCP;
-  snprintf(w->sim.acia.serial_path,sizeof(w->sim.acia.serial_path),"%s",cfg->acia_serial_device);
+  acia_set_w65c51n_tx_fault(&w->sim.acia, cfg ? cfg->acia_w65c51n_tx_fault
+                                              : w->cfg.acia_w65c51n_tx_fault);
+  w->sim.acia.transport =
+      cfg->acia_transport ? ACIA_TRANSPORT_SERIAL : ACIA_TRANSPORT_TCP;
+  snprintf(w->sim.acia.serial_path, sizeof(w->sim.acia.serial_path), "%s",
+           cfg->acia_serial_device);
   w->sim.acia_enable = p->acia.enabled;
   if (p->acia.enabled) {
-    mem_add_io(&w->sim.mem, p->acia.addr, 4, acia_rd, acia_wr, w, "ACIA");
+    mem_add_io_peek(&w->sim.mem, p->acia.addr, 4, acia_rd, acia_wr, acia_peek_io, w, "ACIA");
     if (cfg && cfg->acia_transport) {
       /* Real devices are only opened by an explicit Connect click. */
       w->sim.acia.transport = ACIA_TRANSPORT_SERIAL;
       snprintf(w->sim.acia.serial_path, sizeof(w->sim.acia.serial_path), "%s",
                cfg->acia_serial_device);
-    } else
-      acia_tcp_open(&w->sim.acia);
+    } /* TCP also requires explicit Connect. */
   }
 
-  /* Simple IO (TX/RX share a 2-byte region) */
-  if (p->simio_tx.enabled || p->simio_rx.enabled) {
-    uint32_t base = p->simio_tx.enabled ? p->simio_tx.addr : p->simio_rx.addr;
-    mem_add_io(&w->sim.mem, base, 2, simio_rd, simio_wr, w, "SIMIO");
-  }
+  /* TX and RX can be independently disabled, separated, or share one address. */
+  simio_cfg_t console = {
+      .tx_enable = p->simio_tx.enabled, .tx_addr = p->simio_tx.addr,
+      .rx_enable = p->simio_rx.enabled, .rx_addr = p->simio_rx.addr
+  };
+  if (!sim_map_console(&w->sim,console))
+    g_warning("Simulator: unable to map console ports");
 
   /* ROM control register */
   if (p->rom_ctrl.enabled)
@@ -783,13 +779,13 @@ static void sim_apply_profile(sim_win_t *w, const simprofile_t *prof,
                "ROMCTRL");
 
   /* Banking (6502/65C02 only) */
-  w->sim.bank_enable = p->bank_reg.enabled && p->cpu_type != PROFILE_CPU_65816;
-  w->sim.bank_addr = p->bank_reg.addr;
-  w->sim.bank_reg = 0;
-  w->sim.bank_window = p->bank_window;
-  w->sim.bank_window_size = p->bank_window_sz;
-  if (w->sim.bank_enable)
+  if (w->sim.bank_enable && w->sim.bank_rom) sim_bank_select(&w->sim,0);
+  w->sim.bank_enable = false;
+  if (p->bank_reg.enabled && p->cpu_type != PROFILE_CPU_65816 &&
+      sim_bank_configure(&w->sim,p->bank_window,p->bank_window_sz,p->bank_num)) {
+    w->sim.bank_addr = p->bank_reg.addr;
     mem_add_io(&w->sim.mem, p->bank_reg.addr, 1, NULL, bank_wr, w, "BANK");
+  }
 
   /* Update VIA base address fields used by rd/wr callbacks */
   /* (callbacks use cfg fields — patch them from profile) */
@@ -806,6 +802,7 @@ static void sim_apply_profile(sim_win_t *w, const simprofile_t *prof,
     w->cfg.simio_tx_addr = p->simio_tx.addr;
     w->cfg.simio_rx_addr = p->simio_rx.addr;
   }
+  sim_update_irq(&w->sim);
   acia_sync_controls(w);
 }
 
@@ -813,42 +810,19 @@ static void bank_wr(uint32_t addr, uint8_t val, void *ud) {
   (void)addr;
   sim_win_t *w = (sim_win_t *)ud;
   sim_t *s = &w->sim;
-  if (!s->bank_enable || !s->bank_rom)
-    return;
-  s->bank_reg = val;
-  /* Map selected bank into the bank window */
-  uint32_t bank_size = s->bank_window_size;
-  uint32_t offset = (uint32_t)val * bank_size;
-  if (offset + bank_size <= s->bank_rom_size) {
-    /* Copy selected bank into RAM at bank window */
-    memcpy(s->mem.ram + s->bank_window, s->bank_rom + offset, bank_size);
-  }
+  sim_bank_select(s, val);
 }
 
-static void simio_wr(uint32_t addr, uint8_t val, void *ud) {
-  sim_win_t *w = (sim_win_t *)ud;
-  if ((w->profile.simio_tx.enabled || w->cfg.simio_enable) &&
-      addr == (uint32_t)(w->profile.simio_tx.enabled ? w->profile.simio_tx.addr
-                                                     : w->cfg.simio_tx_addr)) {
-    /* TX: CPU writes char → push to term_out so UI displays it */
-    sim_term_out_push(&w->sim, (char)val);
-  }
-}
-
-/* VIA IRQ callbacks */
+/* All peripheral callbacks recompute the same shared IRQ signal. */
 static void via_irq_cb(bool asserted, void *ud) {
   sim_win_t *w = (sim_win_t *)ud;
-  w->sim.cpu.irq = asserted;
+  (void)asserted; /* The device has already updated its pending state. */
+  sim_update_irq(&w->sim);
 }
 static void acia_irq_cb(bool asserted, void *ud) {
   sim_win_t *w = (sim_win_t *)ud;
-  /* Releasing ACIA IRQ must not leave the CPU IRQ line latched high.
-   * Keep it asserted if either VIA still has an enabled pending interrupt. */
-  w->sim.cpu.irq =
-      asserted ||
-      (w->sim.via_enable[0] &&
-       (w->sim.via[0].IFR & w->sim.via[0].IER & 0x7f)) ||
-      (w->sim.via_enable[1] && (w->sim.via[1].IFR & w->sim.via[1].IER & 0x7f));
+  (void)asserted;
+  sim_update_irq(&w->sim);
 }
 
 /* ---------------------------------------------------------------------------
@@ -857,23 +831,39 @@ static void acia_irq_cb(bool asserted, void *ud) {
 #define TERM_COLS 80       /* wrap column */
 #define TERM_MAX_LINES 500 /* clear oldest lines when exceeded */
 
-static void terminal_append(sim_win_t *w, const char *text, int len) {
+/* Flush a run of text with one GTK buffer mutation, rather than one
+ * mutation per byte. Console control bytes are handled by terminal_append. */
+static void terminal_flush(sim_win_t *w, GString *pending) {
+  if (!pending->len)
+    return;
   GtkTextIter end;
-  /* Process character by character to handle wrapping */
+  gtk_text_buffer_get_end_iter(w->tbuf, &end);
+  if (g_utf8_validate(pending->str, pending->len, NULL)) {
+    gtk_text_buffer_insert(w->tbuf, &end, pending->str, (gint)pending->len);
+  } else {
+    /* GTK requires valid UTF-8, including for arbitrary guest output. */
+    char *valid = g_utf8_make_valid(pending->str, pending->len);
+    gtk_text_buffer_insert(w->tbuf, &end, valid, -1);
+    g_free(valid);
+  }
+  g_string_truncate(pending, 0);
+}
+
+static void terminal_append(sim_win_t *w, const char *text, int len) {
+  GString *pending = g_string_sized_new(len);
   for (int i = 0; i < len; i++) {
     char ch = text[i];
 
-    /* Printable or control chars we handle */
     if (ch == '\r')
-      continue; /* ignore CR */
+      continue;
     if (ch == '\n' || ch == '\0') {
-      gtk_text_buffer_get_end_iter(w->tbuf, &end);
-      gtk_text_buffer_insert(w->tbuf, &end, "\n", 1);
+      g_string_append_c(pending, '\n');
       w->term_col = 0;
       continue;
     }
     if (ch == '\b') {
-      /* Backspace — delete last char if any on this line */
+      /* Flush before deleting so backspace can cross a drain boundary. */
+      terminal_flush(w, pending);
       if (w->term_col > 0) {
         GtkTextIter bs_end, bs_start;
         gtk_text_buffer_get_end_iter(w->tbuf, &bs_end);
@@ -885,17 +875,15 @@ static void terminal_append(sim_win_t *w, const char *text, int len) {
       continue;
     }
 
-    /* Auto-wrap at TERM_COLS */
     if (w->term_col >= TERM_COLS) {
-      gtk_text_buffer_get_end_iter(w->tbuf, &end);
-      gtk_text_buffer_insert(w->tbuf, &end, "\n", 1);
+      g_string_append_c(pending, '\n');
       w->term_col = 0;
     }
-
-    gtk_text_buffer_get_end_iter(w->tbuf, &end);
-    gtk_text_buffer_insert(w->tbuf, &end, &ch, 1);
+    g_string_append_c(pending, ch);
     w->term_col++;
   }
+  terminal_flush(w, pending);
+  g_string_free(pending, TRUE);
 
   /* Trim old lines if buffer is too large */
   int lines = gtk_text_buffer_get_line_count(w->tbuf);
@@ -920,15 +908,14 @@ static void on_step(GtkButton *b, gpointer ud);
 static void on_reset(GtkButton *b, gpointer ud);
 static void on_cpu_changed(GtkDropDown *dd, GParamSpec *ps, gpointer ud);
 
-static gboolean on_key_press(GtkEventControllerKey *ctrl, guint keyval,
-                             guint keycode, GdkModifierType mods, gpointer ud) {
-  sim_win_t *w = (sim_win_t *)ud;
+static gboolean on_control_key_press(GtkEventControllerKey *ctrl, guint keyval,
+                                     guint keycode, GdkModifierType mods,
+                                     gpointer ud) {
   (void)ctrl;
   (void)keycode;
-
+  sim_win_t *w = (sim_win_t *)ud;
   bool ctrl_held = (mods & GDK_CONTROL_MASK) != 0;
-
-  /* Simulator control keys — handled before terminal input */
+  /* Capture control keys even if a child widget has focus. */
   if (keyval == GDK_KEY_F5) {
     on_run(NULL, w);
     return TRUE;
@@ -944,6 +931,26 @@ static gboolean on_key_press(GtkEventControllerKey *ctrl, guint keyval,
   if (ctrl_held && (keyval == GDK_KEY_r || keyval == GDK_KEY_R)) {
     on_reset(NULL, w);
     return TRUE;
+  }
+
+  return FALSE;
+}
+
+static gboolean on_key_press(GtkEventControllerKey *ctrl, guint keyval,
+                             guint keycode, GdkModifierType mods, gpointer ud) {
+  sim_win_t *w = (sim_win_t *)ud;
+  (void)ctrl;
+  (void)keycode;
+
+  bool ctrl_held = (mods & GDK_CONTROL_MASK) != 0;
+
+  /* Let address/byte/device entries handle their own text, including Ctrl+A.
+   * GtkEntry may focus its internal editable GtkText child. */
+  GtkWidget *focus = gtk_window_get_focus(GTK_WINDOW(w->window));
+  while (focus) {
+    if (GTK_IS_EDITABLE(focus))
+      return FALSE;
+    focus = gtk_widget_get_parent(focus);
   }
 
   /* Terminal input — only forward printable/control chars */
@@ -1052,25 +1059,45 @@ static void refresh_peripheral_panels(sim_win_t *w) {
 
 /* Apply a new profile — warns if running */
 static void profile_apply(sim_win_t *w, simprofile_t *prof) {
-  /* Warn if running — pause immediately, user can reset if they want */
-  if (!w->sim.paused) {
-    sim_pause(&w->sim);
-    gtk_widget_set_sensitive(w->btn_run, TRUE);
-    gtk_widget_set_sensitive(w->btn_stop, FALSE);
-    gtk_widget_set_sensitive(w->btn_step, TRUE);
-  }
+  /* Pausing alone is not enough when an instruction is waiting for console
+   * input with state_lock released. Join it before changing IO maps/devices. */
+  bool restart_worker = w->sim.thread != 0;
+  if (restart_worker)
+    sim_stop(&w->sim);
+  w->sim.paused = true;
+  w->sim.do_step = false;
+  w->mini_dirty = false;
+  w->mini_message[0] = 0;
 
   /* Stop ACIA before reinit */
   acia_tcp_close(&w->sim.acia);
 
   /* Rebuild memory map */
   mem_clear_io(&w->sim.mem);
+  cpu_type_t type=prof->cpu_type==PROFILE_CPU_65816 ? CPU_65816 :
+    prof->cpu_type==PROFILE_CPU_65C02 ? CPU_65C02 : CPU_6502;
+  if(type>CPU_65816 || (type==CPU_65816 && !ensure_65816_ram(w))) {
+    g_warning("Simulator: cannot apply requested CPU type");
+    prof->cpu_type=w->sim.cpu.type==CPU_65816 ? PROFILE_CPU_65816 :
+      w->sim.cpu.type==CPU_65C02 ? PROFILE_CPU_65C02 : PROFILE_CPU_6502;
+    type=w->sim.cpu.type;
+  }
+  if(w->sim.cpu.type!=type) {
+    cpu_init(&w->sim.cpu,type); w->sim.cpu.stp_on_db=w->cfg.stp_on_db;
+  }
+  w->cfg.cpu_type=type;
   sim_apply_profile(w, prof, &w->cfg);
+  if(w->sim.bank_enable) for(int i=0;i<SIMCFG_MAX_ROMS;i++)
+    if(w->cfg.roms[i].enabled && w->cfg.roms[i].bank && w->cfg.roms[i].path[0])
+      sim_bank_load_file(&w->sim,w->cfg.roms[i].bank,w->cfg.roms[i].load_addr,w->cfg.roms[i].path);
   refresh_peripheral_panels(w);
 
   /* Reset CPU */
   pthread_mutex_lock(&w->sim.state_lock);
   cpu_reset(&w->sim.cpu, mem_read, &w->sim.mem);
+  w->sim.address_breakpoint_stop = w->sim.skip_breakpoint_once = false;
+  w->sim.hit_breakpoint = false;
+  sim_update_irq(&w->sim);
   w->sim.paused = true;
   w->sim.do_step = false;
   pthread_cond_signal(&w->sim.step_cond);
@@ -1101,6 +1128,14 @@ static void profile_apply(sim_win_t *w, simprofile_t *prof) {
   gtk_widget_set_sensitive(w->btn_run, TRUE);
   gtk_widget_set_sensitive(w->btn_stop, FALSE);
   gtk_widget_set_sensitive(w->btn_step, TRUE);
+  if (restart_worker && !sim_start(&w->sim)) {
+    w->sim.running = false;
+    w->sim.thread = 0;
+    GtkAlertDialog *error = gtk_alert_dialog_new(
+        "Could not restart the simulator worker after applying the profile.");
+    gtk_alert_dialog_show(error, GTK_WINDOW(w->window));
+    g_object_unref(error);
+  }
   sim_win_update(w);
 
   /* Persist the last-used profile filepath to sim.cfg
@@ -1182,6 +1217,7 @@ static void on_profile_delete(GtkButton *b, gpointer ud) {
   gtk_window_set_title(GTK_WINDOW(dlg), "Delete Profile");
   gtk_window_set_modal(GTK_WINDOW(dlg), TRUE);
   gtk_window_set_transient_for(GTK_WINDOW(dlg), GTK_WINDOW(w->window));
+  gtk_window_set_destroy_with_parent(GTK_WINDOW(dlg), TRUE);
   gtk_window_set_default_size(GTK_WINDOW(dlg), 360, -1);
   if (gtk_widget_has_css_class(w->window, "dark"))
     gtk_widget_add_css_class(dlg, "dark");
@@ -1237,62 +1273,179 @@ static void on_stp_db_toggled(GtkCheckButton *btn, gpointer ud) {
   sim_win_t *w = (sim_win_t *)ud;
   bool on = gtk_check_button_get_active(btn);
   w->cfg.stp_on_db = on;
+  w->disasm_refresh_pending = true;
+  pthread_mutex_lock(&w->sim.state_lock);
   w->sim.cpu.stp_on_db = on;
+  pthread_mutex_unlock(&w->sim.state_lock);
   /* Persist to sim.cfg */
   char cfgpath[1024];
   snprintf(cfgpath, sizeof(cfgpath), "%s/sim.cfg", g_get_home_dir());
   simcfg_save(&w->cfg, cfgpath);
 }
 
-static void on_speed_changed(GtkDropDown *dd, GParamSpec *ps, gpointer ud) {
-  (void)ps;
-  sim_win_t *w = (sim_win_t *)ud;
-  guint sel = gtk_drop_down_get_selected(dd);
-  if (sel > 12)
+/* Menu ordering is independent of persisted sim_speed_t values.
+ * The Hz lookup is shared with the worker and peripheral timing. */
+static const sim_speed_t mhz_modes[] = {
+    SIM_SPEED_1MHZ, SIM_SPEED_2MHZ, SIM_SPEED_4MHZ, SIM_SPEED_6MHZ,
+    SIM_SPEED_8MHZ, SIM_SPEED_10MHZ, SIM_SPEED_12MHZ, SIM_SPEED_16MHZ,
+};
+static const sim_speed_t khz_modes[] = {
+    SIM_SPEED_1KHZ, SIM_SPEED_2KHZ, SIM_SPEED_4KHZ, SIM_SPEED_8KHZ,
+    SIM_SPEED_16KHZ, SIM_SPEED_32KHZ, SIM_SPEED_64KHZ, SIM_SPEED_128KHZ,
+    SIM_SPEED_256KHZ, SIM_SPEED_512KHZ,
+};
+static const sim_speed_t hz_modes[] = {
+    SIM_SPEED_1HZ, SIM_SPEED_2HZ, SIM_SPEED_4HZ, SIM_SPEED_8HZ,
+    SIM_SPEED_16HZ, SIM_SPEED_32HZ, SIM_SPEED_64HZ, SIM_SPEED_128HZ,
+    SIM_SPEED_256HZ, SIM_SPEED_512HZ,
+};
+
+static void format_speed(sim_speed_t speed, char *label, size_t size) {
+  long hz = sim_speed_hz(speed);
+  if (speed == SIM_SPEED_MAX)
+    snprintf(label, size, "MAX");
+  else if (hz >= 1000000L)
+    snprintf(label, size, "%ld MHz", hz / 1000000L);
+  else if (hz >= 1000L)
+    snprintf(label, size, "%ld KHz", hz / 1000L);
+  else
+    snprintf(label, size, "%ld Hz", hz);
+}
+
+static bool speed_display_reduced(sim_speed_t speed) {
+  return speed == SIM_SPEED_MAX || sim_speed_hz(speed) > 2000;
+}
+
+static void update_speed_label(sim_win_t *w, sim_speed_t mode) {
+  if (!w->lbl_speed_info)
     return;
+  bool fast = speed_display_reduced(mode);
+  char label[24], info[64];
+  format_speed(mode, label, sizeof(label));
+  snprintf(info, sizeof(info), fast ? "%s  \u26a0 display reduced" : "%s", label);
+  gtk_label_set_text(GTK_LABEL(w->lbl_speed_info), info);
+  gtk_widget_remove_css_class(w->lbl_speed_info, fast ? "reg-name" : "speed-warn");
+  gtk_widget_add_css_class(w->lbl_speed_info, fast ? "speed-warn" : "reg-name");
+}
+
+/* A stateful action gives all menu entries one radio selection, including
+ * entries in different submenus. It also preserves a window-local speed. */
+static void on_speed_selected(GSimpleAction *action, GVariant *parameter,
+                              gpointer ud) {
+  sim_win_t *w = (sim_win_t *)ud;
+  if (!parameter)
+    return;
+  gint32 value = g_variant_get_int32(parameter);
+  if (value < 0 || value >= SIM_SPEED_COUNT)
+    return;
+
+  sim_speed_t mode = (sim_speed_t)value;
+  long hz = sim_speed_hz(mode);
   pthread_mutex_lock(&w->sim.state_lock);
-  w->sim.speed = (sim_speed_t)sel;
+  w->sim.speed = mode;
+  acia_set_cpu_hz(&w->sim.acia, hz);
+  lcd_ui_set_cpu_hz(w, (uint64_t)hz);
+  sd_ui_set_cpu_hz(w, (uint64_t)hz);
   pthread_mutex_unlock(&w->sim.state_lock);
-  /* Persist speed to sim.cfg */
-  w->cfg.speed = (sim_speed_t)sel;
-  {
-    char cfgpath[1024];
-    snprintf(cfgpath, sizeof(cfgpath), "%s/sim.cfg", g_get_home_dir());
-    simcfg_save(&w->cfg, cfgpath);
+
+  w->cfg.speed = mode;
+  char cfgpath[1024];
+  snprintf(cfgpath, sizeof(cfgpath), "%s/sim.cfg", g_get_home_dir());
+  simcfg_save(&w->cfg, cfgpath);
+
+  g_simple_action_set_state(action, parameter);
+  GtkMenuButton *button = g_object_get_data(G_OBJECT(action), "speed-button");
+  if (button) {
+    char label[24];
+    format_speed(mode, label, sizeof(label));
+    gtk_menu_button_set_label(button, label);
+    gtk_menu_button_popdown(button);
   }
-  /* Update ACIA cpu_hz for baud timing */
-  long hz_table[] = {1000000, 512000, 128000, 32000, 8000, 2000,   512,
-                     128,     32,     8,      2,     1,    2000000};
-  acia_set_cpu_hz(&w->sim.acia, hz_table[sel]);
-  /* Update speed info label — warn when disasm/panel updates are reduced */
-  /* Update LCD timing when speed changes */
-  {
-    long hz_table2[] = {1000000, 512000, 128000, 32000, 8000, 2000,   512,
-                        128,     32,     8,      2,     1,    2000000};
-    lcd_ui_set_cpu_hz(w, (uint64_t)hz_table2[sel]);
-    sd_ui_set_cpu_hz(w, (uint64_t)hz_table2[sel]);
-  }
-  if (w->lbl_speed_info) {
-    const char *spd_names[] = {"2MHz", "1MHz", "512KHz", "128KHz", "32KHz",
-                               "8KHz", "2KHz", "512Hz",  "128Hz",  "32Hz",
-                               "8Hz",  "2Hz",  "1Hz",    "MAX"};
-    char info[64];
-    bool is_fast = (sel < (guint)SIM_SPEED_2KHZ || sel == (guint)SIM_SPEED_MAX);
-    if (is_fast)
-      snprintf(info, sizeof(info), "%s  \u26a0 display reduced",
-               spd_names[sel]);
-    else
-      snprintf(info, sizeof(info), "%s", spd_names[sel]);
-    gtk_label_set_text(GTK_LABEL(w->lbl_speed_info), info);
-    /* Swap CSS class between normal and warning */
-    if (is_fast) {
-      gtk_widget_remove_css_class(w->lbl_speed_info, "reg-name");
-      gtk_widget_add_css_class(w->lbl_speed_info, "speed-warn");
-    } else {
-      gtk_widget_remove_css_class(w->lbl_speed_info, "speed-warn");
-      gtk_widget_add_css_class(w->lbl_speed_info, "reg-name");
+  update_speed_label(w, mode);
+}
+
+static void append_speed_item(GMenu *menu, sim_speed_t mode) {
+  char label[24];
+  format_speed(mode, label, sizeof(label));
+  GMenuItem *item = g_menu_item_new(label, NULL);
+  g_menu_item_set_action_and_target(item, "simclock.speed", "i", (gint32)mode);
+  g_menu_append_item(menu, item);
+  g_object_unref(item);
+}
+
+static void append_speed_submenu(GMenu *root, const char *label,
+                                  const sim_speed_t *modes, size_t count) {
+  GMenu *submenu = g_menu_new();
+  for (size_t i = 0; i < count; i++)
+    append_speed_item(submenu, modes[i]);
+  g_menu_append_submenu(root, label, G_MENU_MODEL(submenu));
+  g_object_unref(submenu);
+}
+
+static GtkWidget *build_speed_menu(sim_win_t *w) {
+  sim_speed_t mode = w->sim.speed;
+  if ((unsigned)mode >= SIM_SPEED_COUNT)
+    mode = SIM_SPEED_1MHZ;
+
+  GtkWidget *button = gtk_menu_button_new();
+  char label[24];
+  format_speed(mode, label, sizeof(label));
+  gtk_menu_button_set_label(GTK_MENU_BUTTON(button), label);
+  gtk_widget_set_tooltip_text(button, "Select emulator clock speed");
+
+  /* Install a window-local action group, so multiple simulator windows
+   * cannot change one another's menu selections or running speed. */
+  GSimpleActionGroup *group = g_simple_action_group_new();
+  GSimpleAction *action = g_simple_action_new_stateful(
+      "speed", G_VARIANT_TYPE_INT32, g_variant_new_int32((gint32)mode));
+  g_object_set_data(G_OBJECT(action), "speed-button", button);
+  g_signal_connect(action, "activate", G_CALLBACK(on_speed_selected), w);
+  g_action_map_add_action(G_ACTION_MAP(group), G_ACTION(action));
+  gtk_widget_insert_action_group(w->window, "simclock", G_ACTION_GROUP(group));
+  g_object_unref(action);
+  g_object_unref(group);
+
+  GMenu *root = g_menu_new();
+  append_speed_submenu(root, "MHz", mhz_modes, G_N_ELEMENTS(mhz_modes));
+  append_speed_submenu(root, "KHz", khz_modes, G_N_ELEMENTS(khz_modes));
+  append_speed_submenu(root, "Hz", hz_modes, G_N_ELEMENTS(hz_modes));
+  GMenu *uncapped = g_menu_new();
+  append_speed_item(uncapped, SIM_SPEED_MAX);
+  g_menu_append_section(root, NULL, G_MENU_MODEL(uncapped));
+  g_object_unref(uncapped);
+
+  /* GTK's nested popover mode opens each unit as a cascading submenu. */
+  GtkWidget *popover = gtk_popover_menu_new_from_model_full(
+      G_MENU_MODEL(root), GTK_POPOVER_MENU_NESTED);
+  gtk_menu_button_set_popover(GTK_MENU_BUTTON(button), popover);
+  g_object_unref(root);
+  return button;
+}
+
+/* Expand the default flat RAM map when switching to 65816 in the toolbar.
+ * Caller holds state_lock; existing bank-zero contents and overlays survive. */
+static bool ensure_65816_ram(sim_win_t *w) {
+  mem_t *m = &w->sim.mem;
+  if (m->ram_size != 65536)
+    return true; /* explicit non-default memory size */
+  uint8_t *ram = calloc(1, MEM_MAX_SIZE);
+  if (!ram)
+    return false;
+  memcpy(ram, m->ram, m->ram_size);
+  for (int i = 0; i < m->n_regions; ++i) {
+    mem_region_t *r = &m->regions[i];
+    if (r->type == MEM_RAM || r->type == MEM_ROM) {
+      size_t offset = (size_t)(r->data - m->ram);
+      r->data = ram + offset;
+      if (r->type == MEM_RAM && r->base == 0 && offset == 0 &&
+          r->size == m->ram_size)
+        r->size = MEM_MAX_SIZE;
     }
   }
+  free(m->ram);
+  m->ram = ram;
+  m->ram_size = MEM_MAX_SIZE;
+  return true;
 }
 
 static void on_cpu_changed(GtkDropDown *dd, GParamSpec *ps, gpointer ud) {
@@ -1302,17 +1455,13 @@ static void on_cpu_changed(GtkDropDown *dd, GParamSpec *ps, gpointer ud) {
   cpu_type_t types[] = {CPU_6502, CPU_65C02, CPU_65816};
   if (sel >= 3)
     return;
-  /* Pause, change CPU type, full re-init then reset — stay paused */
-  bool was_paused = w->sim.paused;
-  sim_pause(&w->sim);
-  pthread_mutex_lock(&w->sim.state_lock);
-  cpu_init(&w->sim.cpu, types[sel]);
-  pthread_mutex_unlock(&w->sim.state_lock);
-  cpu_reset(&w->sim.cpu, mem_read, &w->sim.mem);
-  sim_push_sentinel(w);
-  /* Only resume if it was already running before the change */
-  if (!was_paused)
-    sim_resume(&w->sim);
+  if(w->closing) return;
+  bool was_paused=w->sim.paused;
+  simprofile_t next=w->profile;
+  next.cpu_type=types[sel]==CPU_65816 ? PROFILE_CPU_65816 :
+       types[sel]==CPU_65C02 ? PROFILE_CPU_65C02 : PROFILE_CPU_6502;
+  profile_apply(w,&next);
+  if(!was_paused && w->sim.thread) sim_resume(&w->sim);
 }
 
 static void on_rts_changed(GtkDropDown *dd, GParamSpec *ps, gpointer ud) {
@@ -1379,65 +1528,50 @@ static void sim_push_sentinel(sim_win_t *w) {
 
 static void on_reload(GtkButton *b, gpointer ud) {
   (void)b;
-  sim_win_t *w = (sim_win_t *)ud;
+  sim_win_t *w = ud;
   if (!w->app_state)
     return;
 
-    /* Re-read mem_image from AppState and reload into simulator RAM */
+  /* Finish an in-flight instruction (including a blocked console read).
+   * No arbitrary sleep or unlocked ROM snapshot replacement. */
+  sim_pause(&w->sim);
 #ifdef ED_BUILD_SIM_RELOAD
-  /* Implemented in main.c via reload callback */
   sim_reload_fn fn =
       (sim_reload_fn)g_object_get_data(G_OBJECT(w->window), "reload_fn");
   if (fn)
     fn(w);
 #endif
-  /* Direct approach: write new temp file and reload memory */
-  /* We store a GBytes* snapshot updated by main.c on each assemble */
   GBytes *snap =
       (GBytes *)g_object_get_data(G_OBJECT(w->window), "mem_snapshot");
   if (snap) {
     gsize sz;
     const uint8_t *data = g_bytes_get_data(snap, &sz);
-    if (data && sz == 65536) {
-      pthread_mutex_lock(&w->sim.state_lock);
-      memcpy(w->sim.mem.ram, data, 65536);
-      pthread_mutex_unlock(&w->sim.state_lock);
-      /* Refresh ROM image snapshot before reset so rom_range_rd
-       * returns the new binary's ROM content, not the old one. */
-      sim_take_rom_snapshot(w);
-      pthread_mutex_lock(&w->sim.state_lock);
-      cpu_reset(&w->sim.cpu, mem_read, &w->sim.mem);
-      w->sim.paused = true;
-      w->sim.do_step = false;
-      pthread_cond_signal(&w->sim.step_cond);
-      pthread_mutex_unlock(&w->sim.state_lock);
-      sim_push_sentinel(w);
-      /* Clear terminal */
+    if (data && sz == 65536 && sim_reload_rom(&w->sim,data,sz)) {
+      w->cfg.disasm_source_6502u = GPOINTER_TO_INT(g_object_get_data(
+          G_OBJECT(w->window), "mem_snapshot_6502u")) != 0;
       gtk_text_buffer_set_text(w->tbuf, "", 0);
       w->term_col = 0;
-      /* Reset buttons */
-      gtk_widget_set_sensitive(w->btn_run, TRUE);
-      gtk_widget_set_sensitive(w->btn_stop, FALSE);
-      gtk_widget_set_sensitive(w->btn_step, TRUE);
-      sim_win_update(w);
+    } else {
+      g_warning("Simulator: unable to reload ROM image");
     }
   }
+  gtk_widget_set_sensitive(w->btn_run, TRUE);
+  gtk_widget_set_sensitive(w->btn_stop, FALSE);
+  gtk_widget_set_sensitive(w->btn_step, TRUE);
+  sim_win_update(w);
 }
 
 static void on_reset(GtkButton *b, gpointer ud) {
   (void)b;
   sim_win_t *w = (sim_win_t *)ud;
 
-  /* First ensure simio_rd exits if blocking on input */
-  w->sim.paused = true;
-  pthread_cond_broadcast(&w->sim.step_cond);
-
-  /* Small yield so simio_rd can exit its loop */
-  struct timespec ts = {0, 2000000}; /* 2ms */
-  nanosleep(&ts, NULL);
+  sim_pause(&w->sim); /* wait for a complete instruction */
 
   pthread_mutex_lock(&w->sim.state_lock);
   cpu_reset(&w->sim.cpu, mem_read, &w->sim.mem);
+  w->sim.address_breakpoint_stop = w->sim.skip_breakpoint_once = false;
+  w->sim.hit_breakpoint = false;
+  sim_update_irq(&w->sim);
   w->sim.paused = true;
   w->sim.do_step = false;
   w->sim.do_reset = false;
@@ -1725,7 +1859,8 @@ static void acia_connect_clicked(GtkButton *button, gpointer ud) {
   pthread_mutex_unlock(&w->sim.state_lock);
   w->profile.acia_transport = serial;
   w->profile.acia_tcp_port = port;
-  snprintf(w->profile.acia_serial_device,sizeof(w->profile.acia_serial_device),"%s",device);
+  snprintf(w->profile.acia_serial_device, sizeof(w->profile.acia_serial_device),
+           "%s", device);
   w->cfg.acia_transport = serial;
   w->cfg.acia_tcp_port = port;
   snprintf(w->cfg.acia_serial_device, sizeof(w->cfg.acia_serial_device), "%s",
@@ -1747,24 +1882,33 @@ static void acia_connect_clicked(GtkButton *button, gpointer ud) {
 static void acia_sync_controls(sim_win_t *w) {
   w->acia_controls_sync = true;
   if (w->dd_acia_model)
-    gtk_drop_down_set_selected(GTK_DROP_DOWN(w->dd_acia_model), w->sim.acia.model);
+    gtk_drop_down_set_selected(GTK_DROP_DOWN(w->dd_acia_model),
+                               w->sim.acia.model);
   if (w->chk_acia_tx_fault) {
-    gtk_check_button_set_active(GTK_CHECK_BUTTON(w->chk_acia_tx_fault), w->sim.acia.tx_fault_enabled);
-    gtk_widget_set_sensitive(w->chk_acia_tx_fault, w->sim.acia.model == ACIA_MODEL_W65C51N);
+    gtk_check_button_set_active(GTK_CHECK_BUTTON(w->chk_acia_tx_fault),
+                                w->sim.acia.tx_fault_enabled);
+    gtk_widget_set_sensitive(w->chk_acia_tx_fault,
+                             w->sim.acia.model == ACIA_MODEL_W65C51N);
   }
   if (w->dd_acia_transport)
-    gtk_drop_down_set_selected(GTK_DROP_DOWN(w->dd_acia_transport), w->sim.acia.transport);
+    gtk_drop_down_set_selected(GTK_DROP_DOWN(w->dd_acia_transport),
+                               w->sim.acia.transport);
   if (w->spin_acia_port)
-    gtk_spin_button_set_value(GTK_SPIN_BUTTON(w->spin_acia_port),w->sim.acia.tcp_port);
+    gtk_spin_button_set_value(GTK_SPIN_BUTTON(w->spin_acia_port),
+                              w->sim.acia.tcp_port);
   if (w->entry_acia_device)
-    gtk_entry_buffer_set_text(gtk_entry_get_buffer(GTK_ENTRY(w->entry_acia_device)),
-        w->profile.acia_serial_device[0] ? w->profile.acia_serial_device : w->cfg.acia_serial_device,-1);
+    gtk_entry_buffer_set_text(
+        gtk_entry_get_buffer(GTK_ENTRY(w->entry_acia_device)),
+        w->profile.acia_serial_device[0] ? w->profile.acia_serial_device
+                                         : w->cfg.acia_serial_device,
+        -1);
   w->acia_controls_sync = false;
 }
 
 static void acia_tx_fault_changed(GtkCheckButton *button, gpointer ud) {
   sim_win_t *w = ud;
-  if (w->acia_controls_sync) return;
+  if (w->acia_controls_sync)
+    return;
   gboolean enabled = gtk_check_button_get_active(button);
   pthread_mutex_lock(&w->sim.state_lock);
   acia_set_w65c51n_tx_fault(&w->sim.acia, enabled);
@@ -1780,12 +1924,14 @@ static void acia_model_changed(GtkDropDown *dropdown, GParamSpec *ps,
                                gpointer ud) {
   (void)ps;
   sim_win_t *w = ud;
-  if (w->acia_controls_sync) return;
+  if (w->acia_controls_sync)
+    return;
   guint selected = gtk_drop_down_get_selected(dropdown);
   if (selected > 2)
     return;
   acia_model_t model = (acia_model_t)selected;
-  gboolean fault = gtk_check_button_get_active(GTK_CHECK_BUTTON(w->chk_acia_tx_fault));
+  gboolean fault =
+      gtk_check_button_get_active(GTK_CHECK_BUTTON(w->chk_acia_tx_fault));
   pthread_mutex_lock(&w->sim.state_lock);
   acia_set_model(&w->sim.acia, model);
   acia_set_w65c51n_tx_fault(&w->sim.acia, fault);
@@ -1853,17 +1999,20 @@ static GtkWidget *build_acia_panel(sim_win_t *w) {
   gtk_box_append(GTK_BOX(vbox), model_select);
   w->dd_acia_model = model_select;
 
-  w->chk_acia_tx_fault = gtk_check_button_new_with_label("Simulate transmit bug");
+  w->chk_acia_tx_fault =
+      gtk_check_button_new_with_label("Simulate transmit bug");
   gtk_check_button_set_active(GTK_CHECK_BUTTON(w->chk_acia_tx_fault),
                               w->cfg.acia_w65c51n_tx_fault);
   gtk_widget_set_sensitive(w->chk_acia_tx_fault,
-                            w->cfg.acia_model == ACIA_MODEL_W65C51N);
+                           w->cfg.acia_model == ACIA_MODEL_W65C51N);
   gtk_widget_set_tooltip_text(w->chk_acia_tx_fault,
-      "W65C51N only: TDRE always reads ready and early writes replace pending TX. "
-      "Disable for comparison with correct TX readiness. Other model traits remain. "
-      "Reset the program after changing this option.");
+                              "W65C51N only: TDRE always reads ready and early "
+                              "writes replace pending TX. "
+                              "Disable for comparison with correct TX "
+                              "readiness. Other model traits remain. "
+                              "Reset the program after changing this option.");
   g_signal_connect(w->chk_acia_tx_fault, "toggled",
-                     G_CALLBACK(acia_tx_fault_changed), w);
+                   G_CALLBACK(acia_tx_fault_changed), w);
   gtk_box_append(GTK_BOX(vbox), w->chk_acia_tx_fault);
 
   GtkWidget *connection_settings = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
@@ -2079,12 +2228,13 @@ static void update_acia_panel(sim_win_t *w) {
              acia_model_name(snapshot.model));
     if (snapshot.model == ACIA_MODEL_W65C51N) {
       used = strlen(label);
-      snprintf(
-          label + used, sizeof(label) - used, "\nTransmit bug: %s\nEarly TX writes: %llu%s%s",
-          snapshot.tx_fault_enabled ? "ON" : "OFF",
-          (unsigned long long)snapshot.tx_overwrites,
-          (snapshot.CMD & 0x20) ? "\nParity request ignored" : "",
-          (((snapshot.CMD >> 2) & 3) == 1) ? "\nTX IRQ request ignored" : "");
+      snprintf(label + used, sizeof(label) - used,
+               "\nTransmit bug: %s\nEarly TX writes: %llu%s%s",
+               snapshot.tx_fault_enabled ? "ON" : "OFF",
+               (unsigned long long)snapshot.tx_overwrites,
+               (snapshot.CMD & 0x20) ? "\nParity request ignored" : "",
+               (((snapshot.CMD >> 2) & 3) == 1) ? "\nTX IRQ request ignored"
+                                                : "");
     }
     gtk_label_set_text(GTK_LABEL(w->lbl_acia_transport), label);
   }
@@ -2110,26 +2260,30 @@ static void update_acia_panel(sim_win_t *w) {
 gboolean sim_win_update(gpointer ud) {
   sim_win_t *w = (sim_win_t *)ud;
 
-  /* --- Drain terminal output (always, regardless of run state) --- */
-  char tbuf[256];
-  int n;
-  while ((n = sim_term_read(&w->sim, tbuf, sizeof(tbuf) - 1)) > 0) {
-    tbuf[n] = 0;
+  /* Drain at most one ring buffer per timer invocation. A continuously
+   * printing program must never monopolise the GTK main loop (F6/clicks). */
+  char tbuf[SIM_TERM_BUF];
+  int n = sim_term_read(&w->sim, tbuf, sizeof(tbuf) - 1);
+  if (n > 0)
     terminal_append(w, tbuf, n);
-  }
+
+  /* Automatic STP/BRK/RTS/breakpoint halts must update the toolbar too. */
+  bool paused = w->sim.paused;
+  gtk_widget_set_sensitive(w->btn_run, paused);
+  gtk_widget_set_sensitive(w->btn_stop, !paused);
+  gtk_widget_set_sensitive(w->btn_step, paused);
 
   /* When running at high speed, skip the expensive disassembler and VIA
    * panel updates — they cause unnecessary lock contention and GTK work
    * that can noticeably reduce throughput at MAX speed.
    * We still update registers so the display isn't completely frozen.
    * At slow speeds (< 10KHz) or when paused, always do the full update. */
-  /* full_update: do expensive disasm+VIA work.
-   * When running at >= 8KHz (speeds 0-4), only update fully when paused
-   * or every 5th timer tick at MAX speed — reduces GTK/lock overhead. */
+  /* full_update: at 2KHz and below or paused, fully refresh.
+   * At higher rates refresh on VIA changes; at MAX every fifth tick. */
   bool full_update;
   if (w->sim.paused) {
     full_update = true;
-  } else if (w->sim.speed >= SIM_SPEED_2KHZ) {
+  } else if (!speed_display_reduced(w->sim.speed)) {
     /* Slow speeds (2KHz and below) — always full update */
     full_update = true;
   } else if (w->sim.speed == SIM_SPEED_MAX) {
@@ -2139,9 +2293,10 @@ gboolean sim_win_update(gpointer ud) {
     if (full_update)
       max_skip = 0;
   } else {
-    /* 1MHz-8KHz running — skip disasm+VIA normally, but force full update
+    /* Higher fixed speeds — skip disasm+VIA normally, but force full update
      * if any VIA output has changed so the display stays current */
     full_update = false;
+    pthread_mutex_lock(&w->sim.state_lock);
     for (int vi = 0; vi < 2 && !full_update; vi++) {
       if (!w->sim.via_enable[vi])
         continue;
@@ -2154,7 +2309,10 @@ gboolean sim_win_update(gpointer ud) {
           v->IFR != w->via_snap[vi].ifr)
         full_update = true;
     }
+    pthread_mutex_unlock(&w->sim.state_lock);
   }
+
+  if(w->disasm_refresh_pending) { full_update=true; w->disasm_refresh_pending=false; }
 
   /* VIAs and ACIA are ticked per CPU cycle in the sim thread.
    * Here we just read their state for display. */
@@ -2162,6 +2320,10 @@ gboolean sim_win_update(gpointer ud) {
   /* --- Registers --- */
   cpu_state_t cpu;
   sim_get_cpu(&w->sim, &cpu);
+  if (cpu.unsupported && w->lbl_speed_info) {
+    char warning[100]; snprintf(warning,sizeof warning,"Unsupported opcode $%02X — CPU halted",cpu.unsupported_opcode);
+    gtk_label_set_text(GTK_LABEL(w->lbl_speed_info),warning);
+  } else update_speed_label(w,w->sim.speed);
 
   char buf[64];
 
@@ -2228,22 +2390,30 @@ gboolean sim_win_update(gpointer ud) {
 
   /* Disassembly — walk forward from PC (skip when running at speed) */
   if (full_update) {
+    char lines[DISASM_LINES][64];
+    pthread_mutex_lock(&w->sim.state_lock);
     uint32_t pc = cpu.PC & 0xFFFF;
     /* Track M/X width state as we walk through instructions */
     bool dis_m8 = (cpu.type != CPU_65816) || cpu.emulation || (cpu.P & 0x20);
     bool dis_x8 = (cpu.type != CPU_65816) || cpu.emulation || (cpu.P & 0x10);
     for (int i = 0; i < DISASM_LINES; i++) {
       char dis[48];
-      int bytes = cpu_disasm(cpu.type, pc, cpu.PBR, mem_read, &w->sim.mem, dis,
-                             sizeof(dis), dis_m8, dis_x8);
-      char line[64];
-      snprintf(line, sizeof(line), "%c %04X  %s", i == 0 ? '>' : ' ', pc, dis);
-      gtk_label_set_text(GTK_LABEL(w->disasm_labels[i]), line);
+      int bytes = cpu_disasm_ex(cpu.type, pc, cpu.PBR, mem_debug_read, &w->sim.mem, dis,
+                             sizeof(dis), dis_m8, dis_x8,
+                             w->cfg.disasm_undoc || w->cfg.disasm_source_6502u ||
+                             w->profile.cpu_type==PROFILE_CPU_6502U, cpu.stp_on_db);
+      char *line = lines[i];
+      if (cpu.type == CPU_65816)
+        snprintf(line, sizeof(lines[i]), "%c %02X:%04X  %s", i == 0 ? '>' : ' ', cpu.PBR, pc, dis);
+      else
+        snprintf(line, sizeof(lines[i]), "%c %04X  %s", i == 0 ? '>' : ' ', pc, dis);
 
       /* Update m8/x8 if this instruction is REP or SEP (65816 only) */
       if (cpu.type == CPU_65816 && !cpu.emulation) {
-        uint8_t op = mem_read(pc & 0xFFFF, &w->sim.mem);
-        uint8_t arg = mem_read((pc + 1) & 0xFFFF, &w->sim.mem);
+        uint8_t op = mem_debug_read(((uint32_t)cpu.PBR<<16) | (pc & 0xFFFF), &w->sim.mem);
+        uint8_t arg = 0;
+        if (op == 0xC2 || op == 0xE2)
+          arg = mem_debug_read(((uint32_t)cpu.PBR<<16) | ((pc + 1) & 0xFFFF), &w->sim.mem);
         if (op == 0xC2) { /* REP */
           if (arg & 0x20)
             dis_m8 = false;
@@ -2263,6 +2433,9 @@ gboolean sim_win_update(gpointer ud) {
       }
       pc = (pc + bytes) & 0xFFFF;
     }
+    pthread_mutex_unlock(&w->sim.state_lock);
+    for (int i = 0; i < DISASM_LINES; i++)
+      gtk_label_set_text(GTK_LABEL(w->disasm_labels[i]), lines[i]);
 
   } /* end full_update disassembly */
 
@@ -2347,6 +2520,7 @@ gboolean sim_win_update(gpointer ud) {
   /* Update LCD panel */
   lcd_ui_update(w);
   sd_ui_update(w);
+  mini_memory_refresh(w);
 
   /* Keep the timer alive as long as the window is open.
    * We only remove it in on_close() / sim_win_destroy().
@@ -2360,13 +2534,13 @@ gboolean sim_win_update(gpointer ud) {
  * ------------------------------------------------------------------------- */
 static gboolean on_close(GtkWindow *win, gpointer ud) {
   sim_win_t *w = (sim_win_t *)ud;
+  if(w->closing) return FALSE;
+  w->closing=true;
   if (w->update_timer) {
     g_source_remove(w->update_timer);
     w->update_timer = 0;
   }
-  /* Signal running=false so simio_rd blocking loop exits immediately */
-  w->sim.running = false;
-  pthread_cond_broadcast(&w->sim.step_cond);
+  /* Stop joins worker before freeing peripheral state. */
   sim_stop(&w->sim);
   acia_tcp_close(&w->sim.acia);
   /* Clear active sim window reference on GtkApplication.
@@ -2380,6 +2554,10 @@ static gboolean on_close(GtkWindow *win, gpointer ud) {
         g_object_set_data(G_OBJECT(app), "active_sim_window", NULL);
     }
   }
+  if(w->lcd_ui.popout_win) gtk_window_destroy(GTK_WINDOW(w->lcd_ui.popout_win));
+  sd_close(&w->sd_ui.sd);
+  if(w->sd_ui.diag_fp) fclose(w->sd_ui.diag_fp);
+  sim_free(&w->sim);
   return FALSE; /* allow close */
 }
 
@@ -2547,7 +2725,8 @@ static void ed_read_fields(EdCtx *ctx) {
   if (ctx->chk_sd)
     p->sd.enabled = gtk_check_button_get_active(GTK_CHECK_BUTTON(ctx->chk_sd));
   if (ctx->chk_sd_read_only)
-    p->sd.read_only = gtk_check_button_get_active(GTK_CHECK_BUTTON(ctx->chk_sd_read_only));
+    p->sd.read_only =
+        gtk_check_button_get_active(GTK_CHECK_BUTTON(ctx->chk_sd_read_only));
   if (ctx->chk_sd_strict)
     p->sd.strict =
         gtk_check_button_get_active(GTK_CHECK_BUTTON(ctx->chk_sd_strict));
@@ -2640,7 +2819,7 @@ static bool profile_ed_save_and_apply(GtkWidget *dlg, void *ud) {
    *   edits persist across sessions and don't create duplicates.
    * - New profile (no filepath): derive filename from profile name. */
   char path[768];
-  if (p->filepath[0]) {
+  if (p->filepath[0] && !strstr(p->filepath, "_embedded.simprofile")) {
     snprintf(path, sizeof(path), "%s", p->filepath);
   } else {
     char fname[128];
@@ -2925,7 +3104,8 @@ static void sd_img_update_warn(GtkWidget *entry, GtkWidget *warn) {
 
 static void sd_browse_response_cb(GObject *src, GAsyncResult *res,
                                   gpointer ud) {
-  GtkWidget *btn = GTK_WIDGET(ud);
+  g_autoptr(GtkWidget) btn = GTK_WIDGET(ud);
+  if (!gtk_widget_get_root(btn)) return;
   GtkWidget *entry = (GtkWidget *)g_object_get_data(G_OBJECT(btn), "entry");
   GtkWidget *warn = (GtkWidget *)g_object_get_data(G_OBJECT(btn), "warn");
   GError *err = NULL;
@@ -2957,7 +3137,7 @@ static void on_sd_image_browse(GtkButton *btn, gpointer ud) {
   GListStore *filters = g_list_store_new(GTK_TYPE_FILE_FILTER);
   g_list_store_append(filters, ff);
   gtk_file_dialog_set_filters(dlg, G_LIST_MODEL(filters));
-  gtk_file_dialog_open(dlg, GTK_WINDOW(win), NULL, sd_browse_response_cb, btn);
+  gtk_file_dialog_open(dlg, GTK_WINDOW(win), NULL, sd_browse_response_cb, g_object_ref(btn));
   g_object_unref(ff);
   g_object_unref(filters);
   g_object_unref(dlg);
@@ -3059,7 +3239,8 @@ static void on_sd_create_clicked(GtkButton *btn, gpointer ud) {
 }
 
 static void sd_dup_save_cb(GObject *src, GAsyncResult *res, gpointer ud) {
-  GtkWidget *btn = GTK_WIDGET(ud);
+  g_autoptr(GtkWidget) btn = GTK_WIDGET(ud);
+  if (!gtk_widget_get_root(btn)) return;
   GtkWidget *entry = (GtkWidget *)g_object_get_data(G_OBJECT(btn), "entry");
   GtkWidget *warn = (GtkWidget *)g_object_get_data(G_OBJECT(btn), "warn");
   GError *err = NULL;
@@ -3076,21 +3257,10 @@ static void sd_dup_save_cb(GObject *src, GAsyncResult *res, gpointer ud) {
   const char *src_path =
       gtk_entry_buffer_get_text(gtk_entry_get_buffer(GTK_ENTRY(entry)));
   if (src_path && src_path[0]) {
-    FILE *sf = fopen(src_path, "rb");
-    FILE *df = fopen(dest, "wb");
-    if (sf && df) {
-      uint8_t buf[65536];
-      size_t n;
-      while ((n = fread(buf, 1, sizeof(buf), sf)) > 0)
-        fwrite(buf, 1, n, df);
-    }
-    if (sf)
-      fclose(sf);
-    if (df)
-      fclose(df);
-    /* Update entry to point to duplicate */
-    gtk_entry_buffer_set_text(gtk_entry_get_buffer(GTK_ENTRY(entry)), dest, -1);
-    sd_img_update_warn(entry, warn);
+    if (sd_duplicate_image(src_path,dest)) {
+      gtk_entry_buffer_set_text(gtk_entry_get_buffer(GTK_ENTRY(entry)), dest, -1);
+      sd_img_update_warn(entry, warn);
+    } else gtk_label_set_text(GTK_LABEL(warn),"Duplicate failed: use a new filename and check disk space.");
   }
   g_free(dest);
 }
@@ -3099,15 +3269,18 @@ static void on_sd_dup_clicked(GtkButton *btn, gpointer ud) {
   (void)ud;
   GtkWidget *win = (GtkWidget *)g_object_get_data(G_OBJECT(btn), "win");
   GtkFileDialog *dlg = gtk_file_dialog_new();
+  sim_win_t *w=g_object_get_data(G_OBJECT(btn),"sim");
+  if(w) sim_pause(&w->sim);
   gtk_file_dialog_set_title(dlg, "Save Duplicate As");
   gtk_file_dialog_set_initial_name(dlg, "sdcard_copy.img");
-  gtk_file_dialog_save(dlg, GTK_WINDOW(win), NULL, sd_dup_save_cb, btn);
+  gtk_file_dialog_save(dlg, GTK_WINDOW(win), NULL, sd_dup_save_cb, g_object_ref(btn));
   g_object_unref(dlg);
 }
 
 static void sd_delete_confirmed_cb(GtkAlertDialog *ad, GAsyncResult *res,
                                    gpointer ud) {
-  GtkWidget *btn = GTK_WIDGET(ud);
+  g_autoptr(GtkWidget) btn = GTK_WIDGET(ud);
+  if(!gtk_widget_get_root(btn)) return;
   GtkWidget *entry = (GtkWidget *)g_object_get_data(G_OBJECT(btn), "entry");
   GtkWidget *warn = (GtkWidget *)g_object_get_data(G_OBJECT(btn), "warn");
   int idx = gtk_alert_dialog_choose_finish(ad, res, NULL);
@@ -3141,7 +3314,7 @@ static void on_sd_delete_clicked(GtkButton *btn, gpointer ud) {
   gtk_alert_dialog_set_cancel_button(ad, 1);
   gtk_alert_dialog_set_default_button(ad, 1);
   gtk_alert_dialog_choose(ad, GTK_WINDOW(win), NULL,
-                          (GAsyncReadyCallback)sd_delete_confirmed_cb, btn);
+                          (GAsyncReadyCallback)sd_delete_confirmed_cb, g_object_ref(btn));
   g_object_unref(ad);
 }
 
@@ -3149,6 +3322,7 @@ static void show_profile_editor(sim_win_t *w, simprofile_t *prof, bool is_new) {
   GtkWidget *dlg = gtk_window_new();
   gtk_window_set_modal(GTK_WINDOW(dlg), TRUE);
   gtk_window_set_transient_for(GTK_WINDOW(dlg), GTK_WINDOW(w->window));
+  gtk_window_set_destroy_with_parent(GTK_WINDOW(dlg), TRUE);
   gtk_window_set_default_size(GTK_WINDOW(dlg), 560, 640);
 
   /* Match dark/light theme of the parent simulator window.
@@ -3283,13 +3457,17 @@ static void show_profile_editor(sim_win_t *w, simprofile_t *prof, bool is_new) {
     gtk_grid_attach(GTK_GRID(grid), hbox, 1, row++, 3, 1);
 
     /* Bank: "All" or 0-255 */
-    const char *bank_opts[] = {"All", "0",  "1",  "2",  "3",  "4",
-                               "5",   "6",  "7",  "8",  "9",  "10",
-                               "11",  "12", "13", "14", "15", NULL};
-    rom_bank[i] = gtk_drop_down_new_from_strings(bank_opts);
+    GtkStringList *bank_opts = gtk_string_list_new(NULL);
+    gtk_string_list_append(bank_opts, "All");
+    for (unsigned bank = 0; bank < 256; ++bank) {
+      char label[4];
+      snprintf(label, sizeof(label), "%u", bank);
+      gtk_string_list_append(bank_opts, label);
+    }
+    rom_bank[i] = gtk_drop_down_new(G_LIST_MODEL(bank_opts), NULL);
     {
       guint bsel = (p->rom[i].bank < 0) ? 0 : (guint)(p->rom[i].bank + 1);
-      if (bsel > 16)
+      if (bsel > 256)
         bsel = 0;
       gtk_drop_down_set_selected(GTK_DROP_DOWN(rom_bank[i]), bsel);
     }
@@ -3531,8 +3709,10 @@ static void show_profile_editor(sim_win_t *w, simprofile_t *prof, bool is_new) {
     GtkWidget *sd_en_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
     gtk_box_append(GTK_BOX(sd_en_row), chk_sd);
     gtk_box_append(GTK_BOX(sd_en_row), chk_sd_strict);
-    GtkWidget *chk_sd_read_only = gtk_check_button_new_with_label("Read-only image");
-    gtk_check_button_set_active(GTK_CHECK_BUTTON(chk_sd_read_only), p->sd.read_only);
+    GtkWidget *chk_sd_read_only =
+        gtk_check_button_new_with_label("Read-only image");
+    gtk_check_button_set_active(GTK_CHECK_BUTTON(chk_sd_read_only),
+                                p->sd.read_only);
     gtk_box_append(GTK_BOX(sd_en_row), chk_sd_read_only);
     g_object_set_data(G_OBJECT(dlg), "sd_read_only", chk_sd_read_only);
     gtk_grid_attach(GTK_GRID(grid), sd_en_row, 0, row++, 4, 1);
@@ -3604,6 +3784,7 @@ static void show_profile_editor(sim_win_t *w, simprofile_t *prof, bool is_new) {
     g_object_set_data(G_OBJECT(btn_dup), "entry", e_img);
     g_object_set_data(G_OBJECT(btn_dup), "warn", img_warn);
     g_object_set_data(G_OBJECT(btn_dup), "win", dlg);
+    g_object_set_data(G_OBJECT(btn_dup), "sim", w);
     g_object_set_data(G_OBJECT(btn_del), "entry", e_img);
     g_object_set_data(G_OBJECT(btn_del), "warn", img_warn);
     g_object_set_data(G_OBJECT(btn_del), "win", dlg);
@@ -3706,7 +3887,8 @@ static void show_profile_editor(sim_win_t *w, simprofile_t *prof, bool is_new) {
   ctx->lcd_d03_row = lcd_d03;
   /* SD card */
   ctx->chk_sd = NULL; /* set below in SD section */
-  ctx->chk_sd_read_only = (GtkWidget *)g_object_get_data(G_OBJECT(dlg), "sd_read_only");
+  ctx->chk_sd_read_only =
+      (GtkWidget *)g_object_get_data(G_OBJECT(dlg), "sd_read_only");
   ctx->chk_sd_strict = NULL;
   ctx->e_sd_sck = NULL;
   ctx->e_sd_mosi = NULL;
@@ -3763,7 +3945,14 @@ sim_win_t *sim_win_create(GtkWindow *parent, const simcfg_t *cfg,
     snprintf(w->project_dir, sizeof(w->project_dir), "%s", cfg->project_dir);
 
   /* --- Initialise simulator --- */
-  sim_init(&w->sim, cfg->cpu_type, cfg->mem_size);
+  size_t backing_size = cfg->mem_size < 65536 ? 65536 : cfg->mem_size;
+  if (cfg->cpu_type == CPU_65816 && backing_size == 65536)
+    backing_size = MEM_MAX_SIZE;
+  if (!sim_init(&w->sim, cfg->cpu_type, backing_size)) {
+    g_warning("Simulator: unable to allocate memory");
+    g_free(w);
+    return NULL;
+  }
   /* Wire LCD tick callback */
   w->sim.tick_cb = lcd_tick_cb;
   w->sim.tick_ud = w;
@@ -3774,7 +3963,7 @@ sim_win_t *sim_win_create(GtkWindow *parent, const simcfg_t *cfg,
   w->sim.on_brk = cfg->on_brk;
 
   /* Memory map: RAM fills everything initially */
-  mem_add_ram(&w->sim.mem, 0x0000, (uint32_t)cfg->mem_size, 0, "RAM");
+  mem_add_ram(&w->sim.mem, 0x0000, (uint32_t)backing_size, 0, "RAM");
 
   /* VIAs — init only; IO registration done by sim_apply_profile */
   via_init(&w->sim.via[0], via_irq_cb, w);
@@ -3792,6 +3981,7 @@ sim_win_t *sim_win_create(GtkWindow *parent, const simcfg_t *cfg,
       if (simprofile_load(ovr, cfg->override_profile)) {
         free(found);
         found = ovr;
+        found->sd.read_only = true; /* Source profiles never grant host write access. */
         /* Mark as embedded so UI can indicate it */
         if (found->name[0] == '\0')
           snprintf(found->name, sizeof(found->name), "[src]");
@@ -3830,13 +4020,7 @@ sim_win_t *sim_win_create(GtkWindow *parent, const simcfg_t *cfg,
       prof.cpu_type = PROFILE_CPU_6502;
     /* Initialise SD core before apply so timing is set correctly */
     spi_cfg_defaults(&w->sd_ui.cfg);
-    sd_init(
-        &w->sd_ui.sd,
-        (uint64_t)(cfg->speed < 14
-                       ? (long[]){2000000, 1000000, 512000, 128000, 32000, 8000,
-                                  2000, 512, 128, 32, 8, 2, 1, 0}[cfg->speed]
-                       : 1000000),
-        false);
+    sd_init(&w->sd_ui.sd, (uint64_t)sim_speed_hz(w->sim.speed), false);
     sim_apply_profile(w, &prof, cfg);
   }
 
@@ -3846,8 +4030,11 @@ sim_win_t *sim_win_create(GtkWindow *parent, const simcfg_t *cfg,
   for (int i = 0; i < SIMCFG_MAX_ROMS; i++) {
     if (!cfg->roms[i].enabled || !cfg->roms[i].path[0])
       continue;
+    if (w->sim.bank_enable && cfg->roms[i].bank) continue;
     uint32_t load_addr = cfg->roms[i].load_addr;
-    if (load_addr >= (uint32_t)cfg->mem_size)
+    if (cfg->cpu_type==CPU_65816 && load_addr<=0xffff && cfg->roms[i].bank<=255)
+      load_addr |= cfg->roms[i].bank<<16;
+    if (load_addr >= backing_size)
       continue;
     int loaded = mem_load_bin(&w->sim.mem, load_addr, cfg->roms[i].path);
     if (loaded > 0) {
@@ -3858,15 +4045,25 @@ sim_win_t *sim_win_create(GtkWindow *parent, const simcfg_t *cfg,
     }
   }
 
-  /* Banking/IO setup moved to sim_apply_profile() above */
+  /* Banking is loaded after the initial snapshot below. */
 
   /* Snapshot mem.ram now that the assembled binary is fully loaded.
    * rom_range_rd uses this as the immutable ROM image for rw_state=0 reads
    * so that shadow writes to mem.ram don't corrupt ROM readback. */
   sim_take_rom_snapshot(w);
+  if (w->sim.bank_enable && w->sim.bank_rom) {
+    memcpy(w->sim.bank_rom,w->sim.mem.ram+w->sim.bank_window,w->sim.bank_window_size);
+    for(int i=0;i<SIMCFG_MAX_ROMS;i++)
+      if(cfg->roms[i].enabled && cfg->roms[i].bank && cfg->roms[i].path[0] &&
+         !sim_bank_load_file(&w->sim,cfg->roms[i].bank,cfg->roms[i].load_addr,cfg->roms[i].path))
+        g_warning("Simulator: failed to load banked ROM %s",cfg->roms[i].path);
+  }
 
   /* Reset CPU to fetch from RESET vector */
   cpu_reset(&w->sim.cpu, mem_read, &w->sim.mem);
+  w->sim.address_breakpoint_stop = w->sim.skip_breakpoint_once = false;
+  w->sim.hit_breakpoint = false;
+  sim_update_irq(&w->sim);
 
   /* on_rts=0: push sentinel (reset_vector-1) onto stack so that a top-level
    * RTS returns cleanly to the reset vector instead of jumping to garbage */
@@ -3883,6 +4080,7 @@ sim_win_t *sim_win_create(GtkWindow *parent, const simcfg_t *cfg,
 
   /* --- GTK window --- */
   w->window = gtk_window_new();
+  g_object_set_data_full(G_OBJECT(w->window),"sim-owner",w,g_free);
   gtk_window_set_title(GTK_WINDOW(w->window), "6502caEd Simulator");
   /* Apply dark/light mode to title bar */
   if (dark_mode) {
@@ -3899,17 +4097,23 @@ sim_win_t *sim_win_create(GtkWindow *parent, const simcfg_t *cfg,
   /* Set title on header bar */
   gtk_header_bar_set_title_widget(GTK_HEADER_BAR(hdr),
                                   gtk_label_new("6502caEd Simulator"));
-  // gtk_window_set_default_size(GTK_WINDOW(w->window), 1100, 660);
-  gtk_window_set_default_size(GTK_WINDOW(w->window), 1100, 660);
+  // gtk_window_set_default_size(GTK_WINDOW(w->window), 1280, 720);
+  gtk_window_set_default_size(GTK_WINDOW(w->window), 1280, 720);
   if (parent)
     gtk_window_set_transient_for(GTK_WINDOW(w->window), parent);
   gtk_window_set_destroy_with_parent(GTK_WINDOW(w->window), TRUE);
   /* Window-level key handler for F5/F6/F7/Ctrl+R */
+  GtkEventController *control_keys = gtk_event_controller_key_new();
+  gtk_event_controller_set_propagation_phase(control_keys, GTK_PHASE_CAPTURE);
+  g_signal_connect(control_keys, "key-pressed",
+                   G_CALLBACK(on_control_key_press), w);
+  gtk_widget_add_controller(w->window, control_keys);
   GtkEventController *win_keys = gtk_event_controller_key_new();
   g_signal_connect(win_keys, "key-pressed", G_CALLBACK(on_key_press), w);
   gtk_widget_add_controller(w->window, win_keys);
 
   g_signal_connect(w->window, "close-request", G_CALLBACK(on_close), w);
+  g_signal_connect(w->window, "destroy", G_CALLBACK(on_close), w);
 
   /* --- Main vertical box --- */
   GtkWidget *main_vbox = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
@@ -3940,40 +4144,13 @@ sim_win_t *sim_win_create(GtkWindow *parent, const simcfg_t *cfg,
   /* Start paused — Stop is insensitive until running */
   gtk_widget_set_sensitive(w->btn_stop, FALSE);
 
-  /* Speed dropdown */
-  const char *spd_names[] = {"2MHz", "1MHz", "512KHz", "128KHz", "32KHz",
-                             "8KHz", "2KHz", "512Hz",  "128Hz",  "32Hz",
-                             "8Hz",  "2Hz",  "1Hz",    "MAX",    NULL};
-  GtkWidget *dd_speed = gtk_drop_down_new_from_strings(spd_names);
-  guint spd_sel = (cfg->speed < 14) ? (guint)cfg->speed : 0;
-  gtk_drop_down_set_selected(GTK_DROP_DOWN(dd_speed), spd_sel);
-  g_signal_connect(dd_speed, "notify::selected", G_CALLBACK(on_speed_changed),
-                   w);
-  char info[64];
-  /* Build initial speed label text — warn immediately if starting at fast speed
-   */
-  {
-    bool fast_init = (spd_sel < (guint)SIM_SPEED_2KHZ);
-    bool max_init = (spd_sel == (guint)SIM_SPEED_MAX);
-    if (fast_init || max_init)
-      snprintf(info, sizeof(info), "%s  \u26a0 display reduced",
-               spd_names[spd_sel]);
-    else
-      snprintf(info, sizeof(info), "%s", spd_names[spd_sel]);
-  }
-  GtkWidget *lbl_info = gtk_label_new(info);
+  /* Clock selector with MHz, KHz and Hz cascading menus. */
+  GtkWidget *dd_speed = build_speed_menu(w);
+  GtkWidget *lbl_info = gtk_label_new("");
   gtk_widget_set_hexpand(lbl_info, TRUE);
   gtk_widget_set_halign(lbl_info, GTK_ALIGN_END);
   w->lbl_speed_info = lbl_info;
-  /* Apply correct CSS class based on initial speed */
-  {
-    bool fast_init =
-        (spd_sel < (guint)SIM_SPEED_2KHZ || spd_sel == (guint)SIM_SPEED_MAX);
-    if (fast_init)
-      gtk_widget_add_css_class(lbl_info, "speed-warn");
-    else
-      gtk_widget_add_css_class(lbl_info, "reg-name");
-  }
+  update_speed_label(w, w->sim.speed);
 
   gtk_box_append(GTK_BOX(toolbar), w->btn_run);
   gtk_box_append(GTK_BOX(toolbar), w->btn_stop);
@@ -4171,18 +4348,24 @@ sim_win_t *sim_win_create(GtkWindow *parent, const simcfg_t *cfg,
                          w->lcd_ui.cfg.enabled && w->sd_ui.cfg.enabled);
   gtk_box_append(GTK_BOX(col_mid), mid_sep);
   /* SD card panel */
-  {
-    GtkWidget *sd_panel = sd_ui_create(w);
-    gtk_widget_set_hexpand(sd_panel, FALSE);
-    gtk_widget_set_visible(sd_panel, w->sd_ui.cfg.enabled);
-    gtk_box_append(GTK_BOX(col_mid), sd_panel);
-    w->sd_panel_widget = sd_panel;
-  }
-  bool mid_visible = w->lcd_ui.cfg.enabled || w->sd_ui.cfg.enabled;
+  // {
+  //   GtkWidget *sd_panel = sd_ui_create(w);
+  //   gtk_widget_set_hexpand(sd_panel, FALSE);
+  //   gtk_widget_set_visible(sd_panel, w->sd_ui.cfg.enabled);
+  //   gtk_box_append(GTK_BOX(col_mid), sd_panel);
+  //   w->sd_panel_widget = sd_panel;
+  // }
+  // bool mid_visible = w->lcd_ui.cfg.enabled || w->sd_ui.cfg.enabled;
+  // gtk_widget_set_visible(col_mid, mid_visible);
+  // w->bottom_col_mid = col_mid;
+  // w->bottom_col_sep = NULL;
+  // w->bottom_mid_sep = mid_sep;
+
+  bool mid_visible = w->lcd_ui.cfg.enabled;
   gtk_widget_set_visible(col_mid, mid_visible);
   w->bottom_col_mid = col_mid;
   w->bottom_col_sep = NULL;
-  w->bottom_mid_sep = mid_sep;
+  w->bottom_mid_sep = NULL;
 
   /* ---- Top pane: console (left, expands) | col_mid (right, natural) ---- */
   GtkWidget *top_pane = gtk_paned_new(GTK_ORIENTATION_HORIZONTAL);
@@ -4195,7 +4378,7 @@ sim_win_t *sim_win_create(GtkWindow *parent, const simcfg_t *cfg,
   gtk_paned_set_start_child(GTK_PANED(top_pane), term_scroll);
   gtk_paned_set_end_child(GTK_PANED(top_pane), col_mid);
 
-  /* ---- VIA + ACIA bottom row ---- */
+  /* ---- Stacked VIAs (left) + ACIA (right) ---- */
   GtkWidget *bottom = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
   gtk_widget_set_margin_start(bottom, 4);
   gtk_widget_set_margin_end(bottom, 4);
@@ -4207,14 +4390,38 @@ sim_win_t *sim_win_create(GtkWindow *parent, const simcfg_t *cfg,
   /* Build all panels once. A later profile may enable a device that is
    * disabled at startup; hide/show instead of omitting its widgets. */
   w->peripheral_row = bottom;
+  GtkWidget *via_stack = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
+  gtk_widget_set_valign(via_stack, GTK_ALIGN_START);
+  gtk_widget_set_hexpand(via_stack, FALSE);
+  gtk_widget_set_halign(via_stack, GTK_ALIGN_START);
+  gtk_box_append(GTK_BOX(bottom), via_stack);
   for (int vi = 0; vi < 2; vi++) {
     char vtitle[32];
     unsigned addr = vi == 0 ? w->profile.via1.addr : w->profile.via2.addr;
     snprintf(vtitle, sizeof(vtitle), "VIA %d  ($%04X)", vi + 1, addr);
     w->via_panels[vi] = build_via_panel(w, vi, vtitle);
-    gtk_box_append(GTK_BOX(bottom), w->via_panels[vi]);
+    gtk_box_append(GTK_BOX(via_stack), w->via_panels[vi]);
   }
+  GtkWidget *peripheral_gap = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+  /* SD card beside the VIA stack. */
+  GtkWidget *sd_column = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+  gtk_widget_set_hexpand(sd_column, FALSE);
+  gtk_widget_set_valign(sd_column, GTK_ALIGN_START);
+
+  GtkWidget *sd_panel = sd_ui_create(w);
+  gtk_widget_set_hexpand(sd_panel, FALSE);
+  gtk_widget_set_visible(sd_panel, w->sd_ui.cfg.enabled);
+
+  gtk_box_append(GTK_BOX(sd_column), sd_panel);
+  gtk_box_append(GTK_BOX(bottom), sd_column);
+  w->sd_panel_widget = sd_panel;
+  gtk_widget_set_size_request(peripheral_gap, 24, -1);
+  gtk_widget_set_hexpand(peripheral_gap, TRUE);
+  gtk_box_append(GTK_BOX(bottom), peripheral_gap);
+
   w->acia_panel_widget = build_acia_panel(w);
+  gtk_widget_set_hexpand(w->acia_panel_widget, FALSE);
+  gtk_widget_set_halign(w->acia_panel_widget, GTK_ALIGN_END);
   gtk_box_append(GTK_BOX(bottom), w->acia_panel_widget);
   refresh_peripheral_panels(w);
 
@@ -4238,7 +4445,18 @@ sim_win_t *sim_win_create(GtkWindow *parent, const simcfg_t *cfg,
   gtk_paned_set_start_child(GTK_PANED(hpane_main), left_vbox);
   gtk_paned_set_end_child(GTK_PANED(hpane_main), reg_panel);
 
-  gtk_box_append(GTK_BOX(main_vbox), hpane_main);
+  /* Keep memory as a separate, narrow column RIGHT of PC/registers. */
+  GtkWidget *content_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+  gtk_widget_set_hexpand(content_row, TRUE);
+  gtk_widget_set_vexpand(content_row, TRUE);
+  gtk_box_append(GTK_BOX(content_row), hpane_main);
+  gtk_box_append(GTK_BOX(content_row),
+                 gtk_separator_new(GTK_ORIENTATION_VERTICAL));
+  GtkWidget *memory_panel = build_mini_memory(w);
+  gtk_widget_set_vexpand(memory_panel, TRUE);
+  gtk_widget_set_hexpand(memory_panel, FALSE);
+  gtk_box_append(GTK_BOX(content_row), memory_panel);
+  gtk_box_append(GTK_BOX(main_vbox), content_row);
 
   /* --- Start emulator thread (paused) --- */
   sim_start(&w->sim);
@@ -4255,6 +4473,11 @@ sim_win_t *sim_win_create(GtkWindow *parent, const simcfg_t *cfg,
 }
 
 GtkWidget *sim_win_get_window(sim_win_t *w) { return w->window; }
+void sim_win_set_disasm_undoc(sim_win_t *w, bool enabled) {
+  if (!w || w->closing) return;
+  w->cfg.disasm_undoc = enabled;
+  w->disasm_refresh_pending = true;
+}
 void sim_win_set_app_state(sim_win_t *w, void *app_state) {
   w->app_state = app_state;
 }
@@ -4270,13 +4493,8 @@ void sim_win_set_project_dir(sim_win_t *w, const char *dir) {
 void sim_win_destroy(sim_win_t *w) {
   if (!w)
     return;
-  if (w->update_timer)
-    g_source_remove(w->update_timer);
-  sim_stop(&w->sim);
-  sim_free(&w->sim);
-  acia_tcp_close(&w->sim.acia);
+  on_close(GTK_WINDOW(w->window),w);
   gtk_window_destroy(GTK_WINDOW(w->window));
-  g_free(w);
 }
 
 void sim_win_send_key(sim_win_t *w, char ch) { sim_term_write(&w->sim, ch); }

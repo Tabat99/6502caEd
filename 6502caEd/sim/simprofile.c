@@ -147,8 +147,8 @@ static int parse_bank(const char *v) {
 }
 
 static int parse_bit(const char *v) {
-    int n = atoi(v);
-    return (n < 0) ? -1 : n;
+    char *end; errno=0; long n=strtol(v,&end,10);
+    return (!errno && end!=v && !*end && n>=0 && n<=7) ? (int)n : -1;
 }
 
 /* -----------------------------------------------------------------------
@@ -339,6 +339,11 @@ bool simprofile_load(simprofile_t *p, const char *path) {
         }
     }
     fclose(f);
+    if (p->lcd.cols < 1 || p->lcd.cols > 40) p->lcd.cols=20;
+    if (p->lcd.rows < 1 || p->lcd.rows > 4) p->lcd.rows=4;
+    if (p->lcd.bus_width != 4 && p->lcd.bus_width != 8) p->lcd.bus_width=4;
+    for (int i=0;i<PROFILE_ROM_MAX;i++)
+        if (p->rom[i].from>p->rom[i].to) p->rom[i].enabled=false;
     return true;
 }
 
@@ -664,9 +669,9 @@ uint8_t simprofile_ctrl_read(const simprofile_t *p) {
     uint8_t val = 0;
     for (int i = 0; i < PROFILE_ROM_MAX; i++) {
         if (!p->rom[i].enabled) continue;
-        if (p->rom[i].rw_bit   >= 0 && p->rom[i].rw_state)
+        if (p->rom[i].rw_bit   >= 0 && p->rom[i].rw_bit < 8 && p->rom[i].rw_state)
             val |= (1u << p->rom[i].rw_bit);
-        if (p->rom[i].lock_bit >= 0 && p->rom[i].lock_state)
+        if (p->rom[i].lock_bit >= 0 && p->rom[i].lock_bit < 8 && p->rom[i].lock_state)
             val |= (1u << p->rom[i].lock_bit);
     }
     return val;
@@ -677,9 +682,9 @@ void simprofile_ctrl_write(simprofile_t *p, uint8_t val) {
         profile_rom_t *r = &p->rom[i];
         if (!r->enabled) continue;
         if (r->lock_state) continue;
-        if (r->rw_bit >= 0)
+        if (r->rw_bit >= 0 && r->rw_bit < 8)
             r->rw_state = (val >> r->rw_bit) & 1;
-        if (r->lock_bit >= 0 && ((val >> r->lock_bit) & 1))
+        if (r->lock_bit >= 0 && r->lock_bit < 8 && ((val >> r->lock_bit) & 1))
             r->lock_state = true;
     }
 }

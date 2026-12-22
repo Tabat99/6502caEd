@@ -30,6 +30,10 @@ typedef struct {
     GtkWidget *lbl_clock;
     GtkWidget *timing_spin[4];
     bool timing_sync;
+    bool diag_enabled, diag_cs_last, last_cs2;
+    FILE *diag_fp;
+    uint8_t diag_mosi_byte, diag_miso_byte;
+    int diag_bits, diag_total_bytes, no_card_sck_count;
     GtkWidget  *lbl_miso;       /* MISO indicator */
 
     /* Track last MISO state for display */
