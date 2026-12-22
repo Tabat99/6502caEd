@@ -4,7 +4,7 @@
 #  Part of 6502caEd cross compiler suite
 #  MJD 2026
 
-# Installer.sh — build and package 6502caEd
+# build_Installers.sh — build and package 6502caEd
 #
 # Options:
 #    [1]  GTK editor   — AppImage  (graphical, no install needed)"
@@ -16,7 +16,7 @@
 #    [7]  All          — AppImage + .deb (GTK) + .deb (TUI) + .deb (CLI)  [default]"
 #    [8]  Quit"
 #
-# Usage: ./Installer.sh [--yes] [--version X.Y.Z]
+# Usage: ./build_Installers.sh [--yes] [--version X.Y.Z] [--list]
 
 set -euo pipefail
 
@@ -32,45 +32,81 @@ CHOICE=""
 # Rules: blank lines ignored, # comments ignored, all whitespace/CR stripped
 # ---------------------------------------------------------------------------
 read_ver() {
-    local key="$1"
-    local file="${SRC_DIR}/versions.txt"
-    if [[ ! -f "$file" ]]; then echo "0.00"; return; fi
-    while IFS= read -r line; do
-        # Strip all spaces, tabs, carriage returns
+    local key="$1" file="${SRC_DIR}/versions.txt" value="" count=0 line
+    [[ -f "$file" ]] || { echo "[!] Missing $file" >&2; return 1; }
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        line="${line#$'\xEF\xBB\xBF'}"
+        line="${line%%#*}"
         line="${line//[$' \t\r']/}"
-        # Skip blank lines and comments
-        [[ -z "$line" || "$line" == \#* ]] && continue
-        # Match key=value
-        if [[ "$line" == "${key}="* ]]; then
-            echo "${line#*=}"
-            return
-        fi
+        [[ "$line" == "${key}="* ]] || continue
+        value="${line#*=}"
+        count=$((count + 1))
     done < "$file"
-    echo "0.00"
+    [[ $count -eq 1 && -n "$value" ]] || {
+        echo "[!] Expected exactly one nonempty $key entry in $file" >&2; return 1;
+    }
+    printf '%s\n' "$value"
 }
 
-VER_CLI="$(read_ver cli)"
-VER_TUI="$(read_ver tui)"
-VER_GTK="$(read_ver gtk)"
-# Use TUI version as the overall package version (or override with --version)
-VERSION="${VER_TUI}"
+validate_version() {
+    local value="$1" part
+    [[ "$value" =~ ^[0-9]+(\.[0-9]+){0,3}$ ]] || {
+        echo "[!] Invalid version '$value': use 1-4 numeric components." >&2; return 1;
+    }
+    local parts
+    IFS=. read -ra parts <<< "$value"
+    for part in "${parts[@]}"; do
+        [[ ${#part} -le 5 ]] && (( 10#$part <= 65535 )) || {
+            echo "[!] Version components must be 0..65535: $value" >&2; return 1;
+        }
+    done
+}
 
-# ---------------------------------------------------------------------------
-# Argument parsing
-# ---------------------------------------------------------------------------
+VERSION_OVERRIDE=""
+LIST_ONLY=0
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --version) shift; VERSION="$1"; VER_CLI="$1"; VER_TUI="$1"; VER_GTK="$1" ;;
-        --yes|-y)  AUTO_YES=1 ;;
-        --choice)  shift; CHOICE="$1" ;;
+        --version)
+            [[ $# -ge 2 && -n "$2" ]] || { echo '[!] --version requires a value.' >&2; exit 1; }
+            VERSION_OVERRIDE="$2"; shift ;;
+        --yes|-y) AUTO_YES=1 ;;
+        --choice)
+            [[ $# -ge 2 && -n "$2" ]] || { echo '[!] --choice requires a value.' >&2; exit 1; }
+            CHOICE="$2"; shift ;;
+        --list) LIST_ONLY=1 ;;
         --help|-h)
-            echo "Usage: $0 [--version X.Y.Z] [--yes] [--choice 1|2|3|4|5|6|7|8]"
-            exit 0
-            ;;
-        *) echo "[!] Unknown argument: $1"; exit 1 ;;
+            echo "Usage: $0 [--version X.Y.Z] [--yes] [--choice 1..8] [--list]"
+            echo '--list previews output filenames without building or installing anything.'
+            exit 0 ;;
+        *) echo "[!] Unknown argument: $1" >&2; exit 1 ;;
     esac
     shift
 done
+if [[ -n "$VERSION_OVERRIDE" ]]; then
+    VER_CLI="$VERSION_OVERRIDE"; VER_TUI="$VERSION_OVERRIDE"; VER_GTK="$VERSION_OVERRIDE"
+else
+    VER_CLI="$(read_ver cli)"; VER_TUI="$(read_ver tui)"; VER_GTK="$(read_ver gtk)"
+fi
+for _version in "$VER_CLI" "$VER_TUI" "$VER_GTK"; do validate_version "$_version"; done
+[[ "$(uname -s)" == Linux ]] || { echo '[!] This is a native Linux packaging script.' >&2; exit 1; }
+command -v dpkg >/dev/null || { echo '[!] dpkg is required for Linux packaging.' >&2; exit 1; }
+PKG_ARCH="$(dpkg --print-architecture)"
+case "$PKG_ARCH" in
+    amd64) APPIMAGE_ARCH=x86_64 ;;
+    arm64) APPIMAGE_ARCH=aarch64 ;;
+    i386) APPIMAGE_ARCH=i686 ;;
+    armhf) APPIMAGE_ARCH=armhf ;;
+    *) echo "[!] Unsupported native build architecture: $PKG_ARCH" >&2; exit 1 ;;
+esac
+DEB_NAME="6502caEd-${VER_TUI}-linux-${PKG_ARCH}-TUI.deb"
+GTK_DEB_NAME="6502caEd-${VER_GTK}-linux-${PKG_ARCH}-GTK.deb"
+CLI_DEB_NAME="6502caEd-${VER_CLI}-linux-${PKG_ARCH}-CLI.deb"
+APPIMAGE_NAME="6502caEd-${VER_GTK}-linux-${APPIMAGE_ARCH}-GTK.AppImage"
+if [[ $LIST_ONLY -eq 1 ]]; then
+    [[ "$PKG_ARCH" != amd64 ]] || printf '%s\n' "$APPIMAGE_NAME"
+    printf '%s\n' "$GTK_DEB_NAME" "$DEB_NAME" "$CLI_DEB_NAME"
+    exit 0
+fi
 
 # ---------------------------------------------------------------------------
 # Banner
@@ -114,14 +150,14 @@ echo "  ┌───────────────────────
 echo "  │  Build plan                             │"
 echo "  ├─────────────────────────────────────────┤"
 [[ ${BUILD_GTK} -eq 1 ]] && \
-printf  "  │  GTK  : %-31s│\n" "AppImage → installer/"
+printf  "  │  GTK  : %-31s│\n" "AppImage → installers/"
 [[ ${BUILD_GTK_DEB} -eq 1 ]] && \
-printf  "  │  GTK  : %-31s│\n" ".deb     → installer/"
+printf  "  │  GTK  : %-31s│\n" ".deb     → installers/"
 [[ ${BUILD_TUI} -eq 1 ]] && \
-printf  "  │  TUI  : %-31s│\n" ".deb     → installer/"
+printf  "  │  TUI: %-31s│\n" ".deb     → installers/"
 [[ ${BUILD_CLI_DEB} -eq 1 ]] && \
-printf  "  │  CLI  : %-31s│\n" ".deb     → installer/"
-printf  "  │  Ver  : %-31s│\n" "${VERSION}"
+printf  "  │  CLI  : %-31s│\n" ".deb     → installers/"
+printf "  CLI=%s  TUI=%s  GTK=%s\n" "$VER_CLI" "$VER_TUI" "$VER_GTK"
 echo "  └─────────────────────────────────────────┘"
 echo ""
 
@@ -132,16 +168,19 @@ fi
 
 echo ""
 echo "Calling help builder script"
-./build_help.sh
+if [[ ${BUILD_GTK} -eq 1 && "$PKG_ARCH" != amd64 ]]; then
+    echo "[!] This script's AppImage toolchain currently supports x86_64 only. Debian packages can use $PKG_ARCH." >&2
+    exit 1
+fi
+(cd "${SRC_DIR}" && ./build_help.sh)
 
 echo ""
 
 # ---------------------------------------------------------------------------
 # Setup
 # ---------------------------------------------------------------------------
-PKG_NAME="6502caEd"
-PKG_ARCH="amd64"
-DEB_NAME="${PKG_NAME}_${VERSION}_${PKG_ARCH}.deb"
+PKG_NAME="6502caed"
+# Filenames and package metadata use each component's resolved version.
 
 mkdir -p "${INSTALLER_DIR}"
 : > "${LOG}"
@@ -151,7 +190,7 @@ warn() { echo -e "[!] $*" | tee -a "${LOG}" >&2; }
 die()  { echo -e "[X] $*" | tee -a "${LOG}" >&2; exit 1; }
 trap 'die "FAILED — see: ${LOG}"' ERR
 
-log "Version : ${VERSION}"
+log "Versions: CLI=${VER_CLI} TUI=${VER_TUI} GTK=${VER_GTK}; architecture=${PKG_ARCH}"
 log "GTK     : $([ ${BUILD_GTK} -eq 1 ] && echo yes || echo no)"
 log "TUI     : $([ ${BUILD_TUI} -eq 1 ] && echo yes || echo no)"
 
@@ -165,6 +204,10 @@ need_pkg build-essential
 need_pkg cmake
 need_pkg ninja-build
 need_pkg pkg-config
+if [[ ${BUILD_TUI} -eq 1 || ${BUILD_GTK_DEB} -eq 1 || ${BUILD_CLI_DEB} -eq 1 ]]; then
+    need_pkg dpkg-dev
+    need_pkg fakeroot
+fi
 need_pkg libncurses-dev
 
 [[ ${BUILD_TUI} -eq 1 ]] && {
@@ -173,7 +216,7 @@ need_pkg libncurses-dev
     need_pkg pandoc
 }
 
-[[ ${BUILD_GTK} -eq 1 ]] && {
+[[ ${BUILD_GTK} -eq 1 || ${BUILD_GTK_DEB} -eq 1 ]] && {
     need_pkg libgtk-4-dev
     need_pkg libgtksourceview-5-dev
     need_pkg curl
@@ -196,7 +239,17 @@ fi
 log "Configuring..."
 rm -rf "${BUILD_DIR}" && mkdir -p "${BUILD_DIR}"
 
+VERSION_HOOK="${BUILD_DIR}/installer-versions.cmake"
+cat > "$VERSION_HOOK" << CMAKE
+set(VER_CLI "${VER_CLI}")
+set(VER_TUI "${VER_TUI}")
+set(VER_GTK "${VER_GTK}")
+message(STATUS "Installer versions: CLI=\${VER_CLI} TUI=\${VER_TUI} GTK=\${VER_GTK}")
+CMAKE
+
 cmake -S "${SRC_DIR}" -B "${BUILD_DIR}" -G Ninja \
+    "-DCMAKE_PROJECT_INCLUDE=${VERSION_HOOK}" \
+    -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
     -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_INSTALL_PREFIX=/usr \
     "-DED_BUILD_GTK=$([ ${BUILD_GTK} -eq 1 ] || [ ${BUILD_GTK_DEB} -eq 1 ] && echo ON || echo OFF)" \
@@ -223,6 +276,27 @@ GTK_BIN="$(find_exe 6502caEdGtk)"
 [[ ${BUILD_CLI_DEB} -eq 1 ]] && { [[ -n "${CLI_BIN}" ]] || die "CLI binary not found"; log "CLI: ${CLI_BIN}"; }
 [[ -n "${CLI_BIN}" ]] && log "CLI: ${CLI_BIN}"
 
+verify_binary_arch() {
+    local machine
+    machine="$(LC_ALL=C readelf -h "$1" | sed -n 's/^[[:space:]]*Machine:[[:space:]]*//p')"
+    case "$PKG_ARCH:$machine" in
+        amd64:*X86-64*|arm64:*AArch64*|i386:*80386*) ;;
+        armhf:ARM*)
+            LC_ALL=C readelf -h "$1" | grep -q 'hard-float ABI' || die "ARM binary is not hard-float: $1" ;;
+        *) die "Binary architecture mismatch: $1 is '$machine', expected $PKG_ARCH" ;;
+    esac
+}
+[[ ${BUILD_TUI} -eq 0 ]] || verify_binary_arch "$TUI_BIN"
+[[ ${BUILD_GTK} -eq 0 && ${BUILD_GTK_DEB} -eq 0 ]] || verify_binary_arch "$GTK_BIN"
+[[ ${BUILD_CLI_DEB} -eq 0 ]] || verify_binary_arch "$CLI_BIN"
+verify_deb() {
+    local path="$1" expected="$2" actual_version actual_arch
+    actual_version="$(dpkg-deb -f "$path" Version)"
+    actual_arch="$(dpkg-deb -f "$path" Architecture)"
+    [[ "$actual_version" == "$expected" && "$actual_arch" == "$PKG_ARCH" ]] ||
+        die "Package metadata mismatch: $path (version=$actual_version, arch=$actual_arch)"
+}
+
 # ===========================================================================
 # TUI — build .deb
 # ===========================================================================
@@ -235,9 +309,7 @@ if [[ ${BUILD_TUI} -eq 1 ]]; then
     # Binaries
     mkdir -p "${PKGROOT}/usr/bin"
     cp "${TUI_BIN}" "${PKGROOT}/usr/bin/6502caEd" && chmod 755 "${PKGROOT}/usr/bin/6502caEd"
-    [[ -n "${CLI_BIN}" ]] && {
-        cp "${CLI_BIN}" "${PKGROOT}/usr/bin/6502ca-cli" && chmod 755 "${PKGROOT}/usr/bin/6502ca-cli"
-    }
+    # The standalone CLI package owns /usr/bin/6502ca-cli.
 
     # Config / theme
     mkdir -p "${PKGROOT}/etc/6502caEd"
@@ -246,17 +318,17 @@ if [[ ${BUILD_TUI} -eq 1 ]]; then
     done
 
     # Docs
-    mkdir -p "${PKGROOT}/usr/share/doc/6502caEd"
+    mkdir -p "${PKGROOT}/usr/share/doc/6502caed"
     [[ -f "${SRC_DIR}/ReadMe.txt" ]] && \
-        cp "${SRC_DIR}/ReadMe.txt" "${PKGROOT}/usr/share/doc/6502caEd/README.txt"
+        cp "${SRC_DIR}/ReadMe.txt" "${PKGROOT}/usr/share/doc/6502caed/README.txt"
 
     # License
-    mkdir -p "${PKGROOT}/usr/share/6502caEd"
+    mkdir -p "${PKGROOT}/usr/share/doc/6502caed"
     [[ -f "${SRC_DIR}/6502caEd/license-readme.txt" ]] && \
-        cp "${SRC_DIR}/6502caEd/license-readme.txt" "${PKGROOT}/usr/share/6502caEd/license-readme.txt"
-    cp "${SRC_DIR}/THIRD_PARTY_NOTICES.txt" "${PKGROOT}/usr/share/6502caEd/THIRD_PARTY_NOTICES.txt"
-    mkdir -p "${PKGROOT}/usr/share/doc/6502caEd"
-    cp "${SRC_DIR}/LICENSE" "${PKGROOT}/usr/share/doc/6502caEd/copyright"
+        cp "${SRC_DIR}/6502caEd/license-readme.txt" "${PKGROOT}/usr/share/doc/6502caed/license-readme.txt"
+    cp "${SRC_DIR}/THIRD_PARTY_NOTICES.txt" "${PKGROOT}/usr/share/doc/6502caed/THIRD_PARTY_NOTICES.txt"
+    mkdir -p "${PKGROOT}/usr/share/doc/6502caed"
+    cp "${SRC_DIR}/LICENSE" "${PKGROOT}/usr/share/doc/6502caed/copyright"
 
     # Help file
     mkdir -p "${PKGROOT}/usr/share/6502caEd/help"
@@ -292,7 +364,9 @@ if [[ ${BUILD_TUI} -eq 1 ]]; then
 </svg>
 SVG
     if command -v rsvg-convert &>/dev/null; then
-        rsvg-convert -w 256 -h 256 \n            -o "${PKGROOT}/usr/share/icons/hicolor/256x256/apps/6502caEd.png" \n            "${_SVG}" && log "TUI icon PNG generated"
+        rsvg-convert -w 256 -h 256 \
+            -o "${PKGROOT}/usr/share/icons/hicolor/256x256/apps/6502caEd.png" \
+            "${_SVG}" && log "TUI icon PNG generated"
     else
         warn "rsvg-convert not found — SVG icon only"
     fi
@@ -319,11 +393,12 @@ DESK
 
     cat > "${PKGROOT}/DEBIAN/control" << CTRL
 Package: ${PKG_NAME}
-Version: ${VERSION}
+Version: ${VER_TUI}
 Architecture: ${PKG_ARCH}
 Maintainer: MJD <mjd@example.com>
 Installed-Size: ${INSTALLED_KB}
 Depends: libc6, libncursesw6 | libncurses6
+Suggests: 6502caed-cli
 Section: devel
 Priority: optional
 Description: 6502 Assembler Editor (TUI)
@@ -334,7 +409,8 @@ CTRL
 #!/bin/sh
 set -e
 update-desktop-database -q /usr/share/applications || true
-command -v gtk-update-icon-cache >/dev/null 2>&1 && \n    gtk-update-icon-cache -q -t /usr/share/icons/hicolor || true
+command -v gtk-update-icon-cache >/dev/null 2>&1 && \
+    gtk-update-icon-cache -q -t /usr/share/icons/hicolor || true
 POST
     chmod 755 "${PKGROOT}/DEBIAN/postinst"
 
@@ -342,17 +418,19 @@ POST
 #!/bin/sh
 set -e
 update-desktop-database -q /usr/share/applications || true
-command -v gtk-update-icon-cache >/dev/null 2>&1 && \n    gtk-update-icon-cache -q -t /usr/share/icons/hicolor || true
+command -v gtk-update-icon-cache >/dev/null 2>&1 && \
+    gtk-update-icon-cache -q -t /usr/share/icons/hicolor || true
 POST
     chmod 755 "${PKGROOT}/DEBIAN/postrm"
 
     log "Building .deb..."
     fakeroot dpkg-deb --build "${PKGROOT}" "${INSTALLER_DIR}/${DEB_NAME}" \
         2>&1 | tee -a "${LOG}"
+    verify_deb "${INSTALLER_DIR}/${DEB_NAME}" "${VER_TUI}"
     rm -rf "${PKGROOT}"
 
     [[ -f "${INSTALLER_DIR}/${DEB_NAME}" ]] || die ".deb not produced"
-    log "TUI .deb ready: installer/${DEB_NAME}"
+    log "TUI .deb ready: installers/${DEB_NAME}"
 fi
 
 # ===========================================================================
@@ -361,7 +439,6 @@ fi
 if [[ ${BUILD_GTK_DEB} -eq 1 ]]; then
     log "--- Building GTK .deb ---"
 
-    GTK_DEB_NAME="${PKG_NAME}-gtk_${VERSION}_${PKG_ARCH}.deb"
     PKGROOT="${INSTALLER_DIR}/pkgroot-gtk"
     rm -rf "${PKGROOT}"
 
@@ -407,29 +484,29 @@ StartupNotify=true
 DESK
 
     # License
-    mkdir -p "${PKGROOT}/usr/share/6502caEd"
+    mkdir -p "${PKGROOT}/usr/share/doc/6502caed-gtk"
     [[ -f "${SRC_DIR}/6502caEd/license-readme.txt" ]] && \
-        cp "${SRC_DIR}/6502caEd/license-readme.txt" "${PKGROOT}/usr/share/6502caEd/license-readme.txt"
-    cp "${SRC_DIR}/THIRD_PARTY_NOTICES.txt" "${PKGROOT}/usr/share/6502caEd/THIRD_PARTY_NOTICES.txt"
-    mkdir -p "${PKGROOT}/usr/share/doc/6502caEd"
-    cp "${SRC_DIR}/LICENSE" "${PKGROOT}/usr/share/doc/6502caEd/copyright"
+        cp "${SRC_DIR}/6502caEd/license-readme.txt" "${PKGROOT}/usr/share/doc/6502caed-gtk/license-readme.txt"
+    cp "${SRC_DIR}/THIRD_PARTY_NOTICES.txt" "${PKGROOT}/usr/share/doc/6502caed-gtk/THIRD_PARTY_NOTICES.txt"
+    mkdir -p "${PKGROOT}/usr/share/doc/6502caed-gtk"
+    cp "${SRC_DIR}/LICENSE" "${PKGROOT}/usr/share/doc/6502caed-gtk/copyright"
 
     # Docs
-    mkdir -p "${PKGROOT}/usr/share/doc/6502caEd-gtk"
+    mkdir -p "${PKGROOT}/usr/share/doc/6502caed-gtk"
     [[ -f "${SRC_DIR}/ReadMe.txt" ]] && \
-        cp "${SRC_DIR}/ReadMe.txt" "${PKGROOT}/usr/share/doc/6502caEd-gtk/README.txt"
+        cp "${SRC_DIR}/ReadMe.txt" "${PKGROOT}/usr/share/doc/6502caed-gtk/README.txt"
 
     # DEBIAN/control
     mkdir -p "${PKGROOT}/DEBIAN"
     INSTALLED_KB=$(du -sk "${PKGROOT}" | awk '{print $1}')
     cat > "${PKGROOT}/DEBIAN/control" << CTRL
 Package: ${PKG_NAME}-gtk
-Version: ${VERSION}
+Version: ${VER_GTK}
 Architecture: ${PKG_ARCH}
 Maintainer: MJD <mjd@example.com>
 Installed-Size: ${INSTALLED_KB}
 Depends: libc6, libgtk-4-1, libgtksourceview-5-0
-Recommends: 6502caEd
+Recommends: 6502caed
 Section: devel
 Priority: optional
 Description: 6502 Assembler Editor (GTK)
@@ -457,10 +534,11 @@ POST
     log "Building GTK .deb..."
     fakeroot dpkg-deb --build "${PKGROOT}" "${INSTALLER_DIR}/${GTK_DEB_NAME}" \
         2>&1 | tee -a "${LOG}"
+    verify_deb "${INSTALLER_DIR}/${GTK_DEB_NAME}" "${VER_GTK}"
     rm -rf "${PKGROOT}"
 
     [[ -f "${INSTALLER_DIR}/${GTK_DEB_NAME}" ]] || die "GTK .deb not produced"
-    log "GTK .deb ready: installer/${GTK_DEB_NAME}"
+    log "GTK .deb ready: installers/${GTK_DEB_NAME}"
 fi
 
 # ===========================================================================
@@ -469,7 +547,6 @@ fi
 if [[ ${BUILD_CLI_DEB} -eq 1 ]]; then
     log "--- Building CLI .deb ---"
 
-    CLI_DEB_NAME="${PKG_NAME}-cli_${VERSION}_${PKG_ARCH}.deb"
     PKGROOT="${INSTALLER_DIR}/pkgroot-cli"
     rm -rf "${PKGROOT}"
 
@@ -478,17 +555,17 @@ if [[ ${BUILD_CLI_DEB} -eq 1 ]]; then
     cp "${CLI_BIN}" "${PKGROOT}/usr/bin/6502ca-cli" && chmod 755 "${PKGROOT}/usr/bin/6502ca-cli"
 
     # License
-    mkdir -p "${PKGROOT}/usr/share/6502caEd"
+    mkdir -p "${PKGROOT}/usr/share/doc/6502caed-cli"
     [[ -f "${SRC_DIR}/6502caEd/license-readme.txt" ]] && \
-        cp "${SRC_DIR}/6502caEd/license-readme.txt" "${PKGROOT}/usr/share/6502caEd/license-readme.txt"
-    cp "${SRC_DIR}/THIRD_PARTY_NOTICES.txt" "${PKGROOT}/usr/share/6502caEd/THIRD_PARTY_NOTICES.txt"
-    mkdir -p "${PKGROOT}/usr/share/doc/6502caEd"
-    cp "${SRC_DIR}/LICENSE" "${PKGROOT}/usr/share/doc/6502caEd/copyright"
+        cp "${SRC_DIR}/6502caEd/license-readme.txt" "${PKGROOT}/usr/share/doc/6502caed-cli/license-readme.txt"
+    cp "${SRC_DIR}/THIRD_PARTY_NOTICES.txt" "${PKGROOT}/usr/share/doc/6502caed-cli/THIRD_PARTY_NOTICES.txt"
+    mkdir -p "${PKGROOT}/usr/share/doc/6502caed-cli"
+    cp "${SRC_DIR}/LICENSE" "${PKGROOT}/usr/share/doc/6502caed-cli/copyright"
 
     # Docs
-    mkdir -p "${PKGROOT}/usr/share/doc/6502caEd-cli"
+    mkdir -p "${PKGROOT}/usr/share/doc/6502caed-cli"
     [[ -f "${SRC_DIR}/ReadMe.txt" ]] && \
-        cp "${SRC_DIR}/ReadMe.txt" "${PKGROOT}/usr/share/doc/6502caEd-cli/README.txt"
+        cp "${SRC_DIR}/ReadMe.txt" "${PKGROOT}/usr/share/doc/6502caed-cli/README.txt"
 
     # Man page stub
     mkdir -p "${PKGROOT}/usr/share/man/man1"
@@ -510,11 +587,12 @@ MAN
     INSTALLED_KB=$(du -sk "${PKGROOT}" | awk '{print $1}')
     cat > "${PKGROOT}/DEBIAN/control" << CTRL
 Package: ${PKG_NAME}-cli
-Version: ${VERSION}
+Version: ${VER_CLI}
 Architecture: ${PKG_ARCH}
 Maintainer: MJD <mjd@example.com>
 Installed-Size: ${INSTALLED_KB}
 Depends: libc6
+Replaces: 6502caed
 Section: devel
 Priority: optional
 Description: 6502 Assembler CLI
@@ -524,10 +602,11 @@ CTRL
     log "Building CLI .deb..."
     fakeroot dpkg-deb --build "${PKGROOT}" "${INSTALLER_DIR}/${CLI_DEB_NAME}" \
         2>&1 | tee -a "${LOG}"
+    verify_deb "${INSTALLER_DIR}/${CLI_DEB_NAME}" "${VER_CLI}"
     rm -rf "${PKGROOT}"
 
     [[ -f "${INSTALLER_DIR}/${CLI_DEB_NAME}" ]] || die "CLI .deb not produced"
-    log "CLI .deb ready: installer/${CLI_DEB_NAME}"
+    log "CLI .deb ready: installers/${CLI_DEB_NAME}"
 fi
 
 # ===========================================================================
@@ -538,7 +617,8 @@ if [[ ${BUILD_GTK} -eq 1 ]]; then
 
     APPIMAGE_DIR="${SRC_DIR}/AppImage"
     APPDIR="${APPIMAGE_DIR}/6502caEdGtk.AppDir"
-    APPIMAGE_OUT="${APPIMAGE_DIR}/6502caEdGtk-x86_64.AppImage"
+    APPIMAGE_OUT="${APPIMAGE_DIR}/${APPIMAGE_NAME}"
+    rm -f "${APPIMAGE_OUT}"
 
     mkdir -p "${APPIMAGE_DIR}"
 
@@ -586,6 +666,7 @@ SVG
 
     # License
     mkdir -p "${APPDIR}/usr/share/6502caEd"
+    printf '%s\n' "${VER_GTK}" > "${APPDIR}/usr/share/6502caEd/VERSION"
     [[ -f "${SRC_DIR}/6502caEd/license-readme.txt" ]] && \
         cp "${SRC_DIR}/6502caEd/license-readme.txt" "${APPDIR}/usr/share/6502caEd/license-readme.txt"
     cp "${SRC_DIR}/THIRD_PARTY_NOTICES.txt" "${APPDIR}/usr/share/6502caEd/THIRD_PARTY_NOTICES.txt"
@@ -631,6 +712,8 @@ SVG
 
     log "Running linuxdeploy..."
     export OUTPUT="${APPIMAGE_OUT}"
+    export VERSION="${VER_GTK}"
+    export ARCH="${APPIMAGE_ARCH}"
     export APPIMAGE_EXTRACT_AND_RUN=1
     "${LINUXDEPLOY_EXTRACT}/AppRun" \
         --appdir "${APPDIR}" \
@@ -640,12 +723,10 @@ SVG
         2>&1 | tee -a "${LOG}"
     cd "${SRC_DIR}"
 
-    # Copy AppImage to installer/ as well
-    _FOUND="$(find "${APPIMAGE_DIR}" -maxdepth 1 -name '*.AppImage' \
-        ! -name 'linuxdeploy*' 2>/dev/null | head -1 || true)"
-    [[ -n "${_FOUND}" ]] || die "AppImage not produced"
-    cp "${_FOUND}" "${INSTALLER_DIR}/"
-    log "GTK AppImage ready: installer/$(basename "${_FOUND}")"
+    # Use only this build's exact output; never pick a stale *.AppImage.
+    [[ -f "${APPIMAGE_OUT}" ]] || die "Expected AppImage not produced: ${APPIMAGE_OUT}"
+    cp "${APPIMAGE_OUT}" "${INSTALLER_DIR}/${APPIMAGE_NAME}"
+    log "GTK AppImage ready: installers/${APPIMAGE_NAME}"
 fi
 
 # ---------------------------------------------------------------------------
@@ -656,29 +737,29 @@ log "━━━━━━━━━━━━━━━━━━━━━━━━━
 log " Build complete"
 log "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 [[ ${BUILD_TUI} -eq 1 ]] && {
-    log " TUI .deb    : installer/${DEB_NAME}"
-    log "   Install   : sudo dpkg -i installer/${DEB_NAME}"
+    log " TUI .deb    : installers/${DEB_NAME}"
+    log "   Install   : sudo dpkg -i installers/${DEB_NAME}"
     log "   Uninstall : sudo apt remove ${PKG_NAME}"
 }
 [[ ${BUILD_GTK_DEB} -eq 1 ]] && {
-    log " GTK .deb    : installer/${GTK_DEB_NAME}"
-    log "   Install   : sudo dpkg -i installer/${GTK_DEB_NAME}"
+    log " GTK .deb    : installers/${GTK_DEB_NAME}"
+    log "   Install   : sudo dpkg -i installers/${GTK_DEB_NAME}"
     log "   Uninstall : sudo apt remove ${PKG_NAME}-gtk"
 }
 [[ ${BUILD_CLI_DEB} -eq 1 ]] && {
-    log " CLI .deb    : installer/${CLI_DEB_NAME}"
-    log "   Install   : sudo dpkg -i installer/${CLI_DEB_NAME}"
+    log " CLI .deb    : installers/${CLI_DEB_NAME}"
+    log "   Install   : sudo dpkg -i installers/${CLI_DEB_NAME}"
     log "   Uninstall : sudo apt remove ${PKG_NAME}-cli"
 }
 [[ ${BUILD_GTK} -eq 1 ]] && {
-    log " GTK AppImage: installer/6502caEdGtk-x86_64.AppImage"
-    log "   Run       : ./installer/6502caEdGtk-x86_64.AppImage"
+    log " GTK AppImage: installers/${APPIMAGE_NAME}"
+    log "   Run       : ./installers/${APPIMAGE_NAME}"
 }
 log "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 log ""
 
 # ---------------------------------------------------------------------------
-# Cleanup — remove build artefacts, keep only installer/ and its contents
+# Cleanup — remove build artefacts, keep only installers/ and its contents
 # ---------------------------------------------------------------------------
 log "Cleaning up build artefacts..."
 
@@ -695,7 +776,7 @@ fi
 # Remove the cmake out/ tree entirely if it is now empty
 find "${SRC_DIR}/out" -maxdepth 0 -empty -exec rm -rf {} + 2>/dev/null || true
 
-log "Cleanup complete — installer/ contains all deliverables."
+log "Cleanup complete — installers/ contains all deliverables."
 log ""
 
-xdg-open ./installer
+if command -v xdg-open &>/dev/null; then xdg-open "${INSTALLER_DIR}" >/dev/null 2>&1 || true; fi

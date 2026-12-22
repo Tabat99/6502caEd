@@ -4,14 +4,18 @@
 # Or from PowerShell directly.
 #
 # Options:
-#   -Choice <1-5>   Skip the menu and run a specific option directly
+#   -Choice <1-6>   Skip the menu and run a specific option directly
 #   -Yes            Skip confirmation prompts
 #   -Help           Show usage
+#   -Version X.Y.Z  Override all three component/build/package versions
+#   -List           Preview the ALL installer filename without building
 
 param(
     [string]$Choice = "",
     [switch]$Yes,
-    [switch]$Help
+    [switch]$Help,
+    [string]$Version = "",
+    [switch]$List
 )
 
 Set-StrictMode -Version Latest
@@ -39,18 +43,92 @@ $InstallerDir = Join-Path $ScriptDir "installers"
 function Read-Version {
     param([string]$Key)
     $file = Join-Path $ScriptDir "versions.txt"
-    if (-not (Test-Path $file)) { return "0.00" }
-    foreach ($line in [System.IO.File]::ReadAllLines($file)) {
-        $line = $line -replace '[\s\r]', ''
-        if ($line -eq '' -or $line.StartsWith('#')) { continue }
-        if ($line -match "^${Key}=(.+)$") { return $Matches[1] }
+    if (-not (Test-Path -LiteralPath $file)) { throw "Missing version file: $file" }
+    $values = @()
+    foreach ($raw in [System.IO.File]::ReadAllLines($file)) {
+        $line = (($raw -split '#', 2)[0]) -replace '\s', ''
+        if ($line -match "^${Key}=(.*)$") { $values += $Matches[1] }
     }
-    return "0.00"
+    if ($values.Count -ne 1 -or -not $values[0]) {
+        throw "Expected exactly one nonempty $Key entry in $file"
+    }
+    return $values[0]
 }
 
-$VER_CLI = Read-Version "cli"
-$VER_TUI = Read-Version "tui"
-$VER_GTK = Read-Version "gtk"
+function Assert-Version {
+    param([string]$Value)
+    if ($Value -notmatch '^[0-9]+(\.[0-9]+){0,3}$') {
+        throw "Invalid version '$Value': use 1-4 numeric components."
+    }
+    foreach ($part in $Value.Split('.')) {
+        if ($part.Length -gt 5 -or [int]$part -gt 65535) {
+            throw "Version components must be 0..65535: $Value"
+        }
+    }
+}
+
+function Get-NumericSetupVersion {
+    param([string]$Value)
+    if ($Value -notmatch '^[0-9]+(\.[0-9]+){0,3}$') {
+        throw "Invalid expected version: $Value"
+    }
+    $numbers = @($Value.Split('.') | ForEach-Object {
+        if ($_.Length -gt 5 -or [int]$_ -gt 65535) { throw "Version component out of range: $Value" }
+        [int]$_
+    })
+    while ($numbers.Count -lt 4) { $numbers += 0 }
+    return ($numbers -join '.')
+}
+
+function Assert-SetupVersionMetadata {
+    param([object]$Info, [string]$Expected, [string]$Path = '<test>')
+    $wanted = Get-NumericSetupVersion $Expected
+    $file = "{0}.{1}.{2}.{3}" -f $Info.FileMajorPart, $Info.FileMinorPart, $Info.FileBuildPart, $Info.FilePrivatePart
+    $product = "{0}.{1}.{2}.{3}" -f $Info.ProductMajorPart, $Info.ProductMinorPart, $Info.ProductBuildPart, $Info.ProductPrivatePart
+    if ($file -cne $wanted -or $product -cne $wanted) {
+        throw ("Installer version metadata mismatch: {0}`nExpected numeric: {1}`nActual file numeric: {2}`nActual product numeric: {3}`nFile text: '{4}'`nProduct text: '{5}'" -f
+            $Path, $wanted, $file, $product, $Info.FileVersion, $Info.ProductVersion)
+    }
+    Write-Host "Installer version verified: $Expected (numeric file/product $wanted)"
+}
+
+function Assert-SetupFileVersion {
+    param([string]$Path, [string]$Expected)
+    $fullPath = (Resolve-Path -LiteralPath $Path -ErrorAction Stop).ProviderPath
+    # Read a fresh version resource rather than relying on FileInfo adapter state.
+    $info = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($fullPath)
+    Assert-SetupVersionMetadata -Info $info -Expected $Expected -Path $fullPath
+}
+
+function Get-CombinedVersion {
+    if ($VER_CLI -cne $VER_TUI -or $VER_CLI -cne $VER_GTK) {
+        throw "ALL installer requires matching cli/tui/gtk versions. Update versions.txt or use -Version to build all three with one version."
+    }
+    return $VER_GTK
+}
+
+$ArtifactArch = "x86_64" # This script installs the MSYS2 UCRT64 toolchain.
+if ($Help) {
+    Write-Host "Usage: powershell -File build_Windows.ps1 [-Choice 1-6] [-Yes] [-Version X.Y.Z] [-List] [-Help]"
+    Write-Host "Choices 1/2/3: CLI/TUI/GTK build; 4: all builds; 5: ALL installer; 6: quit."
+    Write-Host "-List previews the combined installer filename without building."
+    exit 0
+}
+if ($Version) {
+    $VER_CLI = $Version; $VER_TUI = $Version; $VER_GTK = $Version
+} else {
+    $VER_CLI = Read-Version "cli"
+    $VER_TUI = Read-Version "tui"
+    $VER_GTK = Read-Version "gtk"
+}
+Assert-Version $VER_CLI
+Assert-Version $VER_TUI
+Assert-Version $VER_GTK
+if ($List) {
+    $PackageVersion = Get-CombinedVersion
+    Write-Output "6502caEd-$PackageVersion-windows-$ArtifactArch-ALL-setup.exe"
+    exit 0
+}
 
 # ---------------------------------------------------------------------------
 # Banner
@@ -60,23 +138,11 @@ Write-Host "+==============================================+"
 Write-Host "|         6502caEd Windows Build Script        |"
 Write-Host "+==============================================+"
 Write-Host ""
-Write-Host "  Versions from versions.txt:"
+Write-Host "  Resolved versions:"
 Write-Host "    CLI : $VER_CLI"
 Write-Host "    TUI : $VER_TUI"
 Write-Host "    GTK : $VER_GTK"
 Write-Host ""
-
-if ($Help) {
-    Write-Host "Usage: powershell -File build_Windows.ps1 [-Choice 1-5] [-Yes] [-Help]"
-    Write-Host ""
-    Write-Host "  [1]  CLI assembler only"
-    Write-Host "  [2]  TUI editor only"
-    Write-Host "  [3]  GTK editor only"
-    Write-Host "  [4]  CLI + TUI + GTK  (all targets, no installer)"
-    Write-Host "  [5]  All targets + bundle DLLs + create Inno Setup installer"
-    Write-Host "  [6]  Quit"
-    exit 0
-}
 
 # ---------------------------------------------------------------------------
 # Menu
@@ -112,6 +178,11 @@ switch ($Choice) {
     "6" { Write-Host "  Bye."; exit 0 }
     default { Write-Host "[!] Invalid choice."; exit 1 }
 }
+
+$PackageVersion = $VER_GTK
+if ($BUILD_INSTALLER) { $PackageVersion = Get-CombinedVersion }
+$InstallerBaseName = "6502caEd-$PackageVersion-windows-$ArtifactArch-ALL-setup"
+$ExpectedInstaller = Join-Path $InstallerDir "$InstallerBaseName.exe"
 
 # ---------------------------------------------------------------------------
 # Build plan summary
@@ -249,9 +320,26 @@ if (-not (Test-Path $GccPath)) {
 # Add MSYS2 bin directories to PATH so gcc can find its runtime DLLs
 $env:PATH = "$MSYS2Root\ucrt64\bin;$MSYS2Root\usr\bin;$env:PATH"
 
+$CompilerTarget = (& $GccPath -dumpmachine | Out-String).Trim()
+if ($LASTEXITCODE -ne 0 -or $CompilerTarget -notmatch '^x86_64-.*mingw') {
+    throw "Expected an x86_64 Windows compiler; got '$CompilerTarget'."
+}
+
+
+
 # ---------------------------------------------------------------------------
 # Configure - use -S/-B directly, no preset required
 # ---------------------------------------------------------------------------
+New-Item -ItemType Directory -Force -Path $BuildDir | Out-Null
+$VersionHook = Join-Path $BuildDir "installer-versions.cmake"
+$VersionHookContent = @"
+set(VER_CLI "$VER_CLI")
+set(VER_TUI "$VER_TUI")
+set(VER_GTK "$VER_GTK")
+message(STATUS "Installer versions: CLI=$VER_CLI TUI=$VER_TUI GTK=$VER_GTK")
+"@
+[System.IO.File]::WriteAllText($VersionHook, $VersionHookContent, (New-Object System.Text.UTF8Encoding($false)))
+
 $ConfigArgs = @(
     "-S", $ScriptDir,
     "-B", $BuildDir,
@@ -260,7 +348,8 @@ $ConfigArgs = @(
     "-DCMAKE_SYSTEM_NAME=Windows",
     "-DCMAKE_C_COMPILER=$GccPath",
     "-DCMAKE_MAKE_PROGRAM=$NinjaM",
-    "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON"
+    "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
+    "-DCMAKE_PROJECT_INCLUDE=$($VersionHook.Replace('\', '/'))"
 )
 if ($BUILD_GTK) { $ConfigArgs += "-DED_BUILD_GTK=ON"  } else { $ConfigArgs += "-DED_BUILD_GTK=OFF" }
 if ($BUILD_GTK) { $ConfigArgs += "-DED_BUILD_SIM=ON"  } else { $ConfigArgs += "-DED_BUILD_SIM=OFF" }
@@ -328,10 +417,13 @@ if ($BUNDLE_DLLS -and $BUILD_GTK) {
     Write-Host "  >> Bundling GTK DLLs..."
 
     $GtkExe    = Find-BuildExe "6502caEdGtk.exe"
-    $BundleDir = Join-Path $DistDir "gtk"
+    $BundleDir = Join-Path $DistDir "6502caEd-$PackageVersion-windows-$ArtifactArch-ALL"
+    if (Test-Path -LiteralPath $BundleDir) { Remove-Item -LiteralPath $BundleDir -Recurse -Force }
     New-Item -ItemType Directory -Force -Path $BundleDir | Out-Null
 
     Copy-Item $GtkExe $BundleDir -Force
+    $BundleVersions = "cli=$VER_CLI`ntui=$VER_TUI`ngtk=$VER_GTK`n"
+    [System.IO.File]::WriteAllText((Join-Path $BundleDir "versions.txt"), $BundleVersions, (New-Object System.Text.UTF8Encoding($false)))
 
     # Preserve the project's licence and dependency notices in the bundle.
     Copy-Item (Join-Path $ScriptDir "LICENSE") $BundleDir -Force
@@ -422,18 +514,22 @@ if ($BUILD_INSTALLER) {
     }
 
     if ($null -eq $InnoSetup) {
-        Write-Host "[!] Inno Setup not found. Install from https://jrsoftware.org/isinfo.php"
-        Write-Host "    Skipping installer creation."
+        throw "Inno Setup is required for choice 5. Install it from https://jrsoftware.org/isinfo.php"
     } else {
         # Generate .iss script on the fly
         $IssFile = Join-Path $env:TEMP "6502caEd_setup.iss"
-        $BundleDir = (Join-Path $DistDir "gtk") -replace "\\", "\"
+        $BundleDir = Join-Path $DistDir "6502caEd-$PackageVersion-windows-$ArtifactArch-ALL"
         $InstDir   = $InstallerDir -replace "\\", "\"
         $IssContent = @"
 [Setup]
 AppId={{B8A2C3D4-E5F6-7890-ABCD-EF1234567890}
 AppName=6502caEd
-AppVersion=$VER_GTK
+AppVersion=$PackageVersion
+AppVerName=6502caEd $PackageVersion (ALL)
+VersionInfoVersion=$PackageVersion
+VersionInfoTextVersion=$PackageVersion
+VersionInfoProductVersion=$PackageVersion
+VersionInfoProductTextVersion=$PackageVersion
 AppPublisher=6502caEd
 SetupIconFile=$BundleDir\6502caEd.ico
 UninstallDisplayIcon={app}\6502caEd.ico
@@ -441,11 +537,12 @@ DefaultDirName={autopf}\6502caEd
 DefaultGroupName=6502caEd
 DisableProgramGroupPage=yes
 OutputDir=$InstDir
-OutputBaseFilename=6502caEd-$VER_GTK-setup
+OutputBaseFilename=$InstallerBaseName
 Compression=lzma2/ultra64
 SolidCompression=yes
 WizardStyle=modern
 PrivilegesRequiredOverridesAllowed=dialog
+ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 
 [Languages]
@@ -470,12 +567,19 @@ Type: filesandordirs; Name: "{app}"
 "@
         $IssContent | Out-File -FilePath $IssFile -Encoding utf8
         New-Item -ItemType Directory -Force -Path $InstallerDir | Out-Null
+        if (Test-Path -LiteralPath $ExpectedInstaller) { Remove-Item -LiteralPath $ExpectedInstaller -Force }
         Invoke-Cmd "Running Inno Setup compiler" $InnoSetup @(
             "/O$InstDir",
             $IssFile
         )
+        if (-not (Test-Path -LiteralPath $ExpectedInstaller -PathType Leaf)) {
+            throw "Expected installer was not produced: $ExpectedInstaller"
+        }
+        # Compare fixed numeric FILEVERSION and PRODUCTVERSION resources.
+        # Text such as 1.03 and 1.3.0.0 can describe the same release.
+        Assert-SetupFileVersion -Path $ExpectedInstaller -Expected $PackageVersion
         Remove-Item $IssFile -Force -ErrorAction SilentlyContinue
-        Write-Host "  >> Installer written to: $InstallerDir"
+        Write-Host "  >> Installer written to: $ExpectedInstaller"
     }
 }
 
@@ -490,6 +594,6 @@ Write-Host ""
 if ($BUILD_CLI) { Write-Host "  CLI : $(Find-BuildExe '6502ca-cli.exe')" }
 if ($BUILD_TUI) { Write-Host "  TUI : $(Find-BuildExe '6502caEd.exe')" }
 if ($BUILD_GTK) { Write-Host "  GTK : $(Find-BuildExe '6502caEdGtk.exe')" }
-if ($BUNDLE_DLLS)     { Write-Host "  Bundle : $DistDir\gtk\" }
-if ($BUILD_INSTALLER) { Write-Host "  Installer : $InstallerDir\" }
+if ($BUNDLE_DLLS)     { Write-Host "  Bundle : $BundleDir" }
+if ($BUILD_INSTALLER) { Write-Host "  Installer : $ExpectedInstaller" }
 Write-Host ""
