@@ -26,6 +26,7 @@ BUILD_DIR="${SRC_DIR}/out/build/linux-gcc-release-installer"
 LOG="${INSTALLER_DIR}/installer-build.log"
 AUTO_YES=0
 CHOICE=""
+source "${SRC_DIR}/release_docs.sh"
 
 # ---------------------------------------------------------------------------
 # Read versions from versions.txt
@@ -330,26 +331,8 @@ if [[ ${BUILD_TUI} -eq 1 ]]; then
     mkdir -p "${PKGROOT}/usr/share/doc/6502caed"
     cp "${SRC_DIR}/LICENSE" "${PKGROOT}/usr/share/doc/6502caed/copyright"
 
-    # Help file
-    mkdir -p "${PKGROOT}/usr/share/6502caEd/help"
-    if [[ -f "${SRC_DIR}/help/help.md" ]]; then
-        if command -v pandoc &>/dev/null; then
-            pandoc "${SRC_DIR}/help/help.md" \
-                --standalone \
-                --embed-resources \
-                --css "${SRC_DIR}/help/help.css" \
-                -o "${PKGROOT}/usr/share/6502caEd/help/help.html" \
-                2>&1 | tee -a "${LOG}"
-            log "Help HTML generated for .deb"
-        else
-            warn "pandoc not found — help HTML not included in .deb"
-        fi
-        cp "${SRC_DIR}/help/help.md" "${PKGROOT}/usr/share/6502caEd/help/"
-        [[ -f "${SRC_DIR}/help/help.css" ]] && \
-            cp "${SRC_DIR}/help/help.css" "${PKGROOT}/usr/share/6502caEd/help/"
-    else
-        warn "help/help.md not found — skipping help install in .deb"
-    fi
+    # The TUI package owns the legacy help directory.
+    stage_release_help "$SRC_DIR" "${PKGROOT}/usr/share/6502caEd"
 
     # Icon
     mkdir -p "${PKGROOT}/usr/share/icons/hicolor/scalable/apps"
@@ -491,6 +474,10 @@ DESK
     mkdir -p "${PKGROOT}/usr/share/doc/6502caed-gtk"
     cp "${SRC_DIR}/LICENSE" "${PKGROOT}/usr/share/doc/6502caed-gtk/copyright"
 
+    # Dedicated GTK help directory: no file ownership collision with TUI.
+    stage_release_help "$SRC_DIR" "${PKGROOT}/usr/share/6502caEdGtk"
+    stage_sim_notices "$SRC_DIR" "${PKGROOT}/usr/share/6502caEdGtk"
+
     # Docs
     mkdir -p "${PKGROOT}/usr/share/doc/6502caed-gtk"
     [[ -f "${SRC_DIR}/ReadMe.txt" ]] && \
@@ -510,7 +497,7 @@ Recommends: 6502caed
 Section: devel
 Priority: optional
 Description: 6502 Assembler Editor (GTK)
- A 6502/65C02 assembler and editor with a graphical GTK4 interface.
+ A 6502/65C02/65816 assembler and editor with GTK4 and a hardware simulator.
 CTRL
 
     cat > "${PKGROOT}/DEBIAN/postinst" << 'POST'
@@ -671,24 +658,9 @@ SVG
         cp "${SRC_DIR}/6502caEd/license-readme.txt" "${APPDIR}/usr/share/6502caEd/license-readme.txt"
     cp "${SRC_DIR}/THIRD_PARTY_NOTICES.txt" "${APPDIR}/usr/share/6502caEd/THIRD_PARTY_NOTICES.txt"
 
-    # Help file
-    mkdir -p "${APPDIR}/usr/share/6502caEd/help"
-    if [[ -f "${SRC_DIR}/help/help.md" ]]; then
-        if command -v pandoc &>/dev/null; then
-            pandoc "${SRC_DIR}/help/help.md" \
-                --standalone \
-                --embed-resources \
-                --css "${SRC_DIR}/help/help.css" \
-                -o "${APPDIR}/usr/share/6502caEd/help/help.html" \
-                2>&1 | tee -a "${LOG}"
-            log "Help HTML generated for AppImage"
-        else
-            warn "pandoc not found — help not included"
-        fi
-        cp "${SRC_DIR}/help/help.md" "${APPDIR}/usr/share/6502caEd/help/"
-        [[ -f "${SRC_DIR}/help/help.css" ]] && \
-            cp "${SRC_DIR}/help/help.css" "${APPDIR}/usr/share/6502caEd/help/"
-    fi
+    # Bundle the same complete offline documentation and embedded-data notices.
+    stage_release_help "$SRC_DIR" "${APPDIR}/usr/share/6502caEd"
+    stage_sim_notices "$SRC_DIR" "${APPDIR}/usr/share/6502caEd"
 
     # Download + extract linuxdeploy
     LINUXDEPLOY="${APPIMAGE_DIR}/linuxdeploy-x86_64.AppImage"

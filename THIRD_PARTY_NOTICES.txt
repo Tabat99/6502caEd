@@ -37,4 +37,20 @@ MSYS2 package information and source recipes: https://packages.msys2.org/
 
 Fonts
 -----
-The application uses system fonts. No font files are supplied by this project.
+The editor uses system fonts. The simulator includes supplementary LCD pixel
+approximations derived from Noto Sans CJK JP, under the SIL Open Font License 1.1.
+The full notice is in 6502caEd/sim/lcd_rom_font_license.txt. Packaged GTK builds
+carry this notice in third-party-licenses/lcd_rom_font_license.txt.
+
+Unicode data
+------------
+The generated exFAT uppercase mappings are modified data derived from Unicode 15.1.0.
+The associated copyright and permission notice is in 6502caEd/sim/exfat_unicode_license.txt.
+Packaged GTK builds include it in third-party-licenses/exfat_unicode_license.txt.
+
+Test dependencies
+-----------------
+The independent FatFs host-side fixtures have their own accompanying notices
+and upstream provenance under tests/fatfs. They are not linked into the
+release applications. External reference datasets are optional user-supplied
+test inputs, not part of the installers.
