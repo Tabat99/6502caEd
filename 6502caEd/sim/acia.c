@@ -20,6 +20,7 @@
 #  include <errno.h>
 #  include <termios.h>
 #  include <sys/ioctl.h>
+#  include <sys/stat.h>
 #  include <poll.h>
 #  define close_socket(s) close(s)
 #  define INVALID_SOCKET  (-1)
@@ -43,13 +44,16 @@ static const int BAUD_TABLE[16] = {
 /* ---------------------------------------------------------------------------
  * Socket helpers
  * ------------------------------------------------------------------------- */
-static void set_nonblocking(SOCKET fd) {
+static bool set_nonblocking(SOCKET fd) {
 #ifdef _WIN32
     u_long mode = 1;
-    ioctlsocket(fd, FIONBIO, &mode);
+    return ioctlsocket(fd, FIONBIO, &mode) == 0;
 #else
     int flags = fcntl(fd, F_GETFL, 0);
-    fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+    int fdflags = fcntl(fd, F_GETFD, 0);
+    return flags >= 0 && fdflags >= 0 &&
+           fcntl(fd, F_SETFD, fdflags | FD_CLOEXEC) == 0 &&
+           fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0;
 #endif
 }
 
@@ -79,22 +83,88 @@ static void decode_ctrl(acia_t *a) {
 
     /* Cycles per bit at current baud */
     if (a->baud > 0 && a->cpu_hz > 0)
-        a->cycles_per_bit = a->cpu_hz / a->baud;
+        a->cycles_per_bit = (int)(((uint64_t)a->cpu_hz + a->baud - 1) / a->baud);
     else
         a->cycles_per_bit = 0;
+    unsigned half = 2 * (1 + a->data_bits + (a->parity != 'N')) + a->stop_half_bits;
+    uint64_t denom = 2u * (unsigned)a->baud;
+    a->frame_ticks = denom ? ((uint64_t)half * (unsigned)a->cpu_hz + denom - 1) / denom : 0;
 }
 
-static void update_irq(acia_t *a) {
-    bool rx_irq = (a->CMD & 0x01) && !(a->CMD & 0x02) && (a->STATUS & ACIA_ST_RDRF);
-    bool tx_irq = a->model != ACIA_MODEL_W65C51N && (a->CMD & 0x01) &&
-        ((a->CMD >> 2) & 0x03) == 1 && (a->STATUS & ACIA_ST_TDRE);
-    bool asserted = rx_irq || tx_irq;
-    if (asserted) a->STATUS |= ACIA_ST_IRQ;
-    else          a->STATUS &= ~ACIA_ST_IRQ;
+/* STATUS IRQ is latched by new enabled events. A STATUS read acknowledges
+ * it without consuming RX or inventing another interrupt for the same byte. */
+static void publish_irq(acia_t *a) {
+    bool asserted = (a->CMD & 1) && (a->STATUS & ACIA_ST_IRQ);
     if (asserted != a->_irq_state) {
         a->_irq_state = asserted;
         if (a->irq_fn) a->irq_fn(asserted, a->irq_ud);
     }
+}
+
+static void update_irq(acia_t *a) {
+    uint8_t sources = 0;
+    if (a->CMD & 1) {
+        if (!(a->CMD & 2) && (a->STATUS & ACIA_ST_RDRF))
+            sources |= ACIA_ST_RDRF;
+        if (a->model != ACIA_MODEL_W65C51N && ((a->CMD >> 2) & 3) == 1 &&
+            (a->STATUS & ACIA_ST_TDRE))
+            sources |= ACIA_ST_TDRE;
+    }
+    if (sources & ~a->irq_sources) a->STATUS |= ACIA_ST_IRQ;
+    a->irq_sources = sources;
+    publish_irq(a);
+}
+
+static void modem_status(acia_t *a, bool connected) {
+    const uint8_t mask = ACIA_ST_DCD | ACIA_ST_DSR;
+    uint8_t old = a->STATUS & mask;
+    a->STATUS = (a->STATUS & ~mask) | (connected ? 0 : mask);
+    if (old != (a->STATUS & mask) && (a->CMD & 3) == 1)
+        a->STATUS |= ACIA_ST_IRQ;
+    update_irq(a);
+}
+
+static uint64_t frame_cycles(const acia_t *a) { return a->frame_ticks; }
+
+static bool due(uint64_t now, uint64_t deadline) {
+    return (int64_t)(now - deadline) >= 0;
+}
+
+static bool faulty_tx(const acia_t *a) {
+    return a->model == ACIA_MODEL_W65C51N && a->tx_fault_enabled;
+}
+
+static void clear_transfer(acia_t *a) {
+    a->TDR_full = a->tx_shift_busy = a->rx_shift_busy = false;
+    a->TDR = a->TSR = a->RSR = a->RDR = 0;
+    a->tx_ready_cycle = a->rx_ready_cycle = a->poll_cycle = a->cycle;
+}
+
+/* Start a frame. The W65C51N models have no separate TX holding register;
+ * the normal older parts empty TDR as soon as it is moved into TSR. */
+static void start_tx(acia_t *a, uint8_t val) {
+    a->TSR = val;
+    a->tx_shift_busy = true;
+    a->tx_ready_cycle = a->cycle + frame_cycles(a);
+}
+
+static void queue_tx(acia_t *a, uint8_t val) {
+    val &= (1u << a->data_bits) - 1;
+    if (faulty_tx(a)) {
+        if (a->tx_shift_busy || a->TDR_full) a->tx_overwrites++;
+        a->TDR_full = false;
+        start_tx(a, val);
+        a->STATUS &= ~ACIA_ST_TDRE;
+    } else if (a->model == ACIA_MODEL_W65C51N) {
+        if (a->tx_shift_busy || a->TDR_full) return;
+        start_tx(a, val);
+        a->STATUS &= ~ACIA_ST_TDRE;
+    } else if (!a->TDR_full) {
+        a->TDR = val;
+        a->TDR_full = true;
+        a->STATUS &= ~ACIA_ST_TDRE;
+    }
+    update_irq(a);
 }
 
 /* Native serial backend. serial_fd stores a POSIX fd or a Windows HANDLE.
@@ -112,7 +182,8 @@ static bool native_serial_configure(acia_t *a) {
     dcb.fBinary=TRUE;dcb.fParity=a->parity!='N';
     dcb.fOutxCtsFlow=FALSE;dcb.fOutxDsrFlow=FALSE;
     dcb.fDtrControl=(a->CMD&1)?DTR_CONTROL_ENABLE:DTR_CONTROL_DISABLE;
-    dcb.fRtsControl=RTS_CONTROL_ENABLE;dcb.fDsrSensitivity=FALSE;
+    dcb.fRtsControl=(a->CMD & 0x1C) ? RTS_CONTROL_ENABLE : RTS_CONTROL_DISABLE;
+    dcb.fDsrSensitivity=FALSE;
     dcb.fTXContinueOnXoff=TRUE;dcb.fOutX=FALSE;dcb.fInX=FALSE;
     dcb.fErrorChar=FALSE;dcb.fNull=FALSE;dcb.fAbortOnError=FALSE;
     return SetCommState(h,&dcb)!=0;
@@ -159,7 +230,7 @@ static bool native_serial_configure(acia_t *a) {
     int bit=TIOCM_DTR;
     /* PTYs need not implement modem outputs. These are best-effort signals. */
     ioctl((int)a->serial_fd,(a->CMD&1)?TIOCMBIS:TIOCMBIC,&bit);
-    bit=TIOCM_RTS;ioctl((int)a->serial_fd,TIOCMBIS,&bit);
+    bit=TIOCM_RTS;ioctl((int)a->serial_fd,(a->CMD & 0x1C)?TIOCMBIS:TIOCMBIC,&bit);
 #endif
     return true;
 #endif
@@ -187,16 +258,27 @@ static void native_serial_close(acia_t *a) {
     a->serial_fd=(intptr_t)-1;
 }
 
-void acia_disconnect(acia_t *a) {
+static void disconnect_link(acia_t *a, bool report_change) {
     if(a->client_fd!=INVALID_SOCKET) {
         close_socket((SOCKET)a->client_fd);a->client_fd=INVALID_SOCKET;
     }
     native_serial_close(a);
-    a->TDR_full=false;
-    a->STATUS&=~ACIA_ST_RDRF;
-    a->STATUS|=ACIA_ST_TDRE|ACIA_ST_DCD|ACIA_ST_DSR;
-    update_irq(a);
+    uint8_t last_rx = a->RDR;
+    clear_transfer(a);
+    a->STATUS |= ACIA_ST_TDRE;
+    if (report_change) {
+        /* A physical link drop must not erase a completed unread byte. */
+        a->RDR = last_rx;
+        modem_status(a, false);
+    } else {
+        /* A manual disconnect is a deliberate host-side flush, not an IRQ. */
+        a->STATUS = ACIA_ST_TDRE | ACIA_ST_DCD | ACIA_ST_DSR;
+        a->irq_sources = ((a->CMD & 1) && a->model != ACIA_MODEL_W65C51N &&
+                         ((a->CMD >> 2) & 3) == 1) ? ACIA_ST_TDRE : 0;
+        publish_irq(a);
+    }
 }
+void acia_disconnect(acia_t *a) { disconnect_link(a, false); }
 
 static void native_serial_failed(acia_t *a,const char *operation) {
 #ifdef _WIN32
@@ -204,7 +286,7 @@ static void native_serial_failed(acia_t *a,const char *operation) {
 #else
     snprintf(a->transport_error,sizeof(a->transport_error),"%s: %s",operation,strerror(errno));
 #endif
-    acia_disconnect(a);
+    disconnect_link(a, true);
 }
 
 bool acia_serial_open(acia_t *a,const char *path) {
@@ -218,6 +300,16 @@ bool acia_serial_open(acia_t *a,const char *path) {
     snprintf(a->serial_path,sizeof(a->serial_path),"%s",copy);
     a->transport_error[0]=0;
 #ifdef _WIN32
+    const char *com = copy;
+    if (!strncmp(com, "\\\\.\\", 4)) com += 4;
+    if (_strnicmp(com, "COM", 3) || com[3] < '0' || com[3] > '9') {
+        snprintf(a->transport_error,sizeof(a->transport_error),"Expected a Windows COM port name");
+        return false;
+    }
+    for (const char *p = com+3; *p; p++) if (*p < '0' || *p > '9') {
+        snprintf(a->transport_error,sizeof(a->transport_error),"Expected a Windows COM port name");
+        return false;
+    }
     char device[sizeof(copy)+8];
     if(!strncmp(copy,"\\\\.\\",4)) snprintf(device,sizeof(device),"%s",copy);
     else snprintf(device,sizeof(device),"\\\\.\\%s",copy);
@@ -234,8 +326,23 @@ bool acia_serial_open(acia_t *a,const char *path) {
     COMMTIMEOUTS timeouts={MAXDWORD,0,0,0,1};
     if(!SetCommTimeouts(h,&timeouts)) {native_serial_failed(a,"Cannot set serial timeouts");return false;}
 #else
-    int fd=open(copy,O_RDWR|O_NOCTTY|O_NONBLOCK);
+    struct stat before, after;
+    if (stat(copy, &before) != 0 || !S_ISCHR(before.st_mode)) {
+        snprintf(a->transport_error,sizeof(a->transport_error),"Serial path is not a character device");
+        return false;
+    }
+    int fd=open(copy,O_RDWR|O_NOCTTY|O_NONBLOCK
+#ifdef O_CLOEXEC
+                |O_CLOEXEC
+#endif
+                );
     if(fd<0) {native_serial_failed(a,"Cannot open serial device");return false;}
+    if (fstat(fd,&after) != 0 || !S_ISCHR(after.st_mode) ||
+        before.st_dev != after.st_dev || before.st_ino != after.st_ino) {
+        close(fd);
+        snprintf(a->transport_error,sizeof(a->transport_error),"Serial device changed during open");
+        return false;
+    }
     a->serial_fd=fd;
     struct termios *old=malloc(sizeof(*old));
     if(!old) {acia_disconnect(a);return false;}
@@ -249,11 +356,11 @@ bool acia_serial_open(acia_t *a,const char *path) {
 #endif
 #endif
     if(!native_serial_configure(a)) {native_serial_failed(a,"Unsupported serial settings or configuration failure");return false;}
-    a->STATUS&=~(ACIA_ST_DCD|ACIA_ST_DSR);update_irq(a);
+    modem_status(a, true);
     return true;
 }
 
-/* Result: 1 byte transferred, 0 would block/no data, -1 fatal/disconnected. */
+/* Result: 1 byte transferred, 0 would block/no data, -1 fatal, -2 TCP EOF. */
 static int transport_write(acia_t *a,uint8_t byte) {
     if(a->transport==ACIA_TRANSPORT_SERIAL) {
 #ifdef _WIN32
@@ -305,7 +412,7 @@ static int transport_read(acia_t *a,uint8_t *byte) {
     ssize_t n=recv((int)a->client_fd,byte,1,MSG_DONTWAIT);
     if(n<0 && (errno==EAGAIN||errno==EWOULDBLOCK||errno==EINTR)) return 0;
 #endif
-    return n<=0?-1:1;
+    return n == 0 ? -2 : n < 0 ? -1 : 1;
 }
 
 /* ---------------------------------------------------------------------------
@@ -314,10 +421,12 @@ static int transport_read(acia_t *a,uint8_t *byte) {
 void acia_init(acia_t *a, int tcp_port, int cpu_hz,
                acia_irq_fn irq_fn, void *ud) {
     memset(a, 0, sizeof(*a));
+    a->initialized=true;
     a->serial_fd = (intptr_t)-1;
     a->transport = ACIA_TRANSPORT_TCP;
     a->tcp_port  = tcp_port;
-    a->cpu_hz    = cpu_hz;
+    snprintf(a->tcp_address, sizeof(a->tcp_address), "%s", ACIA_TCP_DEFAULT_ADDRESS);
+    a->cpu_hz    = cpu_hz > 0 ? cpu_hz : 1000000; /* nominal at MAX */
     a->irq_fn    = irq_fn;
     a->irq_ud    = ud;
     a->server_fd = INVALID_SOCKET;
@@ -326,111 +435,210 @@ void acia_init(acia_t *a, int tcp_port, int cpu_hz,
     /* Power-on defaults */
     a->STATUS    = ACIA_ST_TDRE | ACIA_ST_DCD | ACIA_ST_DSR;
     a->CTRL      = 0x1E;  /* 9600 baud, 8 bits, 1 stop */
-    a->CMD       = 0x02;  /* DTR active, rx IRQ enabled */
+    a->CMD       = 0x02;  /* DTR not ready, RX IRQ disabled */
     decode_ctrl(a);
 
+}
+
+bool acia_tcp_listening(const acia_t *a) {
+    return a->transport == ACIA_TRANSPORT_TCP && a->server_fd != INVALID_SOCKET;
+}
+
+/* Record the original socket error before closing a failed descriptor. */
+static bool tcp_open_failed(acia_t *a, const char *stage) {
 #ifdef _WIN32
-    WSADATA wsa;
-    WSAStartup(MAKEWORD(2,2), &wsa);
+    int error = WSAGetLastError();
+    snprintf(a->transport_error, sizeof(a->transport_error),
+             "%s %s:%d: Winsock error %d", stage, a->tcp_address, a->tcp_port, error);
+#else
+    int error = errno;
+    snprintf(a->transport_error, sizeof(a->transport_error),
+             "%s %s:%d: %s (errno %d)", stage, a->tcp_address, a->tcp_port, strerror(error), error);
 #endif
+    if (a->server_fd != INVALID_SOCKET) {
+        close_socket((SOCKET)a->server_fd);
+        a->server_fd = INVALID_SOCKET;
+    }
+#ifdef _WIN32
+    if (a->winsock_started) { WSACleanup(); a->winsock_started=false; }
+#endif
+    return false;
 }
 
 bool acia_tcp_open(acia_t *a) {
+    if (!a || !a->initialized) return false;
     acia_tcp_close(a);
     a->transport = ACIA_TRANSPORT_TCP;
     a->transport_error[0]=0;
-    if (a->tcp_port <= 0 || a->tcp_port > 65535) return false;
+    if (a->tcp_port <= 0 || a->tcp_port > 65535) {
+        snprintf(a->transport_error, sizeof(a->transport_error), "Invalid TCP port %d (valid: 1–65535)", a->tcp_port);
+        return false;
+    }
 
+    uint32_t listen_address;
+    if (!acia_ipv4_parse(a->tcp_address, &listen_address)) {
+        snprintf(a->transport_error, sizeof(a->transport_error),
+                 "Invalid TCP listen address; use a numeric IPv4 address");
+        return false;
+    }
+#ifdef _WIN32
+    WSADATA wsa;
+    int startup=WSAStartup(MAKEWORD(2,2),&wsa);
+    if (startup!=0) {
+        snprintf(a->transport_error,sizeof(a->transport_error),
+                 "Cannot initialise Winsock (error %d)",startup);
+        return false;
+    }
+    a->winsock_started=true;
+#endif
     a->server_fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (a->server_fd == INVALID_SOCKET) return false;
+    if (a->server_fd == INVALID_SOCKET) return tcp_open_failed(a, "Cannot create TCP socket for");
 
     int opt = 1;
-    setsockopt(a->server_fd, SOL_SOCKET, SO_REUSEADDR,
-               (const char*)&opt, sizeof(opt));
-    /* Disable Nagle for low-latency */
-    setsockopt(a->server_fd, IPPROTO_TCP, TCP_NODELAY,
-               (const char*)&opt, sizeof(opt));
+#ifdef _WIN32
+    if (setsockopt((SOCKET)a->server_fd, SOL_SOCKET, SO_EXCLUSIVEADDRUSE,
+                   (const char*)&opt, sizeof(opt)) != 0)
+        return tcp_open_failed(a, "Cannot make listener exclusive on");
+#else
+    if (setsockopt((SOCKET)a->server_fd, SOL_SOCKET, SO_REUSEADDR,
+                   (const char*)&opt, sizeof(opt)) != 0)
+        return tcp_open_failed(a, "Cannot configure listener on");
+#endif
+    /* Mark the listener nonblocking / close-on-exec before binding. */
+    if (!set_nonblocking((SOCKET)a->server_fd))
+        return tcp_open_failed(a, "Cannot configure nonblocking listener on");
 
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
     addr.sin_family      = AF_INET;
     addr.sin_port        = htons((uint16_t)a->tcp_port);
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK); /* localhost only */
+    addr.sin_addr.s_addr = htonl(listen_address); /* exact approved address */
 
-    if (bind(a->server_fd, (struct sockaddr*)&addr, sizeof(addr)) != 0) {
-        close_socket(a->server_fd);
-        a->server_fd = INVALID_SOCKET;
-        return false;
-    }
-    if (listen(a->server_fd, 1) != 0) {
-        close_socket(a->server_fd);
-        a->server_fd = INVALID_SOCKET;
-        return false;
-    }
-    set_nonblocking(a->server_fd);
+    if (bind((SOCKET)a->server_fd, (struct sockaddr*)&addr, sizeof(addr)) != 0)
+        return tcp_open_failed(a, "Cannot bind");
+    if (listen((SOCKET)a->server_fd, 1) != 0)
+        return tcp_open_failed(a, "Cannot listen on");
     return true;
 }
 
 void acia_tcp_close(acia_t *a) {
+    if (!a || !a->initialized) return;
     acia_disconnect(a);
     if(a->server_fd!=INVALID_SOCKET) {
         close_socket((SOCKET)a->server_fd);a->server_fd=INVALID_SOCKET;
     }
+#ifdef _WIN32
+    if (a->winsock_started) { WSACleanup(); a->winsock_started=false; }
+#endif
 }
 
 void acia_reset(acia_t *a) {
-    a->STATUS    = ACIA_ST_TDRE;
-    if (!acia_connected(a))
-        a->STATUS |= ACIA_ST_DCD | ACIA_ST_DSR;
-    a->CMD       = 0x00;
-    a->TDR_full  = false;
-    a->tx_overwrites = 0;
-    /* Preserve previous IRQ state until update_irq can notify deassertion. */
+    /* Programmed reset is deliberately NOT a hardware reset. */
+    a->CMD &= 0xE0;
+    a->STATUS &= ~ACIA_ST_OVRN;
     decode_ctrl(a);
-    if(a->transport==ACIA_TRANSPORT_SERIAL && acia_connected(a) && !native_serial_configure(a))
+    if(a->transport==ACIA_TRANSPORT_SERIAL && acia_connected(a) && a->baud > 0 &&
+       !native_serial_configure(a))
         native_serial_failed(a,"Cannot reset serial configuration");
     update_irq(a);
 }
 
+void acia_hardware_reset(acia_t *a) {
+    a->CMD = a->CTRL = 0;
+    clear_transfer(a);
+    a->tx_overwrites = a->rx_overruns = 0;
+    a->irq_sources = 0;
+    a->STATUS = ACIA_ST_TDRE | (acia_connected(a) ? 0 : ACIA_ST_DCD | ACIA_ST_DSR);
+    decode_ctrl(a);
+    /* Generic/S reset selects an external clock (no clock source modelled).
+     * Keep an open native port at its previous framing until programmed. */
+    if(a->transport==ACIA_TRANSPORT_SERIAL && acia_connected(a) && a->baud > 0 &&
+       !native_serial_configure(a))
+        native_serial_failed(a,"Cannot reset serial configuration");
+    publish_irq(a);
+}
+
 void acia_tick(acia_t *a) {
     a->cycle++;
-    if(a->TDR_full && a->cycles_per_bit>0 &&
-       (int64_t)(a->cycle-a->tx_ready_cycle)>=0) {
-        int result=acia_connected(a)?transport_write(a,a->TDR):1;
-        if(result<0) {
-            native_serial_failed(a,"Serial/TCP transmit failed");
-        } else if(result==1) {
-            a->TDR_full=false;a->STATUS|=ACIA_ST_TDRE;update_irq(a);
-        } else a->tx_ready_cycle=a->cycle+1024;
-    }
-    if((a->cycle&0x3ff)!=0) return;
-    if(a->transport==ACIA_TRANSPORT_TCP && a->server_fd!=INVALID_SOCKET &&
-       a->client_fd==INVALID_SOCKET) {
-        struct sockaddr_in peer;socklen_t len=sizeof(peer);
-        SOCKET fd=accept((SOCKET)a->server_fd,(struct sockaddr*)&peer,&len);
-        if(fd!=INVALID_SOCKET) {
-            a->client_fd=fd;set_nonblocking(fd);int on=1;
-            setsockopt(fd,IPPROTO_TCP,TCP_NODELAY,(const char*)&on,sizeof(on));
-            a->STATUS&=~(ACIA_ST_DCD|ACIA_ST_DSR);a->transport_error[0]=0;update_irq(a);
+    uint64_t frame = frame_cycles(a);
+    uint64_t rx_frame = (a->CTRL & 0x10) ? frame : 0;
+    if (frame && a->tx_shift_busy && due(a->cycle, a->tx_ready_cycle)) {
+        int result = acia_connected(a) ? transport_write(a, a->TSR) : 1;
+        if (result < 0) native_serial_failed(a, "Serial/TCP transmit failed");
+        else if (result == 1) {
+            a->tx_shift_busy = false;
+            if (a->model == ACIA_MODEL_W65C51N) a->STATUS |= ACIA_ST_TDRE;
+            update_irq(a);
+        } else {
+            /* Don't spin on a blocked host; retain the completed byte. */
+            a->tx_ready_cycle = a->cycle + (frame < 1024 ? frame : 1024);
         }
     }
-    if(!acia_connected(a)) return;
-    /* Detect a TCP disconnect even while the receive register is occupied. */
-    if(a->transport==ACIA_TRANSPORT_TCP) {
-        char byte;
-#ifdef _WIN32
-        int n=recv((SOCKET)a->client_fd,&byte,1,MSG_PEEK);
-        bool failed=n==SOCKET_ERROR && WSAGetLastError()!=WSAEWOULDBLOCK;
-#else
-        ssize_t n=recv((int)a->client_fd,&byte,1,MSG_PEEK|MSG_DONTWAIT);
-        bool failed=n<0 && errno!=EAGAIN && errno!=EWOULDBLOCK && errno!=EINTR;
-#endif
-        if(n==0 || failed) {acia_disconnect(a);return;}
+    if (frame && !a->tx_shift_busy && a->TDR_full) {
+        start_tx(a, a->TDR);
+        a->TDR_full = false;
+        if (a->model != ACIA_MODEL_W65C51N) a->STATUS |= ACIA_ST_TDRE;
+        update_irq(a);
     }
-    if(!(a->STATUS&ACIA_ST_RDRF)) {
-        uint8_t byte;int n=transport_read(a,&byte);
-        if(n<0) native_serial_failed(a,"Serial/TCP receive failed");
-        else if(n==1) {a->RDR=byte & ((1u << a->data_bits) - 1);a->STATUS|=ACIA_ST_RDRF;update_irq(a);}
+
+    if (rx_frame && a->rx_shift_busy && due(a->cycle, a->rx_ready_cycle)) {
+        a->rx_shift_busy = false;
+        if (a->STATUS & ACIA_ST_RDRF) {
+            a->STATUS |= ACIA_ST_OVRN;
+            a->rx_overruns++;
+        } else {
+            a->RDR = a->RSR;
+            a->STATUS |= ACIA_ST_RDRF;
+        }
+        if ((a->CMD & 3) == 1) a->STATUS |= ACIA_ST_IRQ; /* each received frame */
+        if ((a->CMD & 0x1C) == 0x10) queue_tx(a, a->RSR); /* byte echo */
+        update_irq(a);
+        a->poll_cycle = a->cycle; /* next queued frame can start now */
+    }
+
+    if (!due(a->cycle, a->poll_cycle)) return;
+    uint64_t interval = frame / 4;
+    if (!interval) interval = frame ? 1 : 1024;
+    if (interval > 1024) interval = 1024;
+    a->poll_cycle = a->cycle + interval;
+    if (a->transport == ACIA_TRANSPORT_TCP && a->server_fd != INVALID_SOCKET &&
+        a->client_fd == INVALID_SOCKET) {
+        struct sockaddr_in peer; socklen_t len = sizeof(peer);
+        SOCKET fd = accept((SOCKET)a->server_fd,(struct sockaddr*)&peer,&len);
+        if (fd != INVALID_SOCKET) {
+            if (!set_nonblocking(fd)) { close_socket(fd); return; }
+            a->client_fd = fd;
+            int on = 1;
+            setsockopt(fd,IPPROTO_TCP,TCP_NODELAY,(const char*)&on,sizeof(on));
+            a->transport_error[0] = 0;
+            modem_status(a, true);
+        }
+    }
+    if (!acia_connected(a) || a->rx_shift_busy) return;
+    if (!rx_frame) {
+        /* Without an external clock don't consume any data. Detect TCP EOF. */
+        if (a->transport == ACIA_TRANSPORT_TCP) {
+            char byte;
+#ifdef _WIN32
+            int n = recv((SOCKET)a->client_fd,&byte,1,MSG_PEEK);
+            if (n == 0 || (n == SOCKET_ERROR && WSAGetLastError()!=WSAEWOULDBLOCK))
+                disconnect_link(a, true);
+#else
+            ssize_t n = recv((int)a->client_fd,&byte,1,MSG_PEEK|MSG_DONTWAIT);
+            if (n == 0 || (n < 0 && errno!=EAGAIN && errno!=EWOULDBLOCK && errno!=EINTR))
+                disconnect_link(a, true);
+#endif
+        }
+        return;
+    }
+    uint8_t byte;
+    int n = transport_read(a, &byte);
+    if (n == -2) disconnect_link(a, true);
+    else if (n < 0) native_serial_failed(a, "Serial/TCP receive failed");
+    else if (n == 1) {
+        a->RSR = byte & ((1u << a->data_bits) - 1);
+        a->rx_shift_busy = true;
+        a->rx_ready_cycle = a->cycle + rx_frame;
     }
 }
 
@@ -453,8 +661,11 @@ uint8_t acia_peek(const acia_t *a, uint8_t reg) {
 uint8_t acia_read(acia_t *a, uint8_t reg) {
     uint8_t value = acia_peek(a,reg);
     if ((reg & 3)==ACIA_DATA) {
-        a->STATUS &= ~ACIA_ST_RDRF;
+        a->STATUS &= ~(ACIA_ST_RDRF | ACIA_ST_OVRN | ACIA_ST_FE | ACIA_ST_PE);
         update_irq(a);
+    } else if ((reg & 3)==ACIA_STATUS) {
+        a->STATUS &= ~ACIA_ST_IRQ;
+        publish_irq(a);
     }
     return value;
 }
@@ -462,20 +673,7 @@ uint8_t acia_read(acia_t *a, uint8_t reg) {
 void acia_write(acia_t *a, uint8_t reg, uint8_t val) {
     switch (reg & 0x03) {
     case ACIA_DATA:
-        if ((a->model == ACIA_MODEL_W65C51N && a->tx_fault_enabled) || (a->STATUS & ACIA_ST_TDRE)) {
-            /* Reloading an active shift register disrupts the old frame.
-             * At byte transport resolution discard that unfinished byte
-             * and start timing the replacement. This is not a wire trace. */
-            if (a->TDR_full && a->model == ACIA_MODEL_W65C51N && a->tx_fault_enabled) a->tx_overwrites++;
-            a->TDR     = val & ((1u << a->data_bits) - 1);
-            a->TDR_full = true;
-            a->STATUS &= ~ACIA_ST_TDRE;
-            /* Schedule transmission after one frame worth of cycles */
-            int frame_half_bits = 2 * (1 + a->data_bits + (a->parity != 'N')) + a->stop_half_bits;
-            a->tx_ready_cycle = a->cycle +
-                ((uint64_t)frame_half_bits * a->cycles_per_bit + 1) / 2;
-            update_irq(a);
-        }
+        queue_tx(a, val);
         break;
     case ACIA_STATUS: /* soft reset */
         acia_reset(a);
@@ -483,16 +681,26 @@ void acia_write(acia_t *a, uint8_t reg, uint8_t val) {
     case ACIA_CMD:
         a->CMD = val;
         decode_ctrl(a);
-        if(a->transport==ACIA_TRANSPORT_SERIAL && acia_connected(a) && !native_serial_configure(a))
+        if(a->transport==ACIA_TRANSPORT_SERIAL && acia_connected(a) && a->baud > 0 && !native_serial_configure(a))
             native_serial_failed(a,"Cannot apply ACIA command to serial port");
         update_irq(a);
         break;
-    case ACIA_CTRL:
+    case ACIA_CTRL: {
+        bool was_external = a->baud <= 0;
+        bool was_rx_external = was_external || !(a->CTRL & 0x10);
         a->CTRL = val;
         decode_ctrl(a);
-        if(a->transport==ACIA_TRANSPORT_SERIAL && acia_connected(a) && !native_serial_configure(a))
+        if (was_external && a->baud > 0) {
+            if (a->tx_shift_busy) a->tx_ready_cycle = a->cycle + frame_cycles(a);
+        }
+        if (was_rx_external && (a->CTRL & 0x10) && a->baud > 0 && a->rx_shift_busy)
+            a->rx_ready_cycle = a->cycle + frame_cycles(a);
+        a->poll_cycle = a->cycle;
+        if(a->transport==ACIA_TRANSPORT_SERIAL && acia_connected(a) && a->baud > 0 &&
+           !native_serial_configure(a))
             native_serial_failed(a,"Unsupported serial baud/framing");
         break;
+    }
     }
 }
 
@@ -501,16 +709,27 @@ bool acia_connected(acia_t *a) {
 }
 
 void acia_set_cpu_hz(acia_t *a, long cpu_hz) {
-    a->cpu_hz = cpu_hz;
-    /* Recalculate cycles_per_bit from current baud rate */
-    if (a->baud > 0 && cpu_hz > 0)
-        a->cycles_per_bit = (int)(cpu_hz / a->baud);
-    else
-        a->cycles_per_bit = 0;
+    /* Preserve elapsed frame time when the emulation clock changes.
+     * MAX has no fixed host rate; use nominal 1 MHz for peripheral timing. */
+    int old = a->cpu_hz;
+    int next = cpu_hz > 0 && cpu_hz <= 16000000 ? (int)cpu_hz : 1000000;
+    if (old > 0 && old != next) {
+        if (a->tx_shift_busy && !due(a->cycle, a->tx_ready_cycle))
+            a->tx_ready_cycle = a->cycle + ((a->tx_ready_cycle-a->cycle)*next+old-1)/old;
+        if (a->rx_shift_busy && !due(a->cycle, a->rx_ready_cycle))
+            a->rx_ready_cycle = a->cycle + ((a->rx_ready_cycle-a->cycle)*next+old-1)/old;
+    }
+    a->cpu_hz = next;
+    decode_ctrl(a);
+    a->poll_cycle = a->cycle;
 }
 
 void acia_format_settings(acia_t *a, char *buf, int buf_len) {
     /* e.g. "9600 8N1"  or  "2400 7E2" */
+    if (a->baud <= 0) {
+        snprintf(buf, (size_t)buf_len, "External clock");
+        return;
+    }
     if (a->stop_half_bits == 3)
         snprintf(buf, (size_t)buf_len, "%d %d%c1.5", a->baud, a->data_bits, a->parity);
     else
@@ -537,11 +756,21 @@ const char *acia_model_name(acia_model_t model) {
 }
 
 void acia_set_model(acia_t *a, acia_model_t model) {
+    bool was_external = a->baud <= 0;
+    /* Switching between buffered and single-register models aborts the
+     * in-flight TX, rather than letting an inaccessible TDR strand bytes. */
+    if (model != a->model) {
+        a->TDR_full = a->tx_shift_busy = false;
+        a->STATUS |= ACIA_ST_TDRE;
+    }
     a->model = (model == ACIA_MODEL_W65C51N || model == ACIA_MODEL_W65C51S)
         ? model : ACIA_MODEL_GENERIC_6551;
     a->tx_fault_enabled = a->model == ACIA_MODEL_W65C51N;
     decode_ctrl(a);
-    if(a->transport == ACIA_TRANSPORT_SERIAL && acia_connected(a) && !native_serial_configure(a))
+    if (was_external && a->baud > 0 && a->rx_shift_busy)
+        a->rx_ready_cycle = a->cycle + frame_cycles(a);
+    a->poll_cycle = a->cycle;
+    if(a->transport == ACIA_TRANSPORT_SERIAL && acia_connected(a) && a->baud > 0 && !native_serial_configure(a))
         native_serial_failed(a, "Cannot apply ACIA model framing");
     update_irq(a);
 }

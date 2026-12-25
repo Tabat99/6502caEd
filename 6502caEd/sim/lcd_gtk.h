@@ -32,6 +32,7 @@ typedef struct {
     GtkWidget   *drawing;        /* GtkDrawingArea for character grid */
     GtkWidget   *lbl_mode;       /* mode label: "20×4  8-bit  Permissive" */
     GtkWidget   *btn_popout;     /* pop-out button */
+    GtkWidget   *dd_size;
     GtkWidget   *btn_strict;     /* strict/permissive toggle */
 
     /* Pop-out window (NULL if not open) */

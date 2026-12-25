@@ -21,6 +21,8 @@
 
 #define PROFILE_BANK_ALL   -1   /* device present in all banks */
 
+#define PROFILE_PATH_CAP    512 /* bytes including the terminating NUL */
+
 #define PROFILE_ROM_MAX     4   /* max ROM ranges per profile */
 
 /* -----------------------------------------------------------------------
@@ -80,11 +82,13 @@ typedef struct {
     /* Identity */
     char        name[64];
     char        description[256];
-    char        filepath[512];  /* full path, set when loaded          */
+    char        filepath[PROFILE_PATH_CAP];  /* full path, set when loaded          */
     bool        is_global;      /* true = ~/.6502caed/profiles/        */
 
     /* Target CPU */
+    uint32_t    speed_hz;       /* 0 inherits existing clock preference */
     int         cpu_type;       /* PROFILE_CPU_* */
+    int         allow_undoc;    /* -1 inherit, 0 off, 1 on; NMOS only */
 
     /* ROM ranges (up to PROFILE_ROM_MAX) */
     profile_rom_t   rom[PROFILE_ROM_MAX];
@@ -101,9 +105,13 @@ typedef struct {
     int acia_tx_bug;         /* -1, 0 or 1 */
     int acia_transport;      /* -1, TCP=0 or serial=1 */
     int acia_tcp_port;       /* 0 means inherit */
+    char acia_tcp_address[ACIA_TCP_ADDRESS_SIZE]; /* empty inherits */
+    int acia_auto_connect;   /* -1 default automatic for enabled profiles; 0 manual; 1 automatic */
     char acia_serial_device[256];
     profile_io_t    simio_tx;
     profile_io_t    simio_rx;
+    profile_io_t    simio_status; /* optional console status, bank zero */
+
 
     /* Banking (6502/65C02 only; ignored for 65816) */
     profile_io_t    bank_reg;       /* the bank-select register        */
@@ -141,16 +149,43 @@ typedef struct {
  *   Everything else disabled */
 void simprofile_defaults(simprofile_t *p);
 
+/* Embedded launch consent: defer writable automatic mounts until the
+ * user explicitly approves the particular image. Returns true if approval
+ * is needed; no image path means manual attachment uses the requested mode. */
+bool simprofile_defer_source_sd_write(simprofile_t *p);
+/* The suppression flag comes only from personal application preferences. */
+bool simprofile_prepare_sd_write(simprofile_t *p, bool suppress);
+
 /* Load a profile from a .simprofile file.
- * Returns true on success, fills *p and sets p->filepath. */
+ * Returns true on success, fills *p and sets p->filepath.
+ * An absolute path exceeding PROFILE_PATH_CAP-1 bytes is rejected before I/O. */
+/* On failure the caller's existing profile is unchanged. */
 bool simprofile_load(simprofile_t *p, const char *path);
+
+/* Export an assembly-comment block; free the returned string with free().
+ * No filesystem or clipboard operations are performed by these core APIs. */
+char *simprofile_export_comments(const simprofile_t *p);
+
+typedef enum {
+    PROFILE_IMPORT_INVALID, PROFILE_IMPORT_OK, PROFILE_IMPORT_PARTIAL
+} simprofile_import_status_t;
+typedef void (*simprofile_import_error_fn)(void *ud, unsigned line,
+                                           const char *source, const char *message);
+/* Parse exactly one complete block, optionally surrounded by assembly.
+ * Missing/invalid settings retain base values; result is untouched on INVALID.
+ * profile_path supplies the directory for relative image paths (may be NULL).
+ * A diagnostic line of 0 indicates a whole-clipboard error. */
+simprofile_import_status_t simprofile_import_comments(
+    const simprofile_t *base, simprofile_t *result, const char *text,
+    const char *profile_path, simprofile_import_error_fn report, void *ud);
 
 /* Save a profile to its filepath (must be set).
  * Returns true on success. */
 bool simprofile_save(const simprofile_t *p);
 
 /* Save a profile to an explicit path.
- * Updates p->filepath on success. */
+ * Updates p->filepath with its absolute path on success.
+ * Rejects paths exceeding PROFILE_PATH_CAP-1 bytes before creating directories or files. */
 bool simprofile_save_as(simprofile_t *p, const char *path);
 
 /* Delete the file backing a profile.
@@ -178,7 +213,7 @@ void simprofile_list_free(simprofile_list_t *list);
  *   2. ~/.6502caed/profiles/default.simprofile
  *   3. First profile in project_dir
  *   4. First global profile
- *   5. NULL (no profiles found — caller should use simprofile_defaults)
+ *   5. Built-in default, saved globally if possible; otherwise unsaved.
  * Returns a heap-allocated copy; caller must free(). */
 simprofile_t *simprofile_find_default(const char *project_dir);
 
@@ -196,6 +231,7 @@ bool simprofile_set_default(simprofile_t *p, const char *project_dir);
 /* Check for overlapping ROM ranges (same bank, overlapping addresses).
  * Returns a description string of the first overlap found, or NULL if clean.
  * The returned string is a static buffer — copy if needed. */
+bool simprofile_console_status_valid(const simprofile_t *p);
 const char *simprofile_check_overlaps(const simprofile_t *p);
 
 void simprofile_reset_locks(simprofile_t *p);
@@ -217,6 +253,13 @@ bool simprofile_is_ram_overlay(const simprofile_t *p,
                                uint16_t addr, int bank);
 
 /* Global and project profile directory paths.
- * Returned strings are static buffers — copy if you need to keep them. */
+ * Returned strings are static buffers — copy if you need to keep them.
+ * Global directory is an empty string if its path cannot be represented. */
 const char *simprofile_global_dir(void);
 const char *simprofile_project_dir(const char *project_dir);
+
+
+static inline bool simprofile_undoc_enabled(const simprofile_t *p,bool menu,bool source) {
+    if(p->cpu_type!=PROFILE_CPU_6502 && p->cpu_type!=PROFILE_CPU_6502U)return false;
+    return p->allow_undoc>=0 ? p->allow_undoc!=0 : (menu||source||p->cpu_type==PROFILE_CPU_6502U);
+}

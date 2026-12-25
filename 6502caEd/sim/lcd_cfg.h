@@ -7,6 +7,7 @@
  */
 #include <stdint.h>
 #include <stdbool.h>
+#include "lcd.h"
 
 /* Which VIA and port a single LCD pin is connected to */
 typedef struct {
@@ -33,6 +34,9 @@ typedef struct {
     /* Display geometry */
     int         cols;         /* 16 or 20 */
     int         rows;         /* 1, 2, or 4 */
+
+    /* Character table; optional external ROM is selected in the LCD panel. */
+    lcd_rom_t rom;
 
     /* Timing mode */
     bool        strict;       /* true = enforce HD44780 timing */

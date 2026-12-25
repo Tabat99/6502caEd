@@ -3,22 +3,51 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* Load the entire contents of path into a heap buffer.
- * Uses fseek/ftell to determine size, then reads in one call. */
+#include <sys/stat.h>
+#ifndef _WIN32
+#include <fcntl.h>
+#include <unistd.h>
+#endif
+
+/* Open only regular files. POSIX nonblocking open prevents a FIFO (including
+ * a path swapped between lookup and open) from hanging the assembler. */
+FILE *source_open_regular(const char *path) {
+    if(!path || !*path) return NULL;
+    struct stat st;
+    if(stat(path,&st)!=0 || !S_ISREG(st.st_mode)) return NULL;
+#ifdef _WIN32
+    return fopen(path,"rb");
+#else
+    int fd=open(path,O_RDONLY|O_NONBLOCK);
+    if(fd<0) return NULL;
+    if(fstat(fd,&st)!=0 || !S_ISREG(st.st_mode)) {close(fd);return NULL;}
+    FILE *f=fdopen(fd,"rb");
+    if(!f) close(fd);
+    return f;
+#endif
+}
+
+/* Match the preprocessor's maximum expanded text size. Reject short reads,
+ * growing inputs and invalid seek results rather than assembling a prefix. */
 bool source_load(const char* path, source_t* out) {
-    memset(out, 0, sizeof(*out));
-    FILE* f = fopen(path, "rb");
-    if (!f) return false;
-    fseek(f, 0, SEEK_END);
-    long n = ftell(f);
-    if (n < 0) { fclose(f); return false; }
-    fseek(f, 0, SEEK_SET);
-    out->text = (char*)malloc((size_t)n + 1);
-    if (!out->text) { fclose(f); return false; }
-    size_t got = fread(out->text, 1, (size_t)n, f);
-    fclose(f);
-    out->len = got;
-    out->text[got] = '\0';
+    if(!out) return false;
+    memset(out,0,sizeof *out);
+    FILE *f=source_open_regular(path);
+    if(!f) return false;
+    long n=-1;
+    if(fseek(f,0,SEEK_END)==0) n=ftell(f);
+    if(n<0 || (unsigned long)n>CAED_MAX_SOURCE_BYTES || fseek(f,0,SEEK_SET)!=0) {
+        fclose(f);return false;
+    }
+    char *text=malloc((size_t)n+1);
+    if(!text) {fclose(f);return false;}
+    bool ok=fread(text,1,(size_t)n,f)==(size_t)n && !ferror(f);
+    if(ok) ok=fgetc(f)==EOF && !ferror(f);
+    if(fclose(f)!=0) ok=false;
+    if(ok && (memchr(text,0,(size_t)n) || memchr(text,0x1d,(size_t)n) ||
+              memchr(text,0x1e,(size_t)n) || memchr(text,0x1f,(size_t)n))) ok=false;
+    if(!ok) {free(text);return false;}
+    text[n]='\0';out->text=text;out->len=(size_t)n;
     return true;
 }
 
@@ -41,7 +70,7 @@ void source_free(source_t* s) {
  * String literals are tracked so that a ; or // inside a string is not
  * treated as a comment start. */
 void source_strip_comments_preserve_layout(source_t* s) {
-    bool in_str = false;
+    char quote = 0;
     bool in_block = false;
 
     for (size_t i = 0; i < s->len; ++i) {
@@ -61,7 +90,13 @@ void source_strip_comments_preserve_layout(source_t* s) {
             continue;
         }
 
-        if (!in_str) {
+        if (quote) {
+            if (c=='\n') quote=0; // malformed literal is diagnosed by expression parser
+            else if (c=='\\' && n1 && n1!='\n') ++i;
+            else if (c==quote) quote=0;
+            continue;
+        }
+        {
             if (c == '/' && n1 == '*') {
                 s->text[i] = ' ';
                 s->text[i + 1] = ' ';
@@ -86,11 +121,77 @@ void source_strip_comments_preserve_layout(source_t* s) {
             }
         }
 
-        /* String tracking: toggle on unescaped double-quote.
-         * This is intentionally simple; escape sequences inside strings
-         * are not handled here (they're irrelevant for comment stripping). */
-        if (c == '"') {
-            in_str = !in_str;
+        if (c=='"' || c=='\'') quote=c;
+    }
+}
+
+#include <ctype.h>
+#include <strings.h>
+
+static bool span_equal(const char *a,const char *b,const char *word,bool ci) {
+    size_t n=(size_t)(b-a);
+    return n==strlen(word) && (ci?!strncasecmp(a,word,n):!memcmp(a,word,n));
+}
+source_cpu_profile_t source_cpu_profile_read(const char *text,const char *file,
+                                             diags_t *diags) {
+    source_cpu_profile_t r={.allow_undoc=-1};
+    bool opened=false,closed=false,in_profile=false;
+    unsigned line=0;
+    for(const char *p=text; p && *p;) {
+        const char *end=strchr(p,'\n');if(!end)end=p+strlen(p);
+        const char *a=p,*b=end;
+        ++line;
+        if(line==1 && b-a>=3 && !memcmp(a,"\xef\xbb\xbf",3))a+=3;
+        p=*end?end+1:end;
+        while(a<b&&isspace((unsigned char)*a))a++;
+        while(b>a&&isspace((unsigned char)b[-1]))b--;
+        if(a==b||*a++!=';')continue;
+        while(a<b&&isspace((unsigned char)*a))a++;
+        if(span_equal(a,b,"[profile]",false)) {
+            if(opened){diag_addf(diags,DIAG_ERROR,file,line,1,1,"Multiple source profile blocks");continue;}
+            opened=in_profile=true;continue;
+        }
+        if(span_equal(a,b,"[/profile]",false)){if(opened)closed=true;in_profile=false;continue;}
+        if(!opened||closed||a==b)continue;
+        if(*a=='['){in_profile=false;continue;}
+        if(!in_profile)continue;
+        const char *eq=memchr(a,'=',(size_t)(b-a));if(!eq)continue;
+        const char *keyend=eq,*v=eq+1;
+        while(keyend>a&&isspace((unsigned char)keyend[-1]))keyend--;
+        while(v<b&&isspace((unsigned char)*v))v++;
+        if(span_equal(a,keyend,"cpu",false)){
+            const char *names[]={"6502","6502u","65c02","65816"};
+            const char *match=NULL;
+            for(int i=0;i<4;i++)if(span_equal(v,b,names[i],true))match=names[i];
+            if(!match)diag_addf(diags,DIAG_ERROR,file,line,1,1,"Unknown source profile CPU");
+            else{r.cpu=match;r.cpu_line=line;}
+        } else if(span_equal(a,keyend,"allow_undoc",false)){
+            if(span_equal(v,b,"1",false)||span_equal(v,b,"yes",true)||span_equal(v,b,"true",true))r.allow_undoc=1;
+            else if(span_equal(v,b,"0",false)||span_equal(v,b,"no",true)||span_equal(v,b,"false",true))r.allow_undoc=0;
+            else {diag_addf(diags,DIAG_ERROR,file,line,1,1,"allow_undoc requires 0/1, true/false or yes/no");continue;}
+            r.undoc_line=line;
         }
     }
+    if(opened&&!closed)diag_addf(diags,DIAG_ERROR,file,line?line:1,1,1,"Source profile missing ;[/profile]");
+    return r;
+}
+int source_cpu_profile_resolve(const source_cpu_profile_t *p,const char *cpuv,
+                               const char *file,bool default_undoc,
+                               asm_cpu_t *cpu,bool *undoc,diags_t *diags) {
+    /* Preprocessor also accepts numeric 6503 for CMOS. */
+    *cpu=cpuv&&!strcmp(cpuv,"6503")?ASM_CPU_65C02:asm_cpu_from_name(cpuv?cpuv:"6502");
+    bool from_cpu=cpuv&&!strcasecmp(cpuv,"6502u");
+    int policy=-1;
+    if(p->cpu){
+        asm_cpu_t selected=asm_cpu_from_name(p->cpu);
+        if(selected!=*cpu)diag_addf(diags,DIAG_ERROR,file,p->cpu_line,1,1,"Source profile CPU conflicts with .cpu directive");
+        *cpu=selected;
+        if(selected==ASM_CPU_6502)policy=!strcmp(p->cpu,"6502u");
+    }
+    if(p->allow_undoc>=0){
+        if(*cpu!=ASM_CPU_6502)diag_addf(diags,DIAG_ERROR,file,p->undoc_line,1,1,"allow_undoc is only valid for NMOS 6502");
+        else policy=p->allow_undoc;
+    }
+    *undoc=*cpu==ASM_CPU_6502 && (policy>=0?policy!=0:(from_cpu||default_undoc));
+    return policy;
 }

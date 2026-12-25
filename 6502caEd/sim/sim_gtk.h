@@ -25,11 +25,8 @@ typedef struct {
   GtkWidget *port_lbl[2][8]; /* [port 0=A,1=B][bit 0..7] */
   GtkWidget *t1_lbl, *t2_lbl, *ifr_lbl;
   GtkWidget *btn[2][8]; /* toggle buttons for input bits */
-  /* port A=0, B=1; tracked input state */
-  uint8_t input[2];
-  /* CA1/CB1 handshake line buttons */
-  GtkWidget *ca1_btn, *cb1_btn;
-  bool ca1_state, cb1_state;
+  /* CA1, CA2, CB1, CB2 — actual input/output pin levels */
+  GtkWidget *control_btn[4];
 } via_ui_t;
 
 /* ---------------------------------------------------------------------------
@@ -41,6 +38,10 @@ struct sim_win_t {
   GtkTextBuffer *tbuf;
   GtkTextMark *tend; /* mark at end of terminal buffer */
   int term_col;      /* current column for word wrap */
+  console_cursor_t console_cursor;
+  GtkWidget *cursor_overlay, *cursor_mode_dropdown, *console_wait_label;
+  bool cursor_wanted;
+  gint64 cursor_epoch;
 
   /* Toolbar buttons */
   GtkWidget *btn_run, *btn_stop, *btn_step, *btn_reset, *btn_reload;
@@ -53,6 +54,9 @@ struct sim_win_t {
 
   /* Back-pointer to app state for ROM reload */
   void *app_state; /* AppState* — opaque to avoid circular include */
+  const asm_image_t *pending_assembly; /* owner retained on GtkWindow */
+  cpu_type_t pending_cpu;
+  bool pending_source_6502u;
 
   /* Behaviour dropdowns */
   GtkWidget *dd_cpu;
@@ -64,7 +68,7 @@ struct sim_win_t {
   GtkWidget *lbl_pc, *lbl_a, *lbl_x, *lbl_y, *lbl_sp, *lbl_p;
   GtkWidget *lbl_bank; /* bank register (6502/65C02 banking) */
   GtkWidget *lbl_flags[8];
-  GtkWidget *lbl_cycles;
+  GtkWidget *lbl_cycles, *lbl_native;
 
   /* Breakpoint entry + list */
   GtkWidget *bp_entry;
@@ -86,8 +90,12 @@ struct sim_win_t {
   GtkWidget *lbl_acia_transport;
   GtkWidget *dd_acia_transport;
   GtkWidget *entry_acia_device;
+  GtkWidget *entry_acia_tcp_address;
+  uint64_t hardware_profile_generation;
+  uint64_t acia_request_generation;
   GtkWidget *spin_acia_port;
   GtkWidget *btn_acia_disconnect;
+  GtkWidget *btn_acia_stop_listening;
 
   /* Speed info label — shows warning when visual updates are skipped */
   GtkWidget *lbl_speed_info;
@@ -95,9 +103,9 @@ struct sim_win_t {
   /* VIA output snapshot — used to detect changes at high speed */
   struct {
     uint8_t pa_out, pb_out, ddra, ddrb;
-    uint16_t t1c, t2c;
-    uint8_t ifr;
+    uint8_t ifr, control;
   } via_snap[2];
+  unsigned via_refresh_divider; /* periodic counter/pin display at high speed */
 
   /* Eight-byte debugger memory editor (GUI state; memory access is locked). */
   GtkWidget *mini_address, *mini_go, *mini_bytes[128], *mini_write, *mini_status;
@@ -134,6 +142,7 @@ struct sim_win_t {
 
   /* SD card emulation */
   sd_ui_t    sd_ui;
+  GSimpleAction *speed_action; /* owned by window action group */
   bool       embedded_profile_active; /* true when [src] embedded profile is loaded */
   GtkWidget *chk_stp_db;             /* $DB=STP checkbox — hidden for 65C02/65816 */
 
@@ -145,10 +154,15 @@ struct sim_win_t {
 /* Create the simulator window. parent is the main app window.
  * cfg is used to configure the simulator on first open.
  * Returns the window widget (already shown). */
-sim_win_t *sim_win_create(GtkWindow *parent, const simcfg_t *cfg, gboolean dark_mode);
+sim_win_t *sim_win_create(GtkWindow *parent,const simcfg_t *cfg,gboolean dark_mode,
+    const asm_image_t *image);
+/* Transfers one retained image owner reference to the window. GTK-thread only. */
+void sim_win_queue_assembly(sim_win_t *w,const asm_image_t *image,cpu_type_t cpu,
+    bool source_6502u,gpointer owner,GDestroyNotify release_owner);
 
 /* Destroy simulator window and stop emulation */
 void sim_win_destroy(sim_win_t *w);
+bool sim_win_prepare_close(sim_win_t *w);
 
 /* Called from main GTK idle/timer to refresh UI */
 gboolean sim_win_update(gpointer ud);  /* ud = sim_win_t* */
@@ -159,5 +173,8 @@ void sim_win_send_key(sim_win_t *w, char ch);
 /* Accessors for main.c to attach data to simulator window */
 GtkWidget *sim_win_get_window(sim_win_t *w);
 void       sim_win_set_disasm_undoc(sim_win_t *w, bool enabled);
+void       sim_win_set_hardware_security(sim_win_t *w, bool suppress);
+/* Continues the profile consent sequence after an SD write decision. */
+void       sim_win_request_profile_acia(sim_win_t *w);
 void       sim_win_set_app_state(sim_win_t *w, void *app_state);
 void       sim_win_set_project_dir(sim_win_t *w, const char *dir);

@@ -36,6 +36,9 @@
 
 /* Callback: called when IRQ line changes state */
 typedef void (*via_irq_fn)(bool asserted, void *ud);
+/* Optional notification when a timer changes the physical PB7 output.
+ * Register writes remain handled by the bus's normal write callback. */
+typedef void (*via_pb7_fn)(void *ud);
 
 typedef struct {
     /* Registers */
@@ -48,12 +51,13 @@ typedef struct {
     /* Timer 1 */
     uint16_t T1C;           /* Counter (decrements each cycle) */
     uint16_t T1L;           /* Latch */
-    bool     T1_running;
+    bool     T1_running, T1_armed, T1_reload;
+    bool     T1_pb7;        /* timer-owned output, separate from ORB */
 
     /* Timer 2 */
     uint16_t T2C;
     uint8_t  T2L_lo;        /* T2 only has an 8-bit latch (lo byte) */
-    bool     T2_running;
+    bool     T2_running, T2_armed;
 
     /* Port input pins (set externally to simulate input) */
     uint8_t  PA_in;         /* Input pin state for port A */
@@ -61,21 +65,27 @@ typedef struct {
 
     /* CA1/CA2/CB1/CB2 pin state */
     bool CA1, CA2, CB1, CB2;
-    bool _CA1_prev, _CB1_prev;
+    bool CA2_in, CB1_in, CB2_in; /* externally supplied levels */
+    bool CA2_pulse, CB2_pulse;
+    uint8_t IRA, IRB;          /* port snapshots on CA1/CB1 */
 
     /* Shift register state */
     int  SR_bits_left;
-    int  SR_clk_count;
+    unsigned SR_clk_count;
+    bool SR_active;
 
     /* IRQ callback */
     via_irq_fn irq_fn;
     void      *irq_ud;
     bool       _irq_state;
+    via_pb7_fn pb7_fn;
+    void      *pb7_ud;
 } via_t;
 
 /* Initialise to power-on defaults */
 void via_init(via_t *v, via_irq_fn irq_fn, void *ud);
 void via_reset(via_t *v);
+void via_set_pb7_callback(via_t *v, via_pb7_fn fn, void *ud);
 
 /* Clock: call once per CPU cycle. Updates timers, triggers interrupts. */
 void via_tick(via_t *v);
@@ -85,12 +95,17 @@ uint8_t via_read (via_t *v, uint8_t reg);
 uint8_t via_peek (const via_t *v, uint8_t reg); /* no IRQ acknowledgement */
 void    via_write(via_t *v, uint8_t reg, uint8_t val);
 
-/* Set port input pin states (call before via_tick for accurate timing) */
+/* Supply synchronous input changes (one transition per simulated event). */
 void via_set_pa(via_t *v, uint8_t pins);  /* full port A input */
 void via_set_pb(via_t *v, uint8_t pins);  /* full port B input */
 void via_set_ca1(via_t *v, bool state);
 void via_set_cb1(via_t *v, bool state);
+void via_set_ca2(via_t *v, bool state);
+void via_set_cb2(via_t *v, bool state);
+bool via_ca2_output(const via_t *v);
+bool via_cb1_output(const via_t *v);
+bool via_cb2_output(const via_t *v);
 
 /* Get port output state (bits where DDR=1 are outputs) */
-uint8_t via_get_pa_out(via_t *v);
-uint8_t via_get_pb_out(via_t *v);
+uint8_t via_get_pa_out(const via_t *v);
+uint8_t via_get_pb_out(const via_t *v);

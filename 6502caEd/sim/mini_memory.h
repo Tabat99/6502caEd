@@ -23,26 +23,15 @@ static bool mini_memory_parse_hex(const char *text, uint32_t limit, uint32_t *va
     *value = n; return true;
 }
 
+static inline uint32_t mini_memory_limit(const sim_t *s) {
+    uint32_t limit=s->mem.ram_size?(uint32_t)s->mem.ram_size-1:0;
+    return s->cpu.type!=CPU_65816 && limit>0xffff ? 0xffff : limit;
+}
+
 static uint8_t *mini_memory_pointer(sim_t *s, const simprofile_t *p, uint32_t addr) {
-    if (addr >= s->mem.ram_size) return NULL;
-    for (int i=s->mem.n_regions-1;i>=0;i--) {
-        mem_region_t *r=&s->mem.regions[i];
-        if (addr < r->base || (uint64_t)addr >= (uint64_t)r->base+r->size) continue;
-        if (r->type == MEM_RAM || r->type == MEM_ROM)
-            return r->data ? r->data+(addr-r->base) : NULL;
-        if (r->type != MEM_IO || strcmp(r->label,"ROM")) return NULL;
-        /* The GTK profile maps ROM overlays as IO regions. Match its read mode
-         * without invoking that callback or any peripheral callbacks. */
-        for (int j=PROFILE_ROM_MAX-1;j>=0;j--) {
-            const profile_rom_t *rom=&p->rom[j];
-            if (!rom->enabled || addr<rom->from || addr>rom->to) continue;
-            if (!rom->rw_state)
-                return s->rom_image && addr<s->rom_image_size ? s->rom_image+addr : NULL;
-            return s->mem.ram+addr;
-        }
-        return NULL;
-    }
-    return NULL;
+    (void)p;
+    if (addr >= s->mem.ram_size || addr>mini_memory_limit(s)) return NULL;
+    return mem_debug_storage(&s->mem,addr);
 }
 
 static unsigned mini_memory_read(sim_t *s, const simprofile_t *p, uint32_t base, uint8_t bytes[8]) {
@@ -57,7 +46,7 @@ static unsigned mini_memory_read(sim_t *s, const simprofile_t *p, uint32_t base,
 
 static bool mini_memory_write(sim_t *s, const simprofile_t *p, uint32_t base,
                                unsigned mask, const uint8_t bytes[8]) {
-    if (s->running && !s->paused) return false;
+    if (s->instruction_active || (s->running && !s->paused)) return false;
     uint8_t *targets[8]={0};
     for (unsigned i=0;i<8;i++) if (mask&(1u<<i)) {
         if (base>UINT32_MAX-i || !(targets[i]=mini_memory_pointer(s,p,base+i))) return false;

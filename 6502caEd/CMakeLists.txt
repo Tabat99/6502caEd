@@ -6,6 +6,7 @@ set(CMAKE_C_STANDARD_REQUIRED ON)
 
 add_library(asmcore
   core/asm.c
+  core/asm_export.c
   core/expr.c
   core/preproc.c
   core/source.c
@@ -110,7 +111,7 @@ endif()
 # Simulator library — built as a static lib so both GTK and future TUI
 # targets can link it without recompiling.
 # ---------------------------------------------------------------------------
-option(ED_BUILD_SIM "Build cycle-accurate simulator (requires ED_BUILD_GTK)" OFF)
+option(ED_BUILD_SIM "Build instruction-timed simulator (requires ED_BUILD_GTK)" OFF)
 if(ED_BUILD_SIM)
   if(NOT ED_BUILD_GTK)
     message(FATAL_ERROR "ED_BUILD_SIM requires ED_BUILD_GTK to be ON")

@@ -12,28 +12,25 @@
 
 /* ---------- pragma-once registry ---------------------------------------- */
 /* Files that have been seen with .pragma once are recorded here.  The set is
- * reset at the start of each preproc_run_ex call so it is scoped to one
- * top-level assembly run. */
+ * held in each preprocessing context, scoped to one top-level assembly run. */
 #define PP_ONCE_MAX 128
-static char  *g_once_paths[PP_ONCE_MAX];
-static size_t g_once_count = 0;
+typedef struct { char *paths[PP_ONCE_MAX]; size_t count; } once_registry_t;
 
-static void once_reset(void) {
-    for (size_t i = 0; i < g_once_count; i++) { free(g_once_paths[i]); g_once_paths[i] = NULL; }
-    g_once_count = 0;
+static void once_reset(once_registry_t *registry) {
+    for (size_t i=0;i<registry->count;i++) free(registry->paths[i]);
+    registry->count=0;
 }
-/* Returns true if `path` is already in the once set. */
-static bool once_has(const char *path) {
+static bool once_has(const once_registry_t *registry,const char *path) {
     if (!path) return false;
-    for (size_t i = 0; i < g_once_count; i++)
-        if (g_once_paths[i] && strcmp(g_once_paths[i], path) == 0) return true;
+    for (size_t i=0;i<registry->count;i++)
+        if (asm_paths_same_file(registry->paths[i],path)) return true;
     return false;
 }
-/* Adds `path` to the once set (duplicates the string). */
-static void once_add(const char *path) {
-    if (!path || once_has(path)) return;
-    if (g_once_count >= PP_ONCE_MAX) return;
-    g_once_paths[g_once_count++] = strdup(path);
+static bool once_add(once_registry_t *registry,const char *path) {
+    if (!path || once_has(registry,path)) return true;
+    if (registry->count>=PP_ONCE_MAX) return false;
+    char *copy=strdup(path); if (!copy) return false;
+    registry->paths[registry->count++]=copy; return true;
 }
 /* ---------- end pragma-once registry ------------------------------------ */
 
@@ -47,7 +44,7 @@ struct sbuf_t {
     bool failed;
 };
 
-#define PP_MAX_BYTES (16u * 1024u * 1024u)
+#define PP_MAX_BYTES CAED_MAX_SOURCE_BYTES
 #define PP_MAX_EXPANSIONS 262144u
 
 
@@ -84,6 +81,7 @@ void defs_init(defs_t* d) {
     memset(d, 0, sizeof(*d));
     d->cap = 128;
     d->tab = (def_entry_t*)calloc(d->cap, sizeof(def_entry_t));
+    if (!d->tab) d->cap=0;
 }
 
 /* Free all keys, values, and the slot array. */
@@ -105,7 +103,7 @@ static bool defs_grow(defs_t* d) {
     size_t oldcap = d->cap;
     def_entry_t* old = d->tab;
 
-    size_t newcap = oldcap * 2;
+    size_t newcap = oldcap ? oldcap * 2 : 128;
     def_entry_t* nt = (def_entry_t*)calloc(newcap, sizeof(def_entry_t));
     if (!nt) return false;
 
@@ -142,7 +140,7 @@ static bool defs_grow(defs_t* d) {
  * ret: false on OOM */
 bool defs_set(defs_t* d, const char* key, const char* val) {
     if (!d || !key || !*key) return false;
-    if (d->count * 10 >= d->cap * 7) {
+    if (!d->tab || d->count * 10 >= d->cap * 7) {
         if (!defs_grow(d)) return false;
     }
 
@@ -155,18 +153,18 @@ bool defs_set(defs_t* d, const char* key, const char* val) {
         if (d->tab[idx].key_len == k.len &&
             sv_ieq(k, d->tab[idx].key)) {
             // overwrite
-            free(d->tab[idx].val);
-            d->tab[idx].val = xstrdup_n(val, strlen(val));
-            return d->tab[idx].val != NULL;
+            char *copy=xstrdup_n(val,strlen(val));
+            if (!copy) return false;
+            free(d->tab[idx].val); d->tab[idx].val=copy;
+            return true;
         }
         idx = (idx + 1) & mask;
     }
 
-    d->tab[idx].used = true;
-    d->tab[idx].key = xstrdup_n(key, k.len);
-    d->tab[idx].key_len = k.len;
-    d->tab[idx].val = xstrdup_n(val, strlen(val));
-    if (!d->tab[idx].key || !d->tab[idx].val) return false;
+    char *key_copy=xstrdup_n(key,k.len), *val_copy=xstrdup_n(val,strlen(val));
+    if (!key_copy || !val_copy) { free(key_copy); free(val_copy); return false; }
+    d->tab[idx].used=true; d->tab[idx].key=key_copy;
+    d->tab[idx].key_len=k.len; d->tab[idx].val=val_copy;
     d->count++;
     return true;
 }
@@ -178,7 +176,7 @@ bool defs_set(defs_t* d, const char* key, const char* val) {
  * Handles open-addressing by rehashing the subsequent cluster.
  * ret: true if the key was present and removed */
 bool defs_del(defs_t* d, sv_t key) {
-    if (!d || !key.p || key.len == 0) return false;
+    if (!d || !d->tab || !key.p || key.len == 0) return false;
     size_t mask = d->cap - 1;
     size_t idx = hash_sv(key) & mask;
 
@@ -323,6 +321,9 @@ static bool parse_include_path(const char* line, size_t line_len, size_t* out_pa
         return false;
     }
     size_t p1 = i;
+    ++i;
+    while (i<line_len && pp_is_ws(line[i])) ++i;
+    if (p1==p0 || (i<line_len && line[i]!=';')) return false;
     if (out_path_off) *out_path_off = p0;
     if (out_path_len) *out_path_len = p1 - p0;
     if (out_col) *out_col = (unsigned)(p0 + 1);
@@ -353,6 +354,8 @@ static bool parse_path_arg_relaxed(const char* line, size_t line_len, size_t* ou
     while (i < line_len && line[i] != '"') { i++; col++; }
     if (i >= line_len) return false;
     size_t len = i - start;
+    ++i; while (i<line_len && pp_is_ws(line[i])) ++i;
+    if (i<line_len && line[i]!=';') return false;
     if (out_path_off) *out_path_off = start;
     if (out_path_len) *out_path_len = len;
     if (out_col) *out_col = (unsigned)(startq + 1); // 1-based column of first char inside quotes
@@ -364,25 +367,13 @@ static bool parse_path_arg_relaxed(const char* line, size_t line_len, size_t* ou
   // token ends at whitespace or comment ';'
   while (i < line_len && !pp_is_ws(line[i]) && line[i] != ';') i++;
   size_t len = (i > start) ? (i - start) : 0;
-  if (len == 0) return false;
+  while (i<line_len && pp_is_ws(line[i])) ++i;
+  if (len == 0 || (i<line_len && line[i]!=';')) return false;
   if (out_path_off) *out_path_off = start;
   if (out_path_len) *out_path_len = len;
   if (out_col) *out_col = col;
   return true;
 }
-
-// forward decl
-/* Recursively expand .include directives in in_text.
- * Results are appended to out.  depth limits nesting to prevent cycles.
- * in:  file           — path of the file being processed (for diagnostics)
- *      in_text        — source text (already with comments stripped)
- *      expand_includes — if false, .include lines are blanked but not followed
- *      stack/stack_depth — paths currently being included (cycle detection) */
-static bool pp_expand_includes_rec(const char* file, const char* in_text, sbuf_t* out, diags_t* diags, unsigned depth,
-                                  bool expand_includes,
-                                  const char** include_paths, size_t include_path_count,
-                                  const char* root_dir, char** includeroot_dir,
-                                  const char** include_stack, size_t include_stack_len);
 
 /* Append a file-boundary marker line to out.
  * The marker uses the internal PP_FILE_MARK byte so it can be
@@ -497,26 +488,6 @@ static bool has_dir_sep(const char* p) {
 
 // Compare two paths with a minimal normalization suitable for include-loop
 // detection. We intentionally avoid filesystem canonicalization here.
-static const char* path_skip_dot_slash(const char* p) {
-    if (!p) return p;
-    while (p[0] == '.' && (p[1] == '/' || p[1] == '\\')) p += 2;
-    return p;
-}
-
-/* Return true if paths a and b refer to the same file.
- * Accepts both exact matches and basename-only matches to handle
- * mixed relative/absolute paths in the include stack. */
-static bool path_eq_loose(const char* a, const char* b) {
-    if (a == b) return true;
-    if (!a || !b) return false;
-    if (strcmp(a, b) == 0) return true;
-    a = path_skip_dot_slash(a);
-    b = path_skip_dot_slash(b);
-    return strcmp(a, b) == 0;
-}
-
-/* Allocate a heap copy of the directory portion of path (up to and
- * including the last separator), or "." if no separator is found. */
 static char* path_dirname_dup(const char* file) {
     if (!file || !file[0]) return strdup(".");
     const char* s1 = strrchr(file, '/');
@@ -533,333 +504,6 @@ static char* path_dirname_dup(const char* file) {
 }
 
 #define PP_MAX_INCLUDE_DEPTH 32  /* must match stack2[] array size */
-
-/* Recursive include-expansion implementation.
- * Processes each line of in_text: include directives are followed (up to depth 64),
- * other lines are passed through.  File-boundary and line-number markers are
- * inserted so later passes can produce correct diagnostics.
- * in:  depth            — current nesting depth (aborts at 64)
- *      root_dir         — directory of the root source file
- *      includeroot_dir  — set by .includeroot, used as fallback search dir
- *      include_stack    — paths of files currently being processed (cycle detection) */
-static bool pp_expand_includes_rec(const char* file, const char* in_text, sbuf_t* out, diags_t* diags, unsigned depth,
-                                  bool expand_includes,
-                                  const char** include_paths, size_t include_path_count,
-                                  const char* root_dir, char** includeroot_dir,
-                                  const char** include_stack, size_t include_stack_len) {
-    if (!file) file = "<input>";
-    if (!in_text || !out) return false;
-    if (depth >= PP_MAX_INCLUDE_DEPTH) {
-        diag_addf(diags, DIAG_ERROR, file, 1, 1, 1, "include nesting too deep");
-        return false;
-    }
-
-    // Note: recursive include loops are checked when resolving an include path.
-
-    const char* p = in_text;
-    unsigned line_no = 1;
-    while (*p) {
-        if (out->failed) return false;
-        const char* ls = p;
-        const char* le = ls;
-        while (*le && *le != '\n') le++;
-        size_t len = (size_t)(le - ls);
-
-        // Preserve existing file markers if present
-        if (len > 0 && (unsigned char)ls[0] == PP_FILE_MARK) {
-            sbuf_puts_n(out, ls, len);
-            sbuf_putc(out, '\n');
-            p = (*le == '\n') ? le + 1 : le;
-            line_no++;
-            continue;
-        }
-
-        // Find first token (could include leading '.')
-        size_t i = 0;
-        while (i < len && (ls[i] == ' ' || ls[i] == '\t')) i++;
-        size_t t0 = i;
-        while (i < len && is_ident_ch((unsigned char)ls[i])) i++;
-        size_t t1 = i;
-        sv_t tok;
-        tok.p = ls + t0;
-        tok.len = (size_t)(t1 - t0);
-
-        bool is_inc = (tok.len != 0) && (tok_ieq_cstr(tok, ".include") || tok_ieq_cstr(tok, "#include"));
-        bool is_root = (tok.len != 0) && (tok_ieq_cstr(tok, ".includeroot") || tok_ieq_cstr(tok, "#includeroot"));
-
-        /* .pragma once / #pragma once — mark this file so subsequent includes skip it. */
-        if (tok.len != 0 && (tok_ieq_cstr(tok, ".pragma") || tok_ieq_cstr(tok, "#pragma"))) {
-            size_t j = t1;
-            while (j < len && (ls[j] == ' ' || ls[j] == '\t')) j++;
-            size_t k = j;
-            while (k < len && is_ident_ch((unsigned char)ls[k])) k++;
-            sv_t arg; arg.p = ls + j; arg.len = k - j;
-            if (tok_ieq_cstr(arg, "once")) {
-                /* Normalise the current file path so comparisons are reliable. */
-                char *norm = path_simplify_dup(file);
-                once_add(norm ? norm : file);
-                free(norm);
-            }
-            /* Either way, blank the .pragma line (no output) and continue. */
-            sbuf_putc(out, '\n');
-            p = (*le == '\n') ? le + 1 : le;
-            line_no++;
-            continue;
-        }
-
-        // Disallow missing-prefix directives (users must write .include/#include or .includeroot/#includeroot)
-        if ((tok.len != 0) && tok_ieq_cstr(tok, "include")) {
-            diag_addf(diags, DIAG_ERROR, file, line_no, (unsigned)(t0 + 1), (unsigned)tok.len,
-                      "unknown directive 'include' (did you mean .include?)");
-            return false;
-        }
-        if ((tok.len != 0) && tok_ieq_cstr(tok, "includeroot")) {
-            diag_addf(diags, DIAG_ERROR, file, line_no, (unsigned)(t0 + 1), (unsigned)tok.len,
-                      "unknown directive 'includeroot' (did you mean .includeroot?)");
-            return false;
-        }
-
-        if (is_root) {
-            if (depth != 0) {
-                diag_addf(diags, DIAG_ERROR, file, line_no, (unsigned)(t0 + 1), (unsigned)tok.len,
-                          ".includeroot is only allowed in the root file");
-                return false;
-            }
-
-            // parse includeroot path (quoted or bare)
-            size_t po = 0, pl = 0;
-            unsigned col = (unsigned)(t0 + 1);
-            if (!parse_path_arg_relaxed(ls + t1, len - t1, &po, &pl, &col)) {
-                /* For missing/invalid args, underline the directive token itself. */
-                diag_addf(diags, DIAG_ERROR, file, line_no, (unsigned)(t0 + 1), (unsigned)tok.len,
-                          "includeroot requires a path");
-                return false;
-            }
-            char* raw = xstrdup_n((ls + t1) + po, pl);
-            if (!raw) return false;
-
-            // Resolve relative paths against the root file's directory.
-            char* resolved = NULL;
-            if (path_is_abs(raw)) {
-                resolved = xstrdup_n(raw, strlen(raw));
-            } else {
-                resolved = path_join_dir_rel(root_dir, raw);
-            }
-            free(raw);
-            if (!resolved) return false;
-
-            if (*includeroot_dir) free(*includeroot_dir);
-            *includeroot_dir = resolved;
-
-            // Preserve line numbers: emit a blank line for the directive.
-            sbuf_putc(out, '\n');
-            p = (*le == '\n') ? le + 1 : le;
-            line_no++;
-            continue;
-        }
-
-        if (!is_inc) {
-            // normal line
-            sbuf_puts_n(out, ls, len);
-            sbuf_putc(out, '\n');
-            p = (*le == '\n') ? le + 1 : le;
-            line_no++;
-            continue;
-        }
-
-        // For editor-time semantic analysis, we want line numbers to match the
-        // original buffer. Disabling include expansion keeps the line count
-        // stable by treating include directives as blank lines.
-        if (!expand_includes) {
-            sbuf_putc(out, '\n');
-            p = (*le == '\n') ? le + 1 : le;
-            line_no++;
-            continue;
-        }
-
-        // parse include path
-        size_t po = 0, pl = 0;
-        unsigned col = 1;
-        if (!parse_include_path(ls, len, &po, &pl, &col)) {
-            diag_addf(diags, DIAG_ERROR, file, line_no, col, 1, "include requires a quoted path");
-            return false;
-        }
-
-        char* rel = xstrdup_n(ls + po, pl);
-        if (!rel) {
-            diag_addf(diags, DIAG_ERROR, file, line_no, col, 1, "out of memory");
-            return false;
-        }
-
-        // 1) resolve relative to includeroot if specified and the include has no explicit path
-        //    (eg. "foo.asm"), otherwise resolve relative to the including file.
-        char* inc_path = NULL;
-        bool tried_root = false;
-        if (includeroot_dir && *includeroot_dir && !has_dir_sep(rel) && !path_is_abs(rel)) {
-            inc_path = path_join_dir_rel(*includeroot_dir, rel);
-            tried_root = (inc_path != NULL);
-        }
-        if (!inc_path) {
-            inc_path = path_join_dir_file(file, rel);
-        }
-        if (!inc_path) {
-            diag_addf(diags, DIAG_ERROR, file, line_no, col, 1, "out of memory");
-            free(rel);
-            return false;
-        }
-        // Normalize the resolved include path for stable comparisons (e.g. collapse "/./").
-        {
-            char* simp = path_simplify_dup(inc_path);
-            if (simp) {
-                free(inc_path);
-                inc_path = simp;
-            }
-        }
-
-        // Guard against accidental recursive include loops (A includes B includes A).
-        // Note: we compare the resolved include path strings as used by source_load.
-        if (include_stack && include_stack_len) {
-            for (size_t si = 0; si < include_stack_len; ++si) {
-                const char* s = include_stack[si];
-                if (s && path_eq_loose(s, inc_path)) {
-                    // Highlight the full include directive (not just the quoted filename).
-                    // The include site is what the user needs to fix.
-                    // Mark the whole directive line as the error span.
-                    // (diag len==0 only highlights a single character in the GTK editor)
-                    diag_addf(diags, DIAG_ERROR, file, line_no, 1, (unsigned)len,
-                              "recursive include detected: '%s'", rel);
-                    free(rel);
-                    free(inc_path);
-                    return false;
-                }
-            }
-        }
-
-        /* pragma-once: if the file has already been included and is marked
-         * .pragma once, silently skip it (emit a blank line to preserve the
-         * line count of the including file). */
-        if (once_has(inc_path)) {
-            sbuf_putc(out, '\n');
-            free(rel);
-            free(inc_path);
-            p = (*le == '\n') ? le + 1 : le;
-            line_no++;
-            continue;
-        }
-
-        source_t inc;
-        bool loaded = source_load(inc_path, &inc);
-
-        // If we tried includeroot first and it didn't exist, fall back to including-file relative.
-        if (!loaded && tried_root) {
-            char* alt2 = path_join_dir_file(file, rel);
-            if (alt2) {
-                if (source_load(alt2, &inc)) {
-                    loaded = true;
-                    free(inc_path);
-                    // Normalize fallback include path too.
-                    {
-                        char* simp2 = path_simplify_dup(alt2);
-                        if (simp2) {
-                            free(alt2);
-                            alt2 = simp2;
-                        }
-                    }
-                    inc_path = alt2;
-                } else {
-                    free(alt2);
-                }
-            }
-        }
-
-        // 2) if not found, try -I include paths
-        if (!loaded && include_paths && include_path_count) {
-            for (size_t pi = 0; pi < include_path_count && !loaded; ++pi) {
-                char* alt = path_join_dir_rel(include_paths[pi], rel);
-                if (!alt) continue;
-                // Normalize search-path candidate too (keeps stack comparisons consistent).
-                {
-                    char* simp3 = path_simplify_dup(alt);
-                    if (simp3) {
-                        free(alt);
-                        alt = simp3;
-                    }
-                }
-                if (source_load(alt, &inc)) {
-                    loaded = true;
-                    free(inc_path);
-                    inc_path = alt;
-                    break;
-                }
-                free(alt);
-            }
-        }
-
-        if (!loaded) {
-            // Highlight the full include directive (not just the quoted filename).
-            // Mark the whole directive line as the error span.
-            diag_addf(diags, DIAG_ERROR, file, line_no, 1, (unsigned)len,
-                      "cannot read include file '%s'", rel);
-            free(rel);
-            free(inc_path);
-            return false;
-        }
-
-        // Keep rel until after recursive expansion so we can emit a helpful
-        // diagnostic at the include site if the include fails while expanding.
-        source_strip_comments_preserve_layout(&inc);
-
-        // Emit the include line itself (so listing can show it), then switch file context.
-        sbuf_puts_n(out, ls, len);
-        sbuf_putc(out, '\n');
-
-        pp_emit_file_mark(out, inc_path);
-
-        const char* stack2[PP_MAX_INCLUDE_DEPTH + 1];
-        size_t stack2_len = 0;
-        if (include_stack && include_stack_len) {
-            stack2_len = include_stack_len;
-            if (stack2_len >= PP_MAX_INCLUDE_DEPTH) {
-                diag_addf(diags, DIAG_ERROR, file, line_no, col, (unsigned)pl,
-                          "include nesting too deep");
-                source_free(&inc);
-                free(inc_path);
-                return false;
-            }
-            memcpy(stack2, include_stack, stack2_len * sizeof(stack2[0]));
-        }
-        stack2[stack2_len++] = inc_path;
-
-        bool ok = pp_expand_includes_rec(inc_path, inc.text, out, diags, depth + 1, expand_includes,
-                                         include_paths, include_path_count,
-                                         root_dir, includeroot_dir,
-                                         stack2, stack2_len);
-        source_free(&inc);
-        if (!ok) {
-            // Surface the failure at the include site too (editor UX).
-            // Highlight the full include directive (not just the quoted filename).
-            // Mark the whole directive line as the error span.
-            diag_addf(diags, DIAG_ERROR, file, line_no, 1, (unsigned)len,
-                      "include failed while expanding '%s'", rel);
-            free(rel);
-            free(inc_path);
-            return false;
-        }
-        // Restore parent file context and reset line counter to the line
-        // after the .include directive, so the assembler attributes any
-        // subsequent errors to the correct lines in the parent file.
-        pp_emit_file_mark(out, file);
-        pp_emit_line_mark(out, line_no + 1);
-
-        free(inc_path);
-        free(rel);
-
-        p = (*le == '\n') ? le + 1 : le;
-        line_no++;
-    }
-    return true;
-}
-
 
 // --- macros (simple text macros) ---
 typedef struct {
@@ -952,11 +596,13 @@ static bool macros_put(macros_t* m, const char* name, char** arg_names, size_t a
         idx = (idx + 1) & mask;
     }
     macro_entry_t* e = &m->tab[idx];
+    char *name_copy=strdup(name), *body_copy=strdup(body);
+    if (!name_copy||!body_copy) { free(name_copy); free(body_copy); return false; }
     e->used = true;
-    e->name = xstrdup_n(name, strlen(name));
+    e->name = name_copy;
     e->arg_names = arg_names;
     e->arg_count = arg_count;
-    e->body = xstrdup_n(body, strlen(body));
+    e->body = body_copy;
     e->def_line = def_line;
     e->def_col = def_col;
     if (!e->name || !e->body) return false;
@@ -1045,55 +691,136 @@ static bool parse_ident_sv(const char* p, const char* line_start, sv_t* out_iden
 }
 
 static char** split_commas_trim(const char* p, size_t len, size_t* out_count) {
-    // Split by commas, ignoring commas inside double-quoted strings
-    size_t cap = 8, n = 0;
-    char** arr = (char**)calloc(cap, sizeof(char*));
+    size_t cap=8,n=0,start=0;
+    char **arr=calloc(cap,sizeof(*arr)); char quote=0;
+    int depth=0;
+    *out_count=0;
     if (!arr) return NULL;
-    bool in_str = false;
-    size_t start = 0;
-    for (size_t i = 0; i <= len; ++i) {
-        char c = (i == len) ? ',' : p[i];
-        if (i < len && c == '"') in_str = !in_str;
-        if (!in_str && (i == len || c == ',')) {
-            size_t a = start;
-            size_t b = i;
-            while (a < b && (p[a] == ' ' || p[a] == '\t' || p[a] == '\r')) a++;
-            while (b > a && (p[b-1] == ' ' || p[b-1] == '\t' || p[b-1] == '\r')) b--;
-            size_t seg_len = (b > a) ? (b - a) : 0;
-            if (seg_len) {
-                if (n == cap) {
-                    cap *= 2;
-                    char** na = (char**)realloc(arr, cap * sizeof(char*));
-                    if (!na) { 
-                        for (size_t k = 0; k < n; ++k) free(arr[k]);
-                        free(arr);
-                        return NULL;
-                    }
-                    arr = na;
-                }
-                arr[n++] = xstrdup_n(p + a, seg_len);
+    for (size_t i=0;i<=len;i++) {
+        char c=i==len?',':p[i];
+        if (i<len) {
+            if (quote) {
+                if (c=='\\' && i+1<len) ++i;
+                else if (c==quote) quote=0;
+                continue;
             }
-            start = i + 1;
+            if (c=='"' || c=='\'') { quote=c; continue; }
+            if (c=='(' || c=='[') ++depth;
+            else if (c==')' || c==']') { if (!depth) goto bad; --depth; }
+        }
+        if (i==len && (quote || depth)) goto bad;
+        if (c==',' && !depth) {
+            sv_t arg=sv_trim((sv_t){p+start,i-start});
+            if (!arg.len) goto bad;
+            if (n==cap) {
+                cap*=2;
+                char **next=realloc(arr,cap*sizeof(*next));
+                if (!next) goto bad;
+                arr=next;
+            }
+            arr[n]=xstrdup_n(arg.p,arg.len);
+            if (!arr[n]) goto bad;
+            ++n; start=i+1;
         }
     }
-    *out_count = n;
+    *out_count=n;
     return arr;
+bad:
+    for (size_t i=0;i<n;i++) free(arr[i]);
+    free(arr);
+    return NULL;
+}
+
+/* Conditional/repeat expressions are evaluated after textual replacement.
+ * Track only edited ranges (not every byte), so diagnostics can be mapped
+ * back through each transformation to the original source token. On a
+ * mapping allocation/size limit, fall back to the original expression span
+ * rather than emitting misleading transformed coordinates. */
+typedef struct { size_t in_at, in_len, out_at, out_len; } pp_edit_t;
+typedef struct { pp_edit_t *edits; size_t count, cap; bool unavailable; } pp_map_t;
+#define PP_MAX_MAP_EDITS 65536u
+
+static void pp_map_add(pp_map_t *m, size_t in_at, size_t in_len,
+                       size_t out_at, size_t out_len) {
+    if (!m || m->unavailable) return;
+    if (m->count==m->cap) {
+        size_t cap=m->cap?m->cap*2:16;
+        if (cap>PP_MAX_MAP_EDITS) { m->unavailable=true; return; }
+        pp_edit_t *edits=realloc(m->edits,cap*sizeof(*edits));
+        if (!edits) { m->unavailable=true; return; }
+        m->edits=edits; m->cap=cap;
+    }
+    m->edits[m->count++]=(pp_edit_t){in_at,in_len,out_at,out_len};
+}
+
+/* An endpoint inside an expansion maps to the whole original token:
+ * start to its beginning; exclusive end to its end. Between edits the
+ * displacement is constant. Empty replacements map to the adjacent text. */
+static size_t pp_map_endpoint(const pp_map_t *m, size_t pos, bool is_end) {
+    size_t in_after=0,out_after=0;
+    for (size_t i=0;i<m->count;i++) {
+        const pp_edit_t *e=&m->edits[i];
+        if (pos<e->out_at || (is_end && pos==e->out_at))
+            return in_after+(pos-out_after);
+        if (pos<e->out_at+e->out_len ||
+            (is_end && e->out_len && pos==e->out_at+e->out_len))
+            return e->in_at+(is_end?e->in_len:0);
+        in_after=e->in_at+e->in_len;
+        out_after=e->out_at+e->out_len;
+    }
+    return in_after+(pos-out_after);
+}
+
+static void pp_remap_diags(diags_t *diags, size_t first, unsigned base_col,
+                           size_t original_len, size_t expanded_len,
+                           const pp_map_t *maps, size_t map_count) {
+    if (!diags) return;
+    bool exact=true;
+    for(size_t j=0;j<map_count;j++) if(maps[j].unavailable) exact=false;
+    for(size_t i=first;i<diags->count;i++) {
+        diag_t *d=&diags->items[i];
+        size_t a=d->col?d->col-1:0;
+        if(a>expanded_len) a=expanded_len;
+        size_t len=d->len;
+        if(len>expanded_len-a) len=expanded_len-a;
+        size_t b=a+len;
+        if(exact) {
+            for(size_t j=map_count;j>0;j--) {
+                /* For an EOF/missing-token position, keep the zero-width
+                 * location, avoiding inversion at adjacent edit boundaries. */
+                bool empty=a==b;
+                a=pp_map_endpoint(&maps[j-1],a,false);
+                b=empty?a:pp_map_endpoint(&maps[j-1],b,true);
+            }
+        } else { a=0; b=original_len; }
+        if(a>original_len) a=original_len;
+        if(b>original_len) b=original_len;
+        d->col=base_col+(unsigned)a;
+        d->len=b>a?(unsigned)(b-a):1;
+    }
 }
 
 /* Replace $NAME occurrences in line[0..line_len) with their .def values.
  * $NAME is only substituted outside double-quoted strings.
  * Unrecognised $names are passed through unchanged.
  * out: *out — output buffer receiving the substituted text */
-static bool substitute_defs_into(sbuf_t* out, const char* line, size_t line_len, const defs_t* defs) {
-    bool in_str = false;
+static bool substitute_defs_mapped(sbuf_t* out, const char* line, size_t line_len, const defs_t* defs, pp_map_t *map) {
+    char quote=0;
     for (size_t i = 0; i < line_len; ++i) {
         char c = line[i];
-        if (c == '"') {
-            in_str = !in_str;
-            if (!sbuf_putc(out, c)) return false;
+        if (quote) {
+            if (!sbuf_putc(out,c)) return false;
+            if (c=='\\' && i+1<line_len) {
+                if (!sbuf_putc(out,line[++i])) return false;
+            } else if (c==quote) quote=0;
             continue;
         }
-        if (!in_str && c == '$') {
+        if (c=='"' || c=='\'') {
+            quote=c;
+            if (!sbuf_putc(out,c)) return false;
+            continue;
+        }
+        if (c == '$') {
             size_t j = i + 1;
             if (j < line_len && is_ident_start(line[j]) && line[j] != '.') {
                 size_t k = j + 1;
@@ -1101,6 +828,7 @@ static bool substitute_defs_into(sbuf_t* out, const char* line, size_t line_len,
                 sv_t key = { line + j, k - j };
                 const char* v = defs_get(defs, key);
                 if (v) {
+                    pp_map_add(map,i,k-i,out->len,strlen(v));
                     if (!sbuf_puts(out, v)) return false;
                     i = k - 1;
                     continue;
@@ -1110,6 +838,10 @@ static bool substitute_defs_into(sbuf_t* out, const char* line, size_t line_len,
         if (!sbuf_putc(out, c)) return false;
     }
     return true;
+}
+
+static bool substitute_defs_into(sbuf_t* out, const char* line, size_t line_len, const defs_t* defs) {
+    return substitute_defs_mapped(out,line,line_len,defs,NULL);
 }
 
 /* Substitute macro argument placeholders in a single macro body line.
@@ -1133,8 +865,10 @@ static bool substitute_macro_line(sbuf_t* out, const char* line, size_t line_len
             continue;
         }
         if (in_str) {
-            if (c == str_ch) in_str = false;
             if (!sbuf_putc(out, c)) return false;
+            if (c=='\\' && i+1<line_len) {
+                if (!sbuf_putc(out,line[++i])) return false;
+            } else if (c == str_ch) in_str = false;
             continue;
         }
         /* Stop at comment */
@@ -1149,9 +883,8 @@ static bool substitute_macro_line(sbuf_t* out, const char* line, size_t line_len
                 /* positional \1..\9 */
                 if (n >= '1' && n <= '9') {
                     size_t idx = (size_t)(n - '1');
-                    if (idx < val_count && arg_vals[idx]) {
-                        if (!sbuf_puts(out, arg_vals[idx])) return false;
-                    }
+                    if (idx >= val_count || !arg_vals[idx]) return false;
+                    if (!sbuf_puts(out, arg_vals[idx])) return false;
                     i += 1;
                     continue;
                 }
@@ -1298,13 +1031,6 @@ char* preproc_run(const char* file, const char* in_text, diags_t* diags, defs_t*
  * --------------------------------------------------------------------------- */
 
 
-static bool process_line_expand(sbuf_t* out, const char* file, unsigned line_no,
-                                const char* line, size_t line_len,
-                                const defs_t* defs, const macros_t* macros,
-                                diags_t* diags,
-                                unsigned depth,
-                                bool from_macro);
-
 // Conditional assembly
 typedef struct {
     bool parent_active;
@@ -1327,7 +1053,7 @@ static const char* skip_ws_n(const char* p, const char* end) {
  * in:  s    — expression text
  *      defs — current define table
  * out: *out — rewritten expression */
-static bool pp_replace_defined_calls(sbuf_t* out, sv_t s, const defs_t* defs) {
+static bool pp_replace_defined_calls(sbuf_t* out, sv_t s, const defs_t* defs, pp_map_t *map) {
     const char* p = s.p;
     const char* end = s.p + s.len;
     while (p < end) {
@@ -1349,6 +1075,7 @@ static bool pp_replace_defined_calls(sbuf_t* out, sv_t s, const defs_t* defs) {
                         q = skip_ws_n(q, end);
                         if (q < end && *q == ')') {
                             bool def = defs_get(defs, name) != NULL;
+                            pp_map_add(map,(size_t)(p-s.p),(size_t)(q+1-p),out->len,1);
                             if (!sbuf_putc(out, def ? '1' : '0')) return false;
                             p = q + 1;
                             continue;
@@ -1370,16 +1097,17 @@ static bool pp_replace_defined_calls(sbuf_t* out, sv_t s, const defs_t* defs) {
  * values so that  .if VERSION == 3  works without a $ prefix.
  * Identifiers that are not in the define table are left unchanged.
  * out: *out — rewritten expression */
-static bool pp_replace_bare_defs_in_expr(sbuf_t* out, sv_t s, const defs_t* defs) {
+static bool pp_replace_bare_defs_in_expr(sbuf_t* out, sv_t s, const defs_t* defs, pp_map_t *map) {
     if (!out) return false;
     const char* p = s.p;
     const char* end = s.p + s.len;
     while (p < end) {
         // Preserve string literals verbatim.
-        if (*p == '"') {
+        if (*p == '"' || *p == '\'') {
+            char quote=*p;
             const char* q = p + 1;
             while (q < end) {
-                if (*q == '"') { q++; break; }
+                if (*q == quote) { q++; break; }
                 if (*q == '\\' && (q + 1) < end) { q += 2; continue; }
                 q++;
             }
@@ -1400,6 +1128,18 @@ static bool pp_replace_bare_defs_in_expr(sbuf_t* out, sv_t s, const defs_t* defs
             }
         }
 
+        /* Do not substitute part of a numeric literal (including CPU names
+         * such as 65c02). '$' hex literals use the branch above. */
+        const char *prev=p;
+        while (prev>s.p && pp_is_ws(prev[-1])) --prev;
+        bool prefix_hex=*p=='&' && p+1<end && isxdigit((unsigned char)p[1]) &&
+                         (prev==s.p || strchr("([,+-*/%&|^~!<>=:",prev[-1]));
+        if (isdigit((unsigned char)*p) || prefix_hex) {
+            const char *q=p+1;
+            while (q<end && (isalnum((unsigned char)*q)||*q=='_')) ++q;
+            if (!sbuf_puts_n(out,p,(size_t)(q-p))) return false;
+            p=q; continue;
+        }
         // Replace bare identifiers with #def values if present.
         if (is_ident_start((unsigned char)*p) && *p != '.') {
             const char* q = p + 1;
@@ -1407,7 +1147,8 @@ static bool pp_replace_bare_defs_in_expr(sbuf_t* out, sv_t s, const defs_t* defs
             sv_t name = { p, (size_t)(q - p) };
             const char* v = defs_get(defs, name);
             if (v) {
-                if (!sbuf_puts(out, v)) return false;
+                pp_map_add(map,(size_t)(p-s.p),(size_t)(q-p),out->len,strlen(v)+2);
+                if (!sbuf_putc(out,'(') || !sbuf_puts(out,v) || !sbuf_putc(out,')')) return false;
             } else {
                 if (!sbuf_puts_n(out, p, (size_t)(q - p))) return false;
             }
@@ -1472,14 +1213,18 @@ static void pp_blank_line(sbuf_t* out, size_t line_len, bool has_nl) {
 }
 
 /* Warn if a .if/.elif expression uses bare '=' instead of '==' */
-static void pp_warn_bare_assign(const char* file, unsigned line_no,
+static void pp_warn_bare_assign(const char* file, unsigned line_no, unsigned base_col,
                                 const char* expr_s, size_t expr_len,
                                 diags_t* diags) {
-    bool in_str = false;
+    char quote = 0;
     for (size_t i = 0; i < expr_len; i++) {
         char c = expr_s[i];
-        if (c == '"') { in_str = !in_str; continue; }
-        if (in_str) continue;
+        if (quote) {
+            if (c == '\\' && i+1<expr_len) i++;
+            else if (c == quote) quote=0;
+            continue;
+        }
+        if (c == '"' || c == '\'') { quote=c; continue; }
         if (c == '=') {
             /* Check it is not part of ==, !=, <=, >= */
             char prev = (i > 0) ? expr_s[i - 1] : 0;
@@ -1489,229 +1234,439 @@ static void pp_warn_bare_assign(const char* file, unsigned line_no,
                 continue; /* !=, <=, >=, == trailing */
             /* bare single = found */
             diag_addf(diags, DIAG_WARNING, file, line_no,
-                      (unsigned)i + 1, 1,
+                      base_col + (unsigned)i, 1,
                       "use '==' for comparison in .if expression; '=' treated as '=='");
             return; /* one warning is enough */
         }
     }
 }
 
-/* Evaluate a .if/.elif expression to a boolean.
- * Pipeline: $name substitution -> defined() expansion -> bare-ident lookup
- *           -> numeric expression evaluation via expr_eval.
- * in:  expr_s, expr_len — expression text slice
- *      defs             — current define table
- * out: *out_true        — result
- * ret: false on evaluation error (diagnostic emitted) */
+/* Evaluate an expression after preprocessor substitutions, remapping
+ * diagnostics through the replacements before releasing their buffers. */
+static bool pp_eval_mapped_expr(const char *file, unsigned line_no,
+                                unsigned base_col, const char *expr_s,
+                                size_t expr_len, const defs_t *defs,
+                                bool expand_defined, bool *unresolved,
+                                expr_val_t *v, diags_t *diags) {
+    sbuf_t tmp={0}, tmp2={0}, tmp3={0};
+    pp_map_t maps[3]={{0}};
+    bool ok=substitute_defs_mapped(&tmp,expr_s,expr_len,defs,&maps[0]);
+    sv_t sub={tmp.p?tmp.p:"",tmp.len};
+    if (ok && expand_defined) {
+        ok=pp_replace_defined_calls(&tmp2,sub,defs,&maps[1]);
+        sub=(sv_t){tmp2.p?tmp2.p:"",tmp2.len};
+    }
+    if (ok) ok=pp_replace_bare_defs_in_expr(&tmp3,sub,defs,&maps[2]);
+    if (ok) {
+        symtab_t st; symtab_init(&st);
+        size_t first=diags?diags->count:0;
+        ok=expr_eval(file,line_no,1,(sv_t){tmp3.p?tmp3.p:"",tmp3.len},
+                     &st,NULL,0,0,false,unresolved,v,diags,NULL,NULL);
+        pp_remap_diags(diags,first,base_col,expr_len,tmp3.len,maps,3);
+        symtab_free(&st);
+    } else {
+        diag_addf(diags,DIAG_ERROR,file,line_no,base_col,1,
+                  "preprocessor expression expansion limit or allocation failure");
+    }
+    free(tmp.p); free(tmp2.p); free(tmp3.p);
+    for(size_t i=0;i<3;i++) free(maps[i].edits);
+    return ok;
+}
+
+/* Evaluate a .if/.elif expression to a boolean. */
 static bool pp_eval_if_expr(const char* file, unsigned line_no,
-                            const char* expr_s, size_t expr_len,
-                            const defs_t* defs,
-                            bool* out_true,
-                            diags_t* diags) {
+                            unsigned base_col, const char* expr_s, size_t expr_len,
+                            const defs_t* defs, bool* out_true, diags_t* diags) {
     if (!out_true) return false;
-
-    // #if/#elif expressions support boolean operators (&&, ||, !) and
-    // comparisons (==, !=, <=, >=) via the expression evaluator.
-    // Apply $name substitution first (skipping strings) so #if can reference #def.
-    sbuf_t tmp = {0};
-    if (!substitute_defs_into(&tmp, expr_s, expr_len, defs)) {
-        free(tmp.p);
-        diag_addf(diags, DIAG_ERROR, file, line_no, 1, 1, "out of memory");
-        return false;
-    }
-    // After $name substitution, also handle defined(NAME) -> 1/0.
-    sbuf_t tmp2 = {0};
-    sv_t sub = { tmp.p ? tmp.p : "", tmp.len };
-    if (!pp_replace_defined_calls(&tmp2, sub, defs)) {
-        free(tmp2.p);
-        free(tmp.p);
-        diag_addf(diags, DIAG_ERROR, file, line_no, 1, 1, "out of memory");
-        return false;
-    }
-
-    // Also allow bare identifiers to refer to #def names in #if/#elif.
-    sbuf_t tmp3 = {0};
-    sv_t sub2 = { tmp2.p ? tmp2.p : "", tmp2.len };
-    if (!pp_replace_bare_defs_in_expr(&tmp3, sub2, defs)) {
-        free(tmp3.p);
-        free(tmp2.p);
-        free(tmp.p);
-        diag_addf(diags, DIAG_ERROR, file, line_no, 1, 1, "out of memory");
-        return false;
-    }
-
-    sv_t src = { tmp3.p ? tmp3.p : "", tmp3.len };
-    symtab_t st; symtab_init(&st);
-    bool unresolved = false;
-    expr_val_t v = {0};
-    // In preprocessor conditionals we require the expression to be fully
-    // resolvable after #def / defined() expansion.
-    bool ok = expr_eval(file, line_no, 1, src, &st, NULL, 0, 0, false, &unresolved, &v, diags, NULL, NULL);
-    symtab_free(&st);
-    free(tmp3.p);
-    free(tmp2.p);
-    free(tmp.p);
-    if (!ok) {
+    bool unresolved=false;
+    expr_val_t v={0};
+    bool ok=pp_eval_mapped_expr(file,line_no,base_col,expr_s,expr_len,defs,
+                                true,&unresolved,&v,diags);
+    if (!ok) { expr_val_free(&v); return false; }
+    if (unresolved || v.kind!=EXPR_VAL_NUM) {
+        diag_addf(diags,DIAG_ERROR,file,line_no,base_col,
+                  (unsigned)expr_len,
+                  unresolved?"#if expression contains undefined identifiers (use #def or defined(NAME))":
+                             "#if expression must be numeric");
         expr_val_free(&v);
         return false;
     }
-    if (unresolved) {
-        expr_val_free(&v);
-        diag_addf(diags, DIAG_ERROR, file, line_no, 1, 1, "#if expression contains undefined identifiers (use #def or defined(NAME))");
-        return false;
-    }
-    if (v.kind != EXPR_VAL_NUM) {
-        expr_val_free(&v);
-        diag_addf(diags, DIAG_ERROR, file, line_no, 1, 1, "#if expression must be numeric");
-        return false;
-    }
-    *out_true = (v.num != 0);
+    *out_true=v.num!=0;
     expr_val_free(&v);
     return true;
 }
 
-/* Run the full preprocessor pipeline on in_text.
- *
- * Stages (in order):
- *   1. .include expansion (recursive, cycle-detected)
- *   2. .macro / .endmacro definition and invocation expansion
- *   3. .def/#def definitions and $name substitution
- *   4. .if/.ifdef/.ifndef/.elif/.else/.endif conditional assembly
- *   5. .cpu directive handling (writes defs["cpu"])
- *   6. .assert/.error/.warning emission
- *
- * in:  file             — root source file path (for diagnostics and include resolution)
- *      in_text          — NUL-terminated source (comments already stripped)
- *      expand_includes  — if false, .include lines are blanked not followed
- *      include_paths    — optional extra search directories for includes
- * out: *out_defs        — define table after preprocessing (caller must defs_free)
- *      *io_hex_prefix   — may be updated by .hexprefix directives
- * ret: newly allocated NUL-terminated preprocessed text, or empty string on error.
- *      Caller must free. */
-static char* preproc_run_impl(const char* file, const char* in_text, diags_t* diags, defs_t* out_defs,
-                     char* io_hex_prefix, bool hex_prefix_cli, char bin_prefix,
-                     bool expand_includes,
-                     const char** include_paths, size_t include_path_count, unsigned pass) {
-    if (pass >= 8) {
-        diag_addf(diags, DIAG_ERROR, file, 1, 1, 1, "preprocessor pass limit exceeded");
-        return xstrdup_n("", 0);
-    }
-    // First, expand .include/include directives (recursively) so later stages
-    // (macros, #def, $name substitution) see a single logical stream.
-    once_reset();
-    sbuf_t inc = {0};
-    char* root_dir = path_dirname_dup(file);
-    char* includeroot_dir = NULL;
+/* Source-order preprocessing. Includes, macro calls and repeat bodies share
+ * definitions but each must have balanced conditional/block structure. */
+typedef struct {
+    sbuf_t out;
+    once_registry_t once;
+    macros_t macros;
+    defs_t *defs;
+    diags_t *diags;
+    const char **paths;
+    size_t path_count, work_bytes;
+    const char *stack[PP_MAX_INCLUDE_DEPTH];
+    size_t stack_len;
+    char *root_dir, *includeroot;
+    bool expand_includes, cpu_seen, saw_nontrivial_before_cpu, cpu_effective_set;
+    unsigned cpu_effective_line;
+} pp_ctx_t;
 
-    const char* stack0[64];
-    char* root_norm = NULL;
-    if (file) {
-        root_norm = path_simplify_dup(file);
-    }
-    stack0[0] = root_norm ? root_norm : (file ? file : "<input>");
-    const char* root_for_expand = root_norm ? root_norm : file;
-    if (!pp_expand_includes_rec(root_for_expand, in_text, &inc, diags, 0, expand_includes,
-                                include_paths, include_path_count,
-                                root_dir, &includeroot_dir,
-                                stack0, 1) || inc.failed) {
-        if (inc.failed) diag_addf(diags, DIAG_ERROR, file, 1, 1, 1, "preprocessor output limit or allocation failure");
-        free(root_norm);
-        free(root_dir);
-        free(includeroot_dir);
-        free(inc.p);
-        return xstrdup_n("", 0);
-    }
-    free(root_norm);
-    free(root_dir);
-    free(includeroot_dir);
+static bool pp_process(pp_ctx_t *ctx, const char *file, const char *text,
+                       unsigned first_line, unsigned depth, bool macro_lines);
 
-    sbuf_t out = {0};
-    macros_t macros; macros_init(&macros);
+static bool pp_include(pp_ctx_t *ctx, const char *file, unsigned line_no,
+                       const char *ls, size_t len, unsigned depth) {
+    diags_t *diags=ctx->diags;
+    char **includeroot_dir=&ctx->includeroot;
+    const char **include_paths=ctx->paths, **include_stack=ctx->stack;
+    size_t include_path_count=ctx->path_count, include_stack_len=ctx->stack_len;
+        // parse include path
+        size_t po = 0, pl = 0;
+        unsigned col = 1;
+        if (!parse_include_path(ls, len, &po, &pl, &col)) {
+            diag_addf(diags, DIAG_ERROR, file, line_no, col, 1, "include requires a quoted path");
+            return false;
+        }
 
+        char* rel = xstrdup_n(ls + po, pl);
+        if (!rel) {
+            diag_addf(diags, DIAG_ERROR, file, line_no, col, 1, "out of memory");
+            return false;
+        }
+
+        // 1) resolve relative to includeroot if specified and the include has no explicit path
+        //    (eg. "foo.asm"), otherwise resolve relative to the including file.
+        char* inc_path = NULL;
+        bool tried_root = false;
+        if (includeroot_dir && *includeroot_dir && !has_dir_sep(rel) && !path_is_abs(rel)) {
+            inc_path = path_join_dir_rel(*includeroot_dir, rel);
+            tried_root = (inc_path != NULL);
+        }
+        if (!inc_path) {
+            inc_path = path_join_dir_file(file, rel);
+        }
+        if (!inc_path) {
+            diag_addf(diags, DIAG_ERROR, file, line_no, col, 1, "out of memory");
+            free(rel);
+            return false;
+        }
+        // Normalize the resolved include path for stable comparisons (e.g. collapse "/./").
+        {
+            char* simp = path_simplify_dup(inc_path);
+            if (simp) {
+                free(inc_path);
+                inc_path = simp;
+            }
+        }
+
+        /* pragma-once: if the file has already been included and is marked
+         * .pragma once, silently skip it (emit a blank line to preserve the
+         * line count of the including file). */
+        if (once_has(&ctx->once,inc_path)) {
+            
+            free(rel);
+            free(inc_path);
+            return true;
+        }
+
+        source_t inc;
+        bool loaded = source_load(inc_path, &inc);
+
+        // If we tried includeroot first and it didn't exist, fall back to including-file relative.
+        if (!loaded && tried_root) {
+            char* alt2 = path_join_dir_file(file, rel);
+            if (alt2) {
+                if (source_load(alt2, &inc)) {
+                    loaded = true;
+                    free(inc_path);
+                    // Normalize fallback include path too.
+                    {
+                        char* simp2 = path_simplify_dup(alt2);
+                        if (simp2) {
+                            free(alt2);
+                            alt2 = simp2;
+                        }
+                    }
+                    inc_path = alt2;
+                } else {
+                    free(alt2);
+                }
+            }
+        }
+
+        // 2) if not found, try -I include paths
+        if (!loaded && include_paths && include_path_count) {
+            for (size_t pi = 0; pi < include_path_count && !loaded; ++pi) {
+                char* alt = path_join_dir_rel(include_paths[pi], rel);
+                if (!alt) continue;
+                // Normalize search-path candidate too (keeps stack comparisons consistent).
+                {
+                    char* simp3 = path_simplify_dup(alt);
+                    if (simp3) {
+                        free(alt);
+                        alt = simp3;
+                    }
+                }
+                if (source_load(alt, &inc)) {
+                    loaded = true;
+                    free(inc_path);
+                    inc_path = alt;
+                    break;
+                }
+                free(alt);
+            }
+        }
+
+        if (!loaded) {
+            // Highlight the full include directive (not just the quoted filename).
+            // Mark the whole directive line as the error span.
+            diag_addf(diags, DIAG_ERROR, file, line_no, 1, (unsigned)len,
+                      "cannot read include file '%s'", rel);
+            free(rel);
+            free(inc_path);
+            return false;
+        }
+
+        /* Validate the actual resolved file, including -I and root fallbacks. */
+        if (once_has(&ctx->once,inc_path)) {
+            source_free(&inc); free(rel); free(inc_path);
+            
+            return true;
+        }
+        for (size_t si=0; si<include_stack_len; ++si) {
+            if (asm_paths_same_file(include_stack[si],inc_path)) {
+                diag_addf(diags,DIAG_ERROR,file,line_no,1,(unsigned)len,
+                          "recursive include detected: '%s'",rel);
+                source_free(&inc); free(rel); free(inc_path);
+                return false;
+            }
+        }
+
+
+    if (ctx->stack_len >= PP_MAX_INCLUDE_DEPTH ||
+        strpbrk(inc_path, "\r\n\x1d\x1e\x1f")) {
+        diag_addf(diags,DIAG_ERROR,file,line_no,1,1,"include nesting too deep or invalid path");
+        source_free(&inc); free(rel); free(inc_path); return false;
+    }
+    source_strip_comments_preserve_layout(&inc);
+    pp_emit_file_mark(&ctx->out,inc_path);
+    ctx->stack[ctx->stack_len++]=inc_path;
+    bool ok=pp_process(ctx,inc_path,inc.text,1,depth+1,false);
+    --ctx->stack_len;
+    pp_emit_file_mark(&ctx->out,file);
+    pp_emit_line_mark(&ctx->out,line_no+1);
+    source_free(&inc); free(rel); free(inc_path);
+    return ok;
+}
+
+/* Identify block delimiters without interpreting body contents. */
+static int pp_block(const char *p, size_t len, const char **rest) {
+    const char *q=skip_ws(p), *e=q;
+    while (e<p+len && is_ident_char(*e)) ++e;
+    sv_t tok={q,(size_t)(e-q)};
+    if (e<p+len && *e==':') ++e;
+    if (rest) *rest=skip_ws(e);
+    if (sv_ieq(tok,".macro")||sv_ieq(tok,"macro")) return 1;
+    if (sv_ieq(tok,".repeat")||sv_ieq(tok,"repeat")) return 2;
+    if (sv_ieq(tok,".endm")||sv_ieq(tok,"endm")||sv_ieq(tok,".endmacro")||sv_ieq(tok,"endmacro")) return -1;
+    if (sv_ieq(tok,".endrepeat")||sv_ieq(tok,"endrepeat")) return -2;
+    return 0;
+}
+
+static bool pp_macro_call(pp_ctx_t *ctx, const char *file, unsigned line,
+                          const char *source, size_t line_len, sv_t macro_tok,
+                          size_t prefix_n, const macro_entry_t *me, unsigned depth) {
+    const char *line_text=source;
+    diags_t *diags=ctx->diags;
+    // Parse actual args after macro name.
+    const char* rest = macro_tok.p + macro_tok.len;
+    // allow whitespace between name and args
+    rest = skip_ws(rest);
+    size_t val_count = 0;
+    char** vals = NULL;
+    if (rest < line_text + line_len) {
+        vals = split_commas_trim(rest, (size_t)((line_text + line_len) - rest), &val_count);
+        if (!vals) {
+            diag_addf(diags,DIAG_ERROR,file,line,1,1,"invalid macro argument list");
+            return false;
+        }
+    }
+
+    size_t expected=me->arg_count;
+    if (!expected) {
+        char quote=0;
+        for (const char *p=me->body; *p; p++) {
+            if (quote) {
+                if (*p=='\\' && p[1]) ++p;
+                else if (*p==quote) quote=0;
+            } else if (*p=='"' || *p=='\'') quote=*p;
+            else if (*p==';') { while (p[1] && p[1]!='\n') ++p; }
+            else if (*p=='\\' && p[1]>='1' && p[1]<='9') {
+                size_t index=(size_t)(p[1]-'0');
+                if (index>expected) expected=index;
+                ++p;
+            }
+        }
+    }
+    if (val_count != expected) {
+        unsigned col = (unsigned)(macro_tok.p - line_text) + 1;
+        diag_addf(diags, DIAG_ERROR, file, line, col, (unsigned)macro_tok.len,
+                  "macro '%.*s' expects %zu argument(s) but got %zu",
+                  (int)macro_tok.len, macro_tok.p, expected, val_count);
+        free_split(vals,val_count);
+        return false;
+    }
+
+
+    sbuf_t body={0};
+    if (prefix_n) {
+        sv_t label=sv_trim((sv_t){source,prefix_n});
+        if (label.len) {
+            sbuf_puts_n(&body,label.p,label.len);
+            if (label.p[label.len-1]!=':') sbuf_putc(&body,':');
+            sbuf_putc(&body,'\n');
+        }
+    }
+    for (const char *bp=me->body; *bp;) {
+        const char *be=strchr(bp,'\n');
+        size_t n=be?(size_t)(be-bp):strlen(bp);
+        if (!substitute_macro_line(&body,bp,n,me->arg_names,me->arg_count,vals,val_count))
+            body.failed=true;
+        sbuf_putc(&body,'\n');
+        bp+=n+(be!=NULL);
+    }
+    free_split(vals,val_count);
+    bool ok=!body.failed && pp_process(ctx,file,body.p?body.p:"",line,depth+1,true);
+    if (body.failed) {
+        diag_addf(diags,DIAG_ERROR,file,line,1,1,"invalid macro placeholder or expansion limit");
+        ctx->out.failed=true;
+    }
+    free(body.p);
+    return ok;
+}
+
+#define out (ctx->out)
+#define macros (ctx->macros)
+static bool pp_process(pp_ctx_t *ctx, const char *file, const char *text,
+                       unsigned first_line, unsigned depth, bool macro_lines) {
+    diags_t *diags=ctx->diags;
+    defs_t *out_defs=ctx->defs;
     pp_if_t ifstk[64];
-    size_t ifsp = 0;
-    bool active = true;
-
-    unsigned line = 1;
-    const char* p = inc.p ? inc.p : "";
-
-    // .cpu policy tracking:
-    //   - must appear before any non-blank/non-comment/non-.def content
-    //   - value must be one of: 6502, 65c02 (case-insensitive)
-    bool cpu_seen = false;
-    bool saw_nontrivial_before_cpu = false;
-
-    bool cpu_effective_set = false;
-    unsigned cpu_effective_line = 0;
-
-    // Set the default CPU to 65c02 so that `cpu` is always defined even
-    // when no .cpu directive appears in the source.  A .cpu directive later
-    // in the file will overwrite this via defs_set.
-    if (!defs_get(out_defs, sv_from_cstr("cpu")))
-        defs_set(out_defs, "cpu", "65c02");
-
+    size_t ifsp=0;
+    bool active=true;
+    unsigned line=first_line;
+    const char *p=text;
+    if (depth>32) {
+        diag_addf(diags,DIAG_ERROR,file,line,1,1,"preprocessor nesting too deep (possible recursion)");
+        return false;
+    }
     while (*p) {
-        if (out.failed) goto expansion_failed;
-        // file marker lines pass through unchanged
-        if ((unsigned char)*p == PP_FILE_MARK) {
-            const char* line_end = strchr(p, '\n');
-            size_t line_len = line_end ? (size_t)(line_end - p) : strlen(p);
-            sbuf_puts_n(&out, p, line_len);
-            if (line_end) sbuf_putc(&out, '\n');
-            p = line_end ? line_end + 1 : p + line_len;
-            line++;
+        if (out.failed || ++out.expansions>PP_MAX_EXPANSIONS) goto expansion_failed;
+        const char *line_start=p, *line_end=strchr(p,'\n');
+        size_t line_len=line_end?(size_t)(line_end-p):strlen(p);
+        if (line_len+1 > (size_t)PP_MAX_BYTES*4-ctx->work_bytes) goto expansion_failed;
+        ctx->work_bytes+=line_len+1;
+        const char *q=skip_ws(p);
+        unsigned source_line=macro_lines?first_line:line;
+        pp_emit_line_mark(&out,source_line);
+        if (macro_lines) line=first_line;
+        sv_t hkw={0};
+        const char *hrest=NULL;
+        unsigned hcol=1;
+        bool is_dot=false;
+        if (!pp_parse_hash_kw(p,line_len,&hkw,&hrest,&hcol))
+            is_dot=pp_parse_dot_kw(p,line_len,&hkw,&hrest,&hcol);
+        if (!ctx->cpu_seen && active && q<p+line_len && *q!=';' && *q!='.' && *q!='#')
+            ctx->saw_nontrivial_before_cpu=true;
+
+        /* Capture compound blocks before looking at their internal conditions. */
+        const char *block_rest=NULL;
+        int kind=pp_block(p,line_len,&block_rest);
+        if (kind>0) {
+            const char *body_start=line_end?line_end+1:p+line_len;
+            const char *b=body_start, *body_end=NULL, *after=NULL;
+            int nesting[32]; size_t n=1, skipped=1;
+            nesting[0]=kind;
+            while (*b) {
+                const char *e=strchr(b,'\n');
+                size_t bl=e?(size_t)(e-b):strlen(b);
+                if (++out.expansions>PP_MAX_EXPANSIONS || bl+1>(size_t)PP_MAX_BYTES*4-ctx->work_bytes) goto expansion_failed;
+                ctx->work_bytes+=bl+1;
+                int k=pp_block(b,bl,NULL);
+                if (k>0) {
+                    if (n>=32) {
+                        diag_addf(diags,DIAG_ERROR,file,line,1,1,"macro/repeat nesting too deep");
+                        return false;
+                    }
+                    nesting[n++]=k;
+                } else if (k<0) {
+                    if (nesting[n-1]!=-k) {
+                        diag_addf(diags,DIAG_ERROR,file,macro_lines?line:line+(unsigned)skipped,1,1,"mismatched macro/repeat end");
+                        return false;
+                    }
+                    if (!--n) {
+                        body_end=b; after=b+bl+(e!=NULL); ++skipped; break;
+                    }
+                }
+                b+=bl+(e!=NULL); ++skipped;
+            }
+            if (!body_end) {
+                diag_addf(diags,DIAG_ERROR,file,line,1,1,kind==1?"unterminated macro (missing endm/.endmacro)":"unterminated .repeat (missing .endrepeat)");
+                return false;
+            }
+            if (active && kind==1) {
+                sv_t name={0}; unsigned col=1;
+                if (!parse_ident_sv(block_rest,p,&name,&col)) {
+                    diag_addf(diags,DIAG_ERROR,file,line,1,1,"missing macro name"); return false;
+                }
+                const char *rest=skip_ws(name.p+name.len);
+                size_t argc=0; char **args=NULL;
+                if (rest<p+line_len) {
+                    args=split_commas_trim(rest,(size_t)(p+line_len-rest),&argc);
+                    if (!args) { diag_addf(diags,DIAG_ERROR,file,line,col,1,"invalid macro parameter list"); return false; }
+                }
+                bool valid=!macros_get(&macros,name);
+                for (size_t i=0;i<argc;i++) {
+                    if (!is_ident_start(args[i][0])||args[i][0]=='.') valid=false;
+                    for (const char *a=args[i]+1;*a;a++) if (!is_ident_char(*a)) valid=false;
+                    for (size_t j=0;j<i;j++) if (sv_ieq(sv_from_cstr(args[i]),args[j])) valid=false;
+                }
+                if (!valid) {
+                    diag_addf(diags,DIAG_ERROR,file,line,col,1,"macro redefined or invalid or duplicate macro parameter");
+                    free_split(args,argc); return false;
+                }
+                char *name_c=xstrdup_n(name.p,name.len), *body=xstrdup_n(body_start,(size_t)(body_end-body_start));
+                if (!name_c||!body) { free(name_c); free(body); free_split(args,argc); goto expansion_failed; }
+                bool stored=macros_put(&macros,name_c,args,argc,body,line,col);
+                free(name_c); free(body);
+                if (!stored) { free_split(args,argc); goto expansion_failed; }
+            } else if (active && kind==2) {
+                expr_val_t v={0}; bool unr=false;
+                unsigned expr_col=(unsigned)(block_rest-p)+1;
+                size_t expr_len=(size_t)(p+line_len-block_rest);
+                bool ok=pp_eval_mapped_expr(file,line,expr_col,block_rest,expr_len,
+                                            out_defs,false,&unr,&v,diags);
+                long long count=v.num;
+                ok=ok && v.kind==EXPR_VAL_NUM && count>=0 && count<=65536;
+                expr_val_free(&v);
+                if (!ok) { diag_addf(diags,DIAG_ERROR,file,line,expr_col,(unsigned)expr_len,".repeat count must be a non-negative integer (0..65536)"); return false; }
+                char *body=xstrdup_n(body_start,(size_t)(body_end-body_start));
+                if (!body) goto expansion_failed;
+                for (long long i=0;i<count && *body;i++) {
+                    if (!pp_process(ctx,file,body,macro_lines?line:line+1,depth+1,macro_lines)) {
+                        free(body); return false;
+                    }
+                }
+                free(body);
+            }
+            p=after; line+=(unsigned)skipped;
             continue;
         }
-        // line-number reset markers pass through unchanged (do not count as source lines)
-        if ((unsigned char)*p == PP_LINE_MARK) {
-            const char* line_end = strchr(p, '\n');
-            size_t line_len = line_end ? (size_t)(line_end - p) : strlen(p);
-            sbuf_puts_n(&out, p, line_len);
-            if (line_end) sbuf_putc(&out, '\n');
-            p = line_end ? line_end + 1 : p + line_len;
-            /* no line++ — the marker is not a source line */
-            continue;
+        if (kind<0 && active) {
+            diag_addf(diags,DIAG_ERROR,file,line,1,1,"unexpected macro/repeat end"); return false;
         }
-        const char* line_start = p;
-        const char* line_end = strchr(p, '\n');
-        size_t line_len = line_end ? (size_t)(line_end - p) : strlen(p);
-
-        const char* q = skip_ws(p);
-
-        // Track whether something other than blank/comment/.def appears before the first .cpu.
-        // This enforces the "top of file" .cpu placement policy.
-        if (!cpu_seen) {
-            const char* endp = line_start + line_len;
-            const char* t = q;
-            // blank
-            if (t >= endp) {
-                /* ignore */
-            } else if (*t == ';') {
-                /* comment-only */
-            } else if (*t == '.' || *t == '#') {
-                /* allow any directive before .cpu (e.g. .if/.else/.endif, .def, #if, .org, etc.) */
-            } else {
-                saw_nontrivial_before_cpu = true;
-            }
-        }
-
-        // ----------------------------
-        // Conditional assembly:
-        //   #if/#ifdef/#ifndef/#elif/#else/#endif/#endifdef
-        //   .if/.ifdef/.ifndef/.elif/.elseif/.else/.endif/.endifdef
-        // and assertions:
-        //   #assert / .assert
-        // ----------------------------
-        sv_t hkw = {0};
-        const char* hrest = NULL;
-        unsigned hcol = 1;
-        bool is_dot = false;
-        if (!pp_parse_hash_kw(p, line_len, &hkw, &hrest, &hcol)) {
-            if (pp_parse_dot_kw(p, line_len, &hkw, &hrest, &hcol)) {
-                is_dot = true;
-            }
-        }
-
         if (hkw.len) {
             // Normalize keyword comparisons case-insensitively via sv_ieq.
             if (sv_ieq(hkw, "cpu")) {
@@ -1719,8 +1674,8 @@ static char* preproc_run_impl(const char* file, const char* in_text, diags_t* di
                 // Sets a predefined symbol "cpu" for conditional assembly:
                 //   .if cpu == 6502
                 //   .if cpu == 6503   ; (65C02)
-                cpu_seen = true;
-                if (saw_nontrivial_before_cpu) {
+                if (active) ctx->cpu_seen = true;
+                if (active && ctx->saw_nontrivial_before_cpu) {
 	                    /* hkw is "cpu" (len=3) but we want to underline ".cpu" (len=4). */
 	                    diag_addf(diags, DIAG_ERROR, file, line, hcol, (unsigned)hkw.len + 1,
                               ".cpu must appear before first instruction");
@@ -1733,49 +1688,52 @@ static char* preproc_run_impl(const char* file, const char* in_text, diags_t* di
                     const char* n0 = r;
                     while (*r && *r != ';' && *r != '\r' && *r != '\n' && *r != ' ' && *r != '\t') r++;
                     sv_t name = { n0, (size_t)(r - n0) };
+                    while (r<line_start+line_len && is_ws(*r)) ++r;
+                    if (r<line_start+line_len && *r!=';')
+                        diag_addf(diags,DIAG_ERROR,file,line,hcol,1,"unexpected text after .cpu");
                     if (!name.len) {
 	                        diag_addf(diags, DIAG_ERROR, file, line, hcol, (unsigned)hkw.len + 1,
                                   ".cpu requires an argument (e.g. 6502 or 65c02)");
                     } else if (sv_ieq(name, "6502")) {
-                        if (cpu_effective_set) {
+                        if (ctx->cpu_effective_set) {
                             diag_addf(diags, DIAG_ERROR, file, line, hcol, (unsigned)hkw.len + 1,
-                                      "Multiple .cpu directives (already set at line %u)", cpu_effective_line);
+                                      "Multiple .cpu directives (already set at line %u)", ctx->cpu_effective_line);
                         } else {
-                            defs_set(out_defs, "cpu", "6502");
-                            cpu_effective_set = true;
-                            cpu_effective_line = line;
+                            if (!defs_set(out_defs, "cpu", "6502")) goto expansion_failed;
+                            ctx->cpu_effective_set = true;
+                            ctx->cpu_effective_line = line;
                         }
                     } else if (sv_ieq(name, "65c02")) {
                         // Keep the define as "65c02" so tooltips and other UI show the expected value.
                         // Expression evaluation still works because parse_int_literal() recognizes 65c02.
-                        if (cpu_effective_set) {
+                        if (ctx->cpu_effective_set) {
                             diag_addf(diags, DIAG_ERROR, file, line, hcol, (unsigned)hkw.len + 1,
-                                      "Multiple .cpu directives (already set at line %u)", cpu_effective_line);
+                                      "Multiple .cpu directives (already set at line %u)", ctx->cpu_effective_line);
                         } else {
-                            defs_set(out_defs, "cpu", "65c02");
-                            cpu_effective_set = true;
-                            cpu_effective_line = line;
+                            if (!defs_set(out_defs, "cpu", "65c02")) goto expansion_failed;
+                            ctx->cpu_effective_set = true;
+                            ctx->cpu_effective_line = line;
                         }
                     } else if (sv_ieq(name, "6502u") || sv_ieq(name, "6502U")) {
                         // 6502 with undocumented/illegal opcodes enabled
-                        if (cpu_effective_set) {
+                        if (ctx->cpu_effective_set) {
                             diag_addf(diags, DIAG_ERROR, file, line, hcol, (unsigned)hkw.len + 1,
-                                      "Multiple .cpu directives (already set at line %u)", cpu_effective_line);
+                                      "Multiple .cpu directives (already set at line %u)", ctx->cpu_effective_line);
                         } else {
-                            defs_set(out_defs, "cpu", "6502u");
-                            cpu_effective_set = true;
-                            cpu_effective_line = line;
+                            if (!defs_set(out_defs, "cpu", "6502u")) goto expansion_failed;
+                            ctx->cpu_effective_set = true;
+                            ctx->cpu_effective_line = line;
                         }
                     } else if (sv_ieq(name, "65816") || sv_ieq(name, "65c816") ||
                                sv_ieq(name, "65816s") || sv_ieq(name, "w65c816")) {
                         // 65816 / 65C816
-                        if (cpu_effective_set) {
+                        if (ctx->cpu_effective_set) {
                             diag_addf(diags, DIAG_ERROR, file, line, hcol, (unsigned)hkw.len + 1,
-                                      "Multiple .cpu directives (already set at line %u)", cpu_effective_line);
+                                      "Multiple .cpu directives (already set at line %u)", ctx->cpu_effective_line);
                         } else {
-                            defs_set(out_defs, "cpu", "65816");
-                            cpu_effective_set = true;
-                            cpu_effective_line = line;
+                            if (!defs_set(out_defs, "cpu", "65816")) goto expansion_failed;
+                            ctx->cpu_effective_set = true;
+                            ctx->cpu_effective_line = line;
                         }
                     } else {
                         diag_addf(diags, DIAG_ERROR, file, line, hcol, (unsigned)hkw.len + 1,
@@ -1784,7 +1742,7 @@ static char* preproc_run_impl(const char* file, const char* in_text, diags_t* di
                     }
                 }
 
-                pp_blank_line(&out, line_len, line_end != NULL);
+                pp_blank_line(&out, line_len, true);
                 p = line_end ? line_end + 1 : p + line_len;
                 line++;
                 continue;
@@ -1811,8 +1769,8 @@ static char* preproc_run_impl(const char* file, const char* in_text, diags_t* di
                     } else {
                         // #if <expr>
                         bool vtrue = false;
-                        pp_warn_bare_assign(file, line, hrest, (size_t)((line_start + line_len) - hrest), diags);
-                        if (!pp_eval_if_expr(file, line, hrest, (size_t)((line_start + line_len) - hrest), out_defs, &vtrue, diags)) {
+                        pp_warn_bare_assign(file, line, (unsigned)(hrest-line_start)+1, hrest, (size_t)((line_start + line_len) - hrest), diags);
+                        if (!pp_eval_if_expr(file, line, (unsigned)(hrest-line_start)+1, hrest, (size_t)((line_start + line_len) - hrest), out_defs, &vtrue, diags)) {
                             vtrue = false;
                         }
                         take = vtrue;
@@ -1820,13 +1778,14 @@ static char* preproc_run_impl(const char* file, const char* in_text, diags_t* di
                 }
                 if (ifsp >= (sizeof(ifstk)/sizeof(ifstk[0]))) {
                     diag_addf(diags, DIAG_ERROR, file, line, 1, 1, "%sif nesting too deep", is_dot ? "." : "#");
+                    return false;
                 } else {
                     bool a = parent_active && take;
                     ifstk[ifsp++] = (pp_if_t){ parent_active, a, false, a };
                     active = parent_active && take;
                 }
 
-                pp_blank_line(&out, line_len, line_end != NULL);
+                pp_blank_line(&out, line_len, true);
                 p = line_end ? line_end + 1 : p + line_len;
                 line++;
                 continue;
@@ -1845,8 +1804,8 @@ static char* preproc_run_impl(const char* file, const char* in_text, diags_t* di
                         bool take = false;
                         if (t->parent_active && !t->taken) {
                             // elif shares the same condition rules as if
-                            pp_warn_bare_assign(file, line, hrest, (size_t)((line_start + line_len) - hrest), diags);
-                            if (!pp_eval_if_expr(file, line, hrest, (size_t)((line_start + line_len) - hrest), out_defs, &take, diags)) {
+                            pp_warn_bare_assign(file, line, (unsigned)(hrest-line_start)+1, hrest, (size_t)((line_start + line_len) - hrest), diags);
+                            if (!pp_eval_if_expr(file, line, (unsigned)(hrest-line_start)+1, hrest, (size_t)((line_start + line_len) - hrest), out_defs, &take, diags)) {
                                 take = false;
                             }
                         }
@@ -1855,7 +1814,7 @@ static char* preproc_run_impl(const char* file, const char* in_text, diags_t* di
                         active = t->active;
                     }
                 }
-                pp_blank_line(&out, line_len, line_end != NULL);
+                pp_blank_line(&out, line_len, true);
                 p = line_end ? line_end + 1 : p + line_len;
                 line++;
                 continue;
@@ -1877,7 +1836,7 @@ static char* preproc_run_impl(const char* file, const char* in_text, diags_t* di
                         active = t->active;
                     }
                 }
-                pp_blank_line(&out, line_len, line_end != NULL);
+                pp_blank_line(&out, line_len, true);
                 p = line_end ? line_end + 1 : p + line_len;
                 line++;
                 continue;
@@ -1892,698 +1851,123 @@ static char* preproc_run_impl(const char* file, const char* in_text, diags_t* di
                     (void)t;
                     active = (ifsp == 0) ? true : ifstk[ifsp - 1].active;
                 }
-                pp_blank_line(&out, line_len, line_end != NULL);
+                pp_blank_line(&out, line_len, true);
                 p = line_end ? line_end + 1 : p + line_len;
                 line++;
                 continue;
             }
 
-            // Unknown directive:
-            // For "#" prefixed directives, flag as an error (user likely meant a preprocessor directive).
-            // For "." directives, let the assembler handle them.
-            if (!is_dot &&
-                !tok_ieq_cstr(hkw, "define") && !tok_ieq_cstr(hkw, "undef") &&
-                !tok_ieq_cstr(hkw, "ifdef") && !tok_ieq_cstr(hkw, "ifndef") &&
-                !tok_ieq_cstr(hkw, "if") && !tok_ieq_cstr(hkw, "elif") &&
-                !tok_ieq_cstr(hkw, "else") && !tok_ieq_cstr(hkw, "endif") &&
-                !tok_ieq_cstr(hkw, "include") && !tok_ieq_cstr(hkw, "includeroot") &&
-                !tok_ieq_cstr(hkw, "error") && !tok_ieq_cstr(hkw, "warning")) {
-                diag_addf(diags, DIAG_ERROR, file, line, 1, (unsigned)(hkw.len + 1),
-                          "unknown preprocessor directive #%.*s", (int)hkw.len, hkw.p);
-                pp_blank_line(&out, line_len, line_end != NULL);
-                p = line_end ? line_end + 1 : p + line_len;
-                line++;
-                continue;
-            }
 
         }
-
-        if (!active) {
-            // In inactive blocks, preserve layout by blanking line.
-            pp_blank_line(&out, line_len, line_end != NULL);
-            p = line_end ? line_end + 1 : p + line_len;
-            line++;
-            continue;
+        if (!active) goto blank;
+        if (!hkw.len && (sv_ieq((sv_t){q,strcspn(q," \t\r\n")},"include") || sv_ieq((sv_t){q,strcspn(q," \t\r\n")},"includeroot"))) {
+            diag_addf(diags,DIAG_ERROR,file,line,1,1,"unknown directive (did you mean .include or .includeroot?)"); return false;
         }
-
-        // --- macro definition start? ---
-        bool is_macro_start = false;
-        bool is_macro_end = false;
-        bool kw_colon = false; // tolerate "macro: NAME" and "endm:" forms
-
-        // grab first token (could include leading '.')
-        const char* t0 = q;
-        while (*t0 == ' ' || *t0 == '\t' || *t0 == '\r') ++t0;
-        const char* t1 = t0;
-        while (t1 < p + line_len && is_ident_char(*t1)) ++t1;
-        sv_t first = { t0, (size_t)(t1 - t0) };
-
-        // Optional ":" immediately after keyword token (no whitespace).
-        // This makes the parser a bit more forgiving for users who accidentally write
-        // "macro: NAME" thinking it's a directive rather than a label.
-        if (t1 < p + line_len && *t1 == ':') kw_colon = true;
-
-        if (first.len) {
-            // Begin forms: .macro / MACRO / macro
-            if (sv_ieq(first, ".macro") || sv_ieq(first, "macro") || sv_ieq(first, "MACRO")) is_macro_start = true;
-            // Also accept "macro:" (with no whitespace before ':')
-            if (kw_colon && (sv_ieq(first, "macro") || sv_ieq(first, "MACRO"))) is_macro_start = true;
-
-            // End forms: .endmacro / ENDM / endm / .endm
-            if (sv_ieq(first, ".endmacro") || sv_ieq(first, "endm") || sv_ieq(first, "ENDM") || sv_ieq(first, ".endm")) is_macro_end = true;
-            // Also accept "endm:" (with no whitespace before ':')
-            if (kw_colon && (sv_ieq(first, "endm") || sv_ieq(first, "ENDM"))) is_macro_end = true;
-        }
-
-        if (is_macro_start) {
-            // parse macro name + optional arg names
-            sv_t mname = {0};
-            unsigned name_col = 1;
-            const char* after_kw = t1;
-            if (kw_colon) after_kw++; // consume ':' in "macro:" form
-            if (!parse_ident_sv(after_kw, line_start, &mname, &name_col)) {
-                diag_addf(diags, DIAG_ERROR, file, line, name_col, 1, "missing macro name");
-            } else {
-                // args after name
-                const char* after_name = after_kw;
-                after_name = skip_ws(after_name);
-                // consume name chars we already scanned: mname starts at skip_ws(t1)
-                after_name = mname.p + mname.len;
-                const char* rest = after_name;
-                rest = skip_ws(rest);
-                size_t arg_count = 0;
-                char** arg_names = NULL;
-                if (rest < p + line_len) {
-                    arg_names = split_commas_trim(rest, (size_t)((p + line_len) - rest), &arg_count);
-                } else {
-                    arg_count = 0;
-                    arg_names = NULL;
-                }
-
-                // collect body until end marker
-                sbuf_t body = {0};
-                // output blank line for the .macro line to preserve line count
-                for (size_t i = 0; i < line_len; ++i) sbuf_putc(&out, ' ');
-                if (line_end) sbuf_putc(&out, '\n');
-
-                // advance to next line
-                p = line_end ? line_end + 1 : p + line_len;
-                line++;
-
-                while (*p) {
-                    line_start = p;
-                    line_end = strchr(p, '\n');
-                    line_len = line_end ? (size_t)(line_end - p) : strlen(p);
-
-                    const char* qq = skip_ws(p);
-                    const char* a0 = qq;
-                    const char* a1 = a0;
-                    while (a1 < p + line_len && is_ident_char(*a1)) ++a1;
-                    sv_t tok = { a0, (size_t)(a1 - a0) };
-                    bool end_here = tok.len && (sv_ieq(tok, ".endmacro") || sv_ieq(tok, "endm") || sv_ieq(tok, "ENDM") || sv_ieq(tok, ".endm"));
-                    // tolerate "endm:" (no whitespace before ':')
-                    if (!end_here && tok.len && (sv_ieq(tok, "endm") || sv_ieq(tok, "ENDM")) && a1 < p + line_len && *a1 == ':') {
-                        end_here = true;
+        if (sv_ieq(hkw,"include") || sv_ieq(hkw,"includeroot") || sv_ieq(hkw,"pragma")) {
+            if (sv_ieq(hkw,"pragma")) {
+                sv_t arg=sv_trim((sv_t){hrest,(size_t)(p+line_len-hrest)});
+                if (sv_ieq(arg,"once")) {
+                    if (!once_has(&ctx->once,file) && ctx->once.count>=PP_ONCE_MAX) {
+                        diag_addf(diags,DIAG_ERROR,file,line,1,1,"pragma once file limit exceeded"); return false;
                     }
-                    if (end_here) {
-                        // blank out end line too
-                        for (size_t i = 0; i < line_len; ++i) sbuf_putc(&out, ' ');
-                        if (line_end) sbuf_putc(&out, '\n');
-                        // store macro
-                        char* name_c = xstrdup_n(mname.p, mname.len);
-                        // Redefinition check (case-insensitive)
-                        const macro_entry_t* prev = name_c ? macros_get(&macros, sv_from_cstr(name_c)) : NULL;
-                        if (prev) {
-                            diag_addf(diags, DIAG_ERROR, file, line - 1, name_col, (unsigned)mname.len,
-                                      "macro '%.*s' redefined (previous at line %u)",
-                                      (int)mname.len, mname.p, prev->def_line);
-                        }
-
-                        if (!name_c || !macros_put(&macros, name_c, arg_names, arg_count, body.p ? body.p : "", line - 1, name_col)) {
-                            diag_addf(diags, DIAG_ERROR, file, line, 1, 1, "out of memory storing macro");
-                            // free arg_names on failure
-                            free_split(arg_names, arg_count);
-                        }
-                        free(name_c);
-                        if (body.failed) out.failed = true;
-                        free(body.p);
-                        // consume end line and continue outer loop
-                        p = line_end ? line_end + 1 : p + line_len;
-                        line++;
-                        goto next_outer;
-                    } else {
-                        // append this line to macro body (with newline)
-                        sbuf_puts_n(&body, p, line_len);
-                        sbuf_putc(&body, '\n');
-                        // also blank it in output to preserve line count
-                        for (size_t i = 0; i < line_len; ++i) sbuf_putc(&out, ' ');
-                        if (line_end) sbuf_putc(&out, '\n');
-
-                        p = line_end ? line_end + 1 : p + line_len;
-                        line++;
-                    }
+                    if (!once_add(&ctx->once,file)) goto expansion_failed;
                 }
-                // if we get here, unterminated macro
-                diag_addf(diags, DIAG_ERROR, file, line - 1, 1, 1, "unterminated macro (missing endm/.endmacro)");
-                free(body.p);
-                if (arg_names) { for (size_t i = 0; i < arg_count; ++i) free(arg_names[i]); free(arg_names); }
-                break;
-            }
-            // blanked .macro line already, consume it
-            p = line_end ? line_end + 1 : p + line_len;
-            line++;
-            goto next_outer;
-        }
-
-        if (is_macro_end) {
-            diag_addf(diags, DIAG_ERROR, file, line, (unsigned)(t0 - line_start) + 1, (unsigned)first.len,
-                      "unexpected macro end");
-            // fall through and treat as normal line
-        }
-
-        // --- .repeat N / .endrepeat ---
-        // Collect body lines and emit them N times (preproc level unrolling).
-        // Syntax: .repeat <count>  ...body...  .endrepeat
-        bool is_repeat_start = sv_ieq(first, ".repeat") || sv_ieq(first, "repeat");
-        bool is_endrepeat    = sv_ieq(first, ".endrepeat") || sv_ieq(first, "endrepeat");
-
-        if (is_endrepeat) {
-            diag_addf(diags, DIAG_ERROR, file, line, (unsigned)(t0 - line_start) + 1, (unsigned)first.len,
-                      ".endrepeat without matching .repeat");
-            // blank and skip
-            for (size_t i = 0; i < line_len; ++i) sbuf_putc(&out, ' ');
-            if (line_end) sbuf_putc(&out, '\n');
-            p = line_end ? line_end + 1 : p + line_len;
-            line++;
-            goto next_outer;
-        }
-
-        if (is_repeat_start && active) {
-            // Parse the repeat count expression (may reference #def constants)
-            const char* rcount_s = t1;
-            while (*rcount_s == ' ' || *rcount_s == '\t') rcount_s++;
-            // strip trailing comment/whitespace for expression
-            const char* rcount_e = p + line_len;
-            while (rcount_e > rcount_s && (rcount_e[-1] == ' ' || rcount_e[-1] == '\t' || rcount_e[-1] == '\r')) rcount_e--;
-            // strip leading ; comment
-            const char* rc = rcount_s;
-            while (rc < rcount_e && *rc != ';') rc++;
-            rcount_e = rc;
-            bool count_ok = false;
-            long long rcount = 0;
-            if (rcount_e > rcount_s) {
-                bool vtrue = false;
-                // reuse pp_eval_if_expr to get numeric value
-                sbuf_t tmp_rc = {0};
-                if (substitute_defs_into(&tmp_rc, rcount_s, (size_t)(rcount_e - rcount_s), out_defs)) {
-                    sv_t src_rc = { tmp_rc.p ? tmp_rc.p : "", tmp_rc.len };
-                    symtab_t st_rc; symtab_init(&st_rc);
-                    bool unr_rc = false;
-                    expr_val_t v_rc = {0};
-                    if (expr_eval(file, line, 1, src_rc, &st_rc, NULL, 0, 0, false, &unr_rc, &v_rc, diags, NULL, NULL)) {
-                        if (v_rc.kind == EXPR_VAL_NUM && v_rc.num >= 0 && v_rc.num <= 65536) {
-                            rcount = (long long)v_rc.num;
-                            count_ok = true;
-                        } else {
-                            diag_addf(diags, DIAG_ERROR, file, line,
-                                      (unsigned)(rcount_s - line_start) + 1,
-                                      (unsigned)(rcount_e - rcount_s),
-                                      ".repeat count must be a non-negative integer (0..65536)");
-                        }
-                    }
-                    expr_val_free(&v_rc);
-                    symtab_free(&st_rc);
+            } else if (sv_ieq(hkw,"includeroot")) {
+                if (ctx->stack_len!=1 || depth!=0) {
+                    diag_addf(diags,DIAG_ERROR,file,line,1,1,".includeroot is only allowed in the root file"); return false;
                 }
-                free(tmp_rc.p);
-            } else {
-                diag_addf(diags, DIAG_ERROR, file, line,
-                          (unsigned)(t0 - line_start) + 1, (unsigned)first.len,
-                          ".repeat requires a count");
-            }
-
-            // blank the .repeat line
-            for (size_t i = 0; i < line_len; ++i) sbuf_putc(&out, ' ');
-            if (line_end) sbuf_putc(&out, '\n');
-            p = line_end ? line_end + 1 : p + line_len;
-            line++;
-
-            // Collect body lines until .endrepeat
-            sbuf_t rbody = {0};
-            size_t rbody_lines = 0;
-            bool found_end = false;
-            while (*p) {
-                const char* bl_start = p;
-                const char* bl_end = strchr(p, '\n');
-                size_t bl_len = bl_end ? (size_t)(bl_end - p) : strlen(p);
-
-                const char* qq2 = p;
-                while (*qq2 == ' ' || *qq2 == '\t') qq2++;
-                const char* a0 = qq2;
-                const char* a1 = a0;
-                while (a1 < p + bl_len && is_ident_char(*a1)) ++a1;
-                sv_t btok = { a0, (size_t)(a1 - a0) };
-                bool is_end = btok.len && (sv_ieq(btok, ".endrepeat") || sv_ieq(btok, "endrepeat"));
-
-                if (is_end) {
-                    // blank the .endrepeat line
-                    for (size_t i = 0; i < bl_len; ++i) sbuf_putc(&out, ' ');
-                    if (bl_end) sbuf_putc(&out, '\n');
-                    p = bl_end ? bl_end + 1 : p + bl_len;
-                    line++;
-                    found_end = true;
-                    break;
+                size_t off=0,n=0; unsigned col=1;
+                if (!parse_path_arg_relaxed(q,(size_t)(p+line_len-q),&off,&n,&col)) {
+                    diag_addf(diags,DIAG_ERROR,file,line,1,1,"includeroot requires a path"); return false;
                 }
-
-                // accumulate body line
-                sbuf_puts_n(&rbody, p, bl_len);
-                sbuf_putc(&rbody, '\n');
-                // blank it in output (will be replaced by N copies)
-                for (size_t i = 0; i < bl_len; ++i) sbuf_putc(&out, ' ');
-                if (bl_end) sbuf_putc(&out, '\n');
-                rbody_lines++;
-                p = bl_end ? bl_end + 1 : p + bl_len;
-                line++;
+                char *raw=xstrdup_n(q+off,n);
+                if (!raw) goto expansion_failed;
+                char *path=path_is_abs(raw)?strdup(raw):path_join_dir_rel(ctx->root_dir,raw);
+                free(raw);
+                if (!path) goto expansion_failed;
+                free(ctx->includeroot); ctx->includeroot=path;
+            } else if (ctx->expand_includes) {
+                sbuf_puts_n(&out,p,line_len); sbuf_putc(&out,'\n');
+                if (!pp_include(ctx,file,line,p,line_len,depth)) return false;
+                p=line_end?line_end+1:p+line_len; ++line; continue;
             }
-
-            if (!found_end) {
-                diag_addf(diags, DIAG_ERROR, file, line - 1, 1, 1,
-                          "unterminated .repeat (missing .endrepeat)");
-            } else if (count_ok && rcount > 0 && rbody.p) {
-                // Emit body N times, each time substituting defs and expanding macros
-                for (long long ri = 0; ri < rcount; ri++) {
-                    const char* bp2 = rbody.p;
-                    while (*bp2) {
-                        const char* be2 = strchr(bp2, '\n');
-                        size_t bl2 = be2 ? (size_t)(be2 - bp2) : strlen(bp2);
-                        if (!process_line_expand(&out, file, line - rbody_lines - 1,
-                                            bp2, bl2, out_defs, &macros, diags, 0, false)) {
-                            free(rbody.p);
-                            goto expansion_failed;
-                        }
-                        if (!be2) break;
-                        bp2 = be2 + 1;
-                    }
-                }
-            } else if (count_ok && rcount == 0) {
-                // zero repeats: body was already blanked, nothing to emit
-                // but we still need blank lines to preserve count
-                // (they were already blanked during collection above)
+            goto blank;
+        }
+        if (sv_ieq(hkw,"undef") || sv_ieq(hkw,"def") || sv_ieq(hkw,"define")) {
+            sv_t name={0}; unsigned col=1;
+            if (!parse_ident_sv(hrest,p,&name,&col)) {
+                diag_addf(diags,DIAG_ERROR,file,line,1,1,"invalid define name"); return false;
             }
-            if (rbody.failed) out.failed = true;
-            free(rbody.p);
-            goto next_outer;
-        }
-
-        if (is_repeat_start && !active) {
-            // inside false conditional: collect and discard body
-            for (size_t i = 0; i < line_len; ++i) sbuf_putc(&out, ' ');
-            if (line_end) sbuf_putc(&out, '\n');
-            p = line_end ? line_end + 1 : p + line_len;
-            line++;
-            while (*p) {
-                const char* bl_start2 = p;
-                const char* bl_end2 = strchr(p, '\n');
-                size_t bl_len2 = bl_end2 ? (size_t)(bl_end2 - p) : strlen(p);
-                const char* qq3 = p;
-                while (*qq3 == ' ' || *qq3 == '\t') qq3++;
-                const char* a02 = qq3; const char* a12 = a02;
-                while (a12 < p + bl_len2 && is_ident_char(*a12)) ++a12;
-                sv_t btok2 = { a02, (size_t)(a12 - a02) };
-                bool is_end2 = btok2.len && (sv_ieq(btok2, ".endrepeat") || sv_ieq(btok2, "endrepeat"));
-                for (size_t i = 0; i < bl_len2; ++i) sbuf_putc(&out, ' ');
-                if (bl_end2) sbuf_putc(&out, '\n');
-                p = bl_end2 ? bl_end2 + 1 : p + bl_len2;
-                line++;
-                if (is_end2) break;
+            if (sv_ieq(name,"cpu")) {
+                diag_addf(diags,DIAG_ERROR,file,line,col,1,"Cannot redefine reserved symbol cpu; use .cpu directive instead"); return false;
             }
-            goto next_outer;
-        }
-
-        // detect #undef or .undef at start (after whitespace)
-        if ((q[0] == '#' || q[0] == '.') &&
-            (q[1] == 'u' || q[1] == 'U') && (q[2] == 'n' || q[2] == 'N') &&
-            (q[3] == 'd' || q[3] == 'D') && (q[4] == 'e' || q[4] == 'E') &&
-            (q[5] == 'f' || q[5] == 'F')) {
-            const char* r = skip_ws(q + 6);
-            const char* name_b = r;
-            if (!is_ident_start(*r) || *r == '.') {
-                diag_addf(diags, DIAG_ERROR, file, line, (unsigned)(r - line_start) + 1, 1,
-                          "invalid %sundef name", (q[0] == '.') ? "." : "#");
-            } else {
-                ++r;
-                while (is_ident_char(*r)) ++r;
-                sv_t name = { name_b, (size_t)(r - name_b) };
-                defs_del(out_defs, name);
+            const char *r=skip_ws(name.p+name.len);
+            sv_t value=sv_trim((sv_t){r,(size_t)(p+line_len-r)});
+            if (sv_ieq(hkw,"undef")) {
+                if (value.len) { diag_addf(diags,DIAG_ERROR,file,line,col,1,"unexpected text after .undef"); return false; }
+                defs_del(out_defs,name); goto blank;
             }
-            // blank the directive line in output to preserve line count
-            for (size_t i = 0; i < line_len; ++i) sbuf_putc(&out, ' ');
-            if (line_end) sbuf_putc(&out, '\n');
-            p = line_end ? line_end + 1 : p + line_len;
-            line++;
-            goto next_outer;
-        }
-
-        // detect #def/.def or #define/.define at start (after whitespace)
-        // IMPORTANT: "#define" starts with "#def". Ensure we don't mis-detect
-        // "#define" as "#def" (which would parse the name as "ine").
-        bool is_def_dir = false;
-        const char* def_r = NULL;
-
-        // Prefer the longer keyword first.
-        if ((q[0] == '#' || q[0] == '.') &&
-            (q[1] == 'd' || q[1] == 'D') && (q[2] == 'e' || q[2] == 'E') &&
-            (q[3] == 'f' || q[3] == 'F') && (q[4] == 'i' || q[4] == 'I') &&
-            (q[5] == 'n' || q[5] == 'N') && (q[6] == 'e' || q[6] == 'E')) {
-            is_def_dir = (q[0] == '.');
-            def_r = q + 7;
-        } else if ((q[0] == '#' || q[0] == '.') &&
-                   (q[1] == 'd' || q[1] == 'D') && (q[2] == 'e' || q[2] == 'E') && (q[3] == 'f' || q[3] == 'F')) {
-            // Only match "#def"/".def" as a whole token.
-            const char* after = q + 4;
-            if (after >= (line_start + line_len) || pp_is_ws(*after) || *after == '\r') {
-                is_def_dir = (q[0] == '.');
-                def_r = after;
+            if (defs_get(out_defs,name)) {
+                diag_addf(diags,DIAG_ERROR,file,line,col,1,"duplicate .def '%.*s'",(int)name.len,name.p); return false;
             }
-        }
-        if (def_r) {
-            const char* r = skip_ws(def_r);
-            // parse name
-            const char* name_b = r;
-            if (!is_ident_start(*r) || *r == '.') {
-                diag_addf(diags, DIAG_ERROR, file, line, (unsigned)(r - line_start) + 1, 1,
-                          "invalid %sdef name", is_def_dir ? "." : "#");
-            } else {
-                ++r;
-                while (is_ident_char(*r)) ++r;
-                sv_t name = { name_b, (size_t)(r - name_b) };
-                r = skip_ws(r);
-                sv_t val = { r, (size_t)((line_start + line_len) - r) };
-                while (val.len && (val.p[val.len-1] == ' ' || val.p[val.len-1] == '\t' || val.p[val.len-1] == '\r')) val.len--;
-                // 'cpu' is a reserved/predefined symbol set by the .cpu directive.
-                if (sv_ieq(name, "cpu")) {
-                    diag_addf(diags, DIAG_ERROR, file, line,
-                              (unsigned)(name.p - line_start) + 1,
-                              (unsigned)(name.len ? name.len : 1),
-                              "Cannot redefine reserved symbol cpu\nUse .cpu directive instead");
-                    for (size_t i = 0; i < line_len; ++i) sbuf_putc(&out, ' ');
-                    if (line_end) sbuf_putc(&out, '\n');
-                    p = line_end ? line_end + 1 : p + line_len;
-                    line++;
-                    goto next_outer;
-                }
-
-                const char* existing = defs_get(out_defs, name);
-    if (existing) {
-        // Duplicate .def/#def: keep the first definition, flag the new one, and blank the line
-        diag_addf(diags, DIAG_ERROR, file, line,
-                  (unsigned)(name.p - line_start) + 1,
-                  (unsigned)(name.len ? name.len : 1),
-                  "duplicate %sdef '%.*s'", is_def_dir ? "." : "#", (int)name.len, name.p);
-        for (size_t i = 0; i < line_len; ++i) sbuf_putc(&out, ' ');
-        if (line_end) sbuf_putc(&out, '\n');
-    } else {
-        char* k = xstrdup_n(name.p, name.len);
-        char* v = (val.len == 0) ? xstrdup_n("1", 1) : xstrdup_n(val.p, val.len);
-        if (!k || !v || !defs_set(out_defs, k, v)) {
-            diag_addf(diags, DIAG_ERROR, file, line, 1, 1,
-                      "out of memory storing %sdef", is_def_dir ? "." : "#");
-        }
-        free(k); free(v);
-
-        // Emit an assembler-visible constant definition.
-        //
-        // IMPORTANT: The assembler core does NOT consume ".def" as an
-        // assembler directive. "#define" / ".def" are preprocessor features.
-        //
-        // The assembler *does* accept constant definitions using:
-        //
-        //   NAME = expr
-        //   NAME EQU expr
-        //
-        // We use the '=' form because it is compact and already handled by
-        // the parser.
-        //
-        // We preserve *line length* by padding with spaces.
-        size_t synth_len = line_len ? line_len : 1;
-        char* linebuf = (char*)malloc(synth_len);
-        if (!linebuf) {
-            diag_addf(diags, DIAG_ERROR, file, line, 1, 1,
-                      "out of memory expanding %sdef", is_def_dir ? "." : "#");
-            for (size_t i = 0; i < line_len; ++i) sbuf_putc(&out, ' ');
-            if (line_end) sbuf_putc(&out, '\n');
+            char *k=xstrdup_n(name.p,name.len);
+            sbuf_t v={0};
+            if (value.len) substitute_defs_into(&v,value.p,value.len,out_defs);
+            else sbuf_putc(&v,'1');
+            if (!k||v.failed||!defs_set(out_defs,k,v.p?v.p:"")) {
+                free(k); free(v.p); goto expansion_failed;
+            }
+            sbuf_puts_n(&out,name.p,name.len); sbuf_puts(&out," = "); sbuf_puts(&out,v.p); sbuf_putc(&out,'\n');
+            free(k); free(v.p);
         } else {
-            memset(linebuf, ' ', synth_len);
-            size_t pos = 0;
-
-            // NAME
-            for (size_t i = 0; i < name.len && pos < synth_len; ++i)
-                linebuf[pos++] = name.p[i];
-
-            // " = "
-            if (pos < synth_len) linebuf[pos++] = ' ';
-            if (pos < synth_len) linebuf[pos++] = '=';
-            if (pos < synth_len) linebuf[pos++] = ' ';
-
-            // VALUE (if empty, treat as "1")
-            if (val.len == 0) {
-                if (pos < synth_len) linebuf[pos++] = '1';
+            if (hkw.len && !is_dot && !sv_ieq(hkw,"error") && !sv_ieq(hkw,"warning") && !sv_ieq(hkw,"assert")) {
+                diag_addf(diags,DIAG_ERROR,file,line,1,1,"unknown preprocessor directive #%.*s",(int)hkw.len,hkw.p); return false;
+            }
+            sv_t tok={0}; size_t prefix=0;
+            const macro_entry_t *me=NULL;
+            if (scan_macro_invocation(p,line_len,&tok,&prefix) && tok.len && tok.p[0]!='.')
+                me=macros_get(&macros,tok);
+            if (me) {
+                if (!pp_macro_call(ctx,file,line,p,line_len,tok,prefix,me,depth)) return false;
             } else {
-                for (size_t i = 0; i < val.len && pos < synth_len; ++i)
-                    linebuf[pos++] = val.p[i];
+                if (macro_lines) sbuf_putc(&out,'\x1e');
+                if (!substitute_defs_into(&out,p,line_len,out_defs)) goto expansion_failed;
+                sbuf_putc(&out,'\n');
             }
-
-            for (size_t i = 0; i < synth_len; ++i) sbuf_putc(&out, linebuf[i]);
-            if (line_end) sbuf_putc(&out, '\n');
-            free(linebuf);
         }
+        p=line_end?line_end+1:p+line_len; ++line; continue;
+    blank:
+        pp_blank_line(&out,line_len,true);
+        p=line_end?line_end+1:p+line_len; ++line;
     }
-}
-        } else {
-            // normal line or macro call (possibly with leading label), with recursive macro expansion.
-            size_t out_len_before = out.len;
-            if (!process_line_expand(&out, file, line, p, line_len, out_defs, &macros, diags, 0, false))
-                goto expansion_failed;
-            if (line_end) {
-                // process_line_expand always emits at least one '\n' for normal lines; for safety,
-                // ensure we end this input line with a newline if it had one and expansion didn't.
-                if (out.len == 0 || out.p[out.len - 1] != '\n') sbuf_putc(&out, '\n');
-            }
-            /* Count newlines emitted. If more than 1 was emitted (macro
-               expanded to multiple lines), emit a line-number reset marker
-               so the assembler stays in sync with the source line numbers. */
-            {
-                size_t nl_count = 0;
-                for (size_t _i = out_len_before; _i < out.len; _i++)
-                    if (out.p[_i] == '\n') nl_count++;
-                if (nl_count > 1)
-                    pp_emit_line_mark(&out, line + 1);
-            }
-        }
-
-        p = line_end ? line_end + 1 : p + line_len;
-        line++;
-
-    next_outer:
-        ;
-    }
-
-    if (out.failed) goto expansion_failed;
-    macros_free(&macros);
-    // Macro-expanded lines may themselves contain preprocessor directives
-    // (.if/.else/.endif and #if variants). Because macro expansion emits text
-    // directly into the output stream, those directives must be re-processed.
-    //
-    // We detect macro-expanded lines via the internal 0x1E marker. If present,
-    // scrub markers to spaces (preserving column alignment) and run a second
-    // preprocessor pass over the already-flattened stream with includes disabled.
-    char* ret = out.p ? out.p : xstrdup_n("", 0);
-
-    if (ret) {
-        bool has_macro_marks = false;
-        for (char* s = ret; *s; ++s) {
-            if (*s == '\x1e') { has_macro_marks = true; break; }
-        }
-
-        if (has_macro_marks) {
-            for (char* s = ret; *s; ++s) {
-                if (*s == '\x1e') *s = ' ';
-                /* Leave PP_LINE_MARK (\x1f) intact — pass2 passes them through
-                   unchanged so asm.c can consume them for line tracking. */
-            }
-
-            // Includes are not re-expanded in pass 2. This is critical for the
-            // GTK editor mode (which typically runs with expand_includes=false)
-            // and to avoid re-entering include processing for already-flattened
-            // sources.
-            char* pass2 = preproc_run_impl(file, ret, diags, out_defs,
-                                         io_hex_prefix, hex_prefix_cli, bin_prefix,
-                                         false, include_paths, include_path_count, pass + 1);
-            free(ret);
-            ret = pass2;
-        }
-    }
-
-    free(inc.p);
-    return ret;
-
+    if (ifsp) { diag_addf(diags,DIAG_ERROR,file,line,1,1,"unterminated conditional (missing .endif)"); return false; }
+    if (!out.failed) return true;
 expansion_failed:
-    if (out.failed)
-        diag_addf(diags, DIAG_ERROR, file, line, 1, 1,
-                  "preprocessor expansion limit or allocation failure");
-    macros_free(&macros);
-    free(out.p);
-    free(inc.p);
-    return xstrdup_n("", 0);
+    diag_addf(diags,DIAG_ERROR,file,line,1,1,"preprocessor expansion limit or allocation failure");
+    return false;
 }
+#undef macros
+#undef out
 
 char* preproc_run_ex(const char* file, const char* in_text, diags_t* diags,
                      defs_t* out_defs, char* io_hex_prefix, bool hex_prefix_cli,
                      char bin_prefix, bool expand_includes,
                      const char** include_paths, size_t include_path_count) {
-    return preproc_run_impl(file, in_text, diags, out_defs, io_hex_prefix,
-                           hex_prefix_cli, bin_prefix, expand_includes,
-                           include_paths, include_path_count, 0);
-}
-
-// Expand a single source line, handling:
-// - optional leading label definition in front of a macro call ("label: MACRO ..." or ".label MACRO ...")
-// - macro argument substitution (\\1..\\9 and \\name)
-// - recursive macro calls, with a depth limit
-// - $name substitution (skipping string literals)
-
-/* ---------------------------------------------------------------------------
- * colon_split_next: find the next statement separator ':' in a line.
- *
- * Rules:
- *   - ':' at position 0 or immediately after an identifier (label def) is NOT
- *     a separator — e.g. "label:" or ".label:" are labels.
- *   - ':' inside a string literal (single or double quoted) is NOT a separator.
- *   - ':' after a comment character (';') is NOT a separator.
- *   - All other ':' are statement separators.
- *
- * Returns pointer to the ':' separator, or NULL if none found.
- * out_label_end: if the line starts with a label "foo:", points past the ':'
- * so the caller can handle "label: LDA #1 : STA $10" correctly.
- * --------------------------------------------------------------------------- */
-
-static bool process_line_expand(sbuf_t* out, const char* file, unsigned line_no,
-                                const char* line, size_t line_len,
-                                const defs_t* defs, const macros_t* macros,
-                                diags_t* diags,
-                                unsigned depth,
-                                bool from_macro) {
-    if (out->failed || ++out->expansions > PP_MAX_EXPANSIONS) {
-        out->failed = true;
-        return false;
+    (void)io_hex_prefix; (void)hex_prefix_cli; (void)bin_prefix;
+    if (!file) file="<input>";
+    if (!in_text || strpbrk(in_text,"\x1d\x1e\x1f") || strpbrk(file,"\r\n\x1d\x1e\x1f")) {
+        diag_addf(diags,DIAG_ERROR,file,1,1,1,"reserved preprocessor marker in source or path");
+        return xstrdup_n("",0);
     }
-    if (depth > 32) {
-        diag_addf(diags, DIAG_ERROR, file, line_no, 1, 1, "macro expansion too deep (possible recursion)");
-        return false;
-    }
-
-    sv_t macro_tok = {0};
-    size_t prefix_len = 0;
-    if (!scan_macro_invocation(line, line_len, &macro_tok, &prefix_len)) {
-        // empty/whitespace line
-        if (from_macro) sbuf_putc(out, '\x1e');
-        sbuf_puts_n(out, line, line_len);
-        sbuf_putc(out, '\n');
-        return true;
-    }
-
-    const macro_entry_t* me = NULL;
-    if (macro_tok.len && is_ident_start(macro_tok.p[0]) && macro_tok.p[0] != '.') {
-        me = macros_get(macros, macro_tok);
-    }
-
-    if (!me) {
-        // Normal line: only $ substitution
-        sbuf_t tmp = {0};
-        if (!substitute_defs_into(&tmp, line, line_len, defs)) {
-            free(tmp.p);
-            out->failed = true;
-            return false;
-        }
-        if (from_macro) sbuf_putc(out, '\x1e');
-        sbuf_puts_n(out, tmp.p ? tmp.p : "", tmp.len);
-        sbuf_putc(out, '\n');
-        free(tmp.p);
-        return true;
-    }
-
-    // Macro invocation. Extract the original prefix (label + whitespace) if present.
-    const char* prefix = line;
-    size_t prefix_n = prefix_len;
-
-    // Parse actual args after macro name.
-    const char* rest = macro_tok.p + macro_tok.len;
-    // allow whitespace between name and args
-    rest = skip_ws(rest);
-    size_t val_count = 0;
-    char** vals = NULL;
-    if (rest < line + line_len) {
-        vals = split_commas_trim(rest, (size_t)((line + line_len) - rest), &val_count);
-    }
-
-    if (me->arg_count != 0 && val_count != me->arg_count) {
-        unsigned col = (unsigned)(macro_tok.p - line) + 1;
-        diag_addf(diags, DIAG_ERROR, file, line_no, col, (unsigned)macro_tok.len,
-                  "macro '%.*s' expects %zu argument(s) but got %zu",
-                  (int)macro_tok.len, macro_tok.p, me->arg_count, val_count);
-    }
-
-    // Ensure arg values array has at least arg_count entries; missing values become empty.
-    if (me->arg_count > val_count) {
-        char** nv = (char**)realloc(vals, me->arg_count * sizeof(char*));
-        if (!nv) {
-            free_split(vals, val_count);
-            out->failed = true;
-            return false;
-        }
-        for (size_t i = val_count; i < me->arg_count; ++i) nv[i] = xstrdup_n("", 0);
-        vals = nv;
-        val_count = me->arg_count;
-    }
-
-    // Expand body line-by-line.
-    bool first_line = true;
-    const char* bp = me->body;
-    while (*bp) {
-        const char* be = strchr(bp, '\n');
-        size_t bl = be ? (size_t)(be - bp) : strlen(bp);
-
-        sbuf_t t1 = {0};
-        if (!substitute_macro_line(&t1, bp, bl, me->arg_names, me->arg_count, vals, val_count)) {
-            free(t1.p); free_split(vals, val_count); out->failed = true; return false;
-        }
-
-        sbuf_t t2 = {0};
-        if (!substitute_defs_into(&t2, t1.p ? t1.p : "", t1.len, defs)) {
-            free(t1.p); free(t2.p); free_split(vals, val_count); out->failed = true; return false;
-        }
-        bool ok;
-
-        // Recursively expand any macro calls in the expanded line.
-        // For the first expanded line, preserve the original label prefix.
-        if (first_line && prefix_n) {
-            sbuf_t joined = {0};
-            sbuf_puts_n(&joined, prefix, prefix_n);
-            sbuf_puts_n(&joined, t2.p ? t2.p : "", t2.len);
-            ok = !joined.failed && process_line_expand(out, file, line_no, joined.p ? joined.p : "", joined.len, defs, macros, diags, depth + 1, true);
-            if (joined.failed) out->failed = true;
-            free(joined.p);
-        } else {
-            ok = process_line_expand(out, file, line_no, t2.p ? t2.p : "", t2.len, defs, macros, diags, depth + 1, true);
-        }
-
-        first_line = false;
-        free(t1.p);
-        free(t2.p);
-        if (!ok) { free_split(vals, val_count); return false; }
-        if (!be) break;
-        bp = be + 1;
-    }
-
-    free_split(vals, val_count);
-    return true;
+    pp_ctx_t ctx={0};
+    ctx.defs=out_defs; ctx.diags=diags; ctx.paths=include_paths; ctx.path_count=include_path_count;
+    ctx.expand_includes=expand_includes;
+    ctx.root_dir=path_dirname_dup(file); ctx.stack[ctx.stack_len++]=file;
+    macros_init(&ctx.macros);
+    bool ok=ctx.root_dir && (defs_get(out_defs,sv_from_cstr("cpu"))||defs_set(out_defs,"cpu","65c02"));
+    if (ok) ok=pp_process(&ctx,file,in_text,1,0,false);
+    if (!ok && !diags_has_errors(diags)) diag_addf(diags,DIAG_ERROR,file,1,1,1,"preprocessor failed");
+    macros_free(&ctx.macros); free(ctx.root_dir); free(ctx.includeroot); once_reset(&ctx.once);
+    if (!ok) { free(ctx.out.p); return xstrdup_n("",0); }
+    return ctx.out.p?ctx.out.p:xstrdup_n("",0);
 }

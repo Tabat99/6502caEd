@@ -5,36 +5,10 @@
 #include <string.h>
 #include <stddef.h>
 
-/* -------------------------------------------------------------------------
- * HD44780 A00 CGROM — 5×8 pixel bitmaps for all 256 character codes.
- * Each entry is 8 bytes; each byte is one row of pixels in bits 4..0
- * (bit 4 = leftmost pixel). Rows 0-7 = top to bottom.
- * This is the standard A00 (European/Japanese) ROM.
- * ------------------------------------------------------------------------- */
-const uint8_t lcd_cgrom[256][8] = {
-    /* 0x00-0x07: CGRAM slots (filled at runtime) */
-    {0},{0},{0},{0},{0},{0},{0},{0},
-    /* 0x08-0x0F: second CGRAM mirror */
-    {0},{0},{0},{0},{0},{0},{0},{0},
-    /* 0x10-0x1F: small arrows and special */
-    {0x00,0x0A,0x1F,0x1F,0x0E,0x04,0x00,0x00}, /* ▶ */
-    {0x00,0x04,0x0E,0x1F,0x1F,0x0A,0x00,0x00}, /* ◀ */
-    {0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00},
-    {0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00},
-    {0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00},
-    {0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00},
-    {0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00},
-    {0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00},
-    {0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00},
-    {0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00},
-    {0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00},
-    {0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00},
-    {0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00},
-    {0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00},
-    {0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00},
-    {0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00},
-    /* 0x20: space */
-    {0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00},
+/* Existing project ASCII bitmap shapes; supplementary original raster
+ * approximations are in lcd_rom_data.h, not a manufacturer ROM dump. */
+static const uint8_t lcd_ascii[256][8] = {
+    [0x20] = {0},
     /* 0x21: ! */
     {0x04,0x04,0x04,0x04,0x00,0x00,0x04,0x00},
     /* 0x22: " */
@@ -166,77 +140,42 @@ const uint8_t lcd_cgrom[256][8] = {
     {0x00,0x04,0x02,0x1F,0x02,0x04,0x00,0x00},
     /* 0x7F: ← */
     {0x00,0x04,0x08,0x1F,0x08,0x04,0x00,0x00},
-    /* 0x80-0xFF: extended A00 characters (Japanese katakana etc.)
-     * Filled with blanks here for brevity — real implementation uses full ROM */
-    /* 0x80 */
-    {0x00},{0x00},{0x00},{0x00},{0x00},{0x00},{0x00},{0x00},
-    {0x00},{0x00},{0x00},{0x00},{0x00},{0x00},{0x00},{0x00},
-    /* 0x90 */
-    {0x00},{0x00},{0x00},{0x00},{0x00},{0x00},{0x00},{0x00},
-    {0x00},{0x00},{0x00},{0x00},{0x00},{0x00},{0x00},{0x00},
-    /* 0xA0: Japanese katakana (partial — common ones) */
-    {0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00}, /* 0xA0 blank */
-    {0x04,0x00,0x04,0x04,0x04,0x04,0x04,0x00}, /* 0xA1 ｡ */
-    {0x00,0x00,0x1F,0x01,0x01,0x00,0x00,0x00}, /* 0xA2 ｢ */
-    {0x00,0x00,0x01,0x01,0x1F,0x00,0x00,0x00}, /* 0xA3 ｣ */
-    {0x00,0x00,0x1F,0x00,0x00,0x1F,0x00,0x00}, /* 0xA4 ､ */
-    {0x00,0x00,0x04,0x0E,0x15,0x04,0x04,0x00}, /* 0xA5 ･ */
-    {0x0E,0x01,0x0D,0x13,0x11,0x11,0x0E,0x00}, /* 0xA6 ｦ */
-    {0x04,0x00,0x0C,0x04,0x04,0x04,0x0E,0x00}, /* 0xA7 ｧ */
-    {0x06,0x04,0x08,0x0E,0x09,0x0B,0x06,0x00}, /* 0xA8 ｨ */
-    {0x04,0x04,0x04,0x04,0x04,0x04,0x1E,0x00}, /* 0xA9 ｩ */
-    {0x00,0x0E,0x04,0x04,0x04,0x0E,0x00,0x00}, /* 0xAA ｪ */
-    {0x00,0x1F,0x04,0x04,0x04,0x0E,0x00,0x00}, /* 0xAB ｫ */
-    {0x04,0x0E,0x15,0x04,0x04,0x04,0x04,0x00}, /* 0xAC ｬ */
-    {0x0E,0x00,0x0E,0x01,0x0F,0x11,0x0F,0x00}, /* 0xAD ｭ */
-    {0x14,0x14,0x1E,0x15,0x1F,0x14,0x14,0x00}, /* 0xAE ｮ */
-    {0x1F,0x01,0x01,0x1F,0x01,0x01,0x1F,0x00}, /* 0xAF ｯ */
-    /* 0xB0-0xBF more katakana */
-    {0x0E,0x11,0x11,0x0E,0x00,0x00,0x00,0x00}, /* 0xB0 ° */
-    {0x04,0x04,0x1F,0x04,0x04,0x00,0x1F,0x00}, /* 0xB1 ア */
-    {0x00,0x04,0x02,0x1F,0x02,0x04,0x00,0x00}, /* 0xB2 イ */
-    {0x1F,0x10,0x10,0x1F,0x10,0x10,0x10,0x00}, /* 0xB3 ウ */
-    {0x0E,0x00,0x1F,0x04,0x04,0x04,0x04,0x00}, /* 0xB4 エ */
-    {0x04,0x04,0x04,0x04,0x1F,0x00,0x00,0x00}, /* 0xB5 オ */
-    {0x1F,0x01,0x0F,0x01,0x0F,0x01,0x1F,0x00}, /* 0xB6 カ */
-    {0x02,0x1E,0x02,0x0E,0x02,0x1E,0x02,0x00}, /* 0xB7 キ */
-    {0x08,0x08,0x08,0x08,0x08,0x08,0x1F,0x00}, /* 0xB8 ク */
-    {0x1F,0x01,0x01,0x0F,0x01,0x01,0x1F,0x00}, /* 0xB9 ケ */
-    {0x1F,0x01,0x01,0x01,0x01,0x01,0x1F,0x00}, /* 0xBA コ */
-    {0x04,0x04,0x0E,0x15,0x04,0x04,0x04,0x00}, /* 0xBB サ */
-    {0x04,0x1F,0x04,0x04,0x1F,0x04,0x00,0x00}, /* 0xBC シ */
-    {0x0E,0x00,0x0E,0x0A,0x0E,0x00,0x1F,0x00}, /* 0xBD ス */
-    {0x04,0x04,0x04,0x1F,0x00,0x04,0x04,0x00}, /* 0xBE セ */
-    {0x10,0x0F,0x10,0x1F,0x10,0x10,0x0F,0x00}, /* 0xBF ソ */
-    /* 0xC0-0xFF: remaining — blank for now */
-    {0x00},{0x00},{0x00},{0x00},{0x00},{0x00},{0x00},{0x00},
-    {0x00},{0x00},{0x00},{0x00},{0x00},{0x00},{0x00},{0x00},
-    {0x00},{0x00},{0x00},{0x00},{0x00},{0x00},{0x00},{0x00},
-    {0x00},{0x00},{0x00},{0x00},{0x00},{0x00},{0x00},{0x00},
-    {0x00},{0x00},{0x00},{0x00},{0x00},{0x00},{0x00},{0x00},
-    {0x00},{0x00},{0x00},{0x00},{0x00},{0x00},{0x00},{0x00},
-    {0x00},{0x00},{0x00},{0x00},{0x00},{0x00},{0x00},{0x00},
-    {0x00},{0x00},{0x00},{0x00},{0x00},{0x00},{0x00},{0x00},
 };
+#include "lcd_rom_data.h"
 
 /* -------------------------------------------------------------------------
  * Internal helpers
  * ------------------------------------------------------------------------- */
 
-/* Convert display position (col, row) to DDRAM address */
-static int ddram_addr(const lcd_t *lcd, int col, int row) {
-    /* HD44780 DDRAM layout:
-     * 2-line: row 0 starts at $00, row 1 starts at $40
-     * 4-line (20×4): row 0=$00, row 1=$40, row 2=$14, row 3=$54 */
-    static const int row_base[4] = {0x00, 0x40, 0x14, 0x54};
-    if (row < 0 || row >= lcd->rows || row >= 4) return -1;
-    if (col < 0 || col >= lcd->cols) return -1;
-    return row_base[row] + col;
+/* Map visible cells into the two 40-byte DDRAM banks or one 80-byte
+ * bank. 4-row modules split each bank at the configured column count. */
+static int display_span(const lcd_t *lcd) {
+    return lcd->two_line ? 40 : 80;
 }
 
-/* Set busy flag for a given duration in nanoseconds */
+static int ddram_addr(const lcd_t *lcd, int col, int row) {
+    if (row < 0 || row >= lcd->rows || row >= 4 ||
+        col < 0 || col >= lcd->cols) return -1;
+    if (!lcd->two_line && row != 0) return -1;
+    int span = display_span(lcd);
+    /* Some 16×1 modules use two eight-character DDRAM banks; use
+     * N=1 to select this layout, or N=0 for a linear single line. */
+    if (lcd->two_line && lcd->rows == 1 && lcd->cols == 16)
+        return (col >= 8 ? 0x40 : 0) + ((col % 8) + lcd->shift_offset) % 40;
+    int bank = (lcd->two_line && (row & 1)) ? 0x40 : 0;
+    int start = row >= 2 ? lcd->cols : 0;
+    if (start + col >= span) return -1; /* impossible geometry: blank excess */
+    return bank + (start + col + lcd->shift_offset) % span;
+}
+
+static void shift_display(lcd_t *lcd, int delta) {
+    int span = display_span(lcd);
+    lcd->shift_offset = (int8_t)((lcd->shift_offset + delta + span) % span);
+}
+
+/* Round up to a whole CPU cycle, including at sub-kHz speeds. */
 static void set_busy(lcd_t *lcd, uint64_t duration_ns) {
-    uint64_t cycles = (duration_ns * lcd->cpu_hz) / 1000000000UL;
+    uint64_t cycles = (duration_ns * lcd->cpu_hz + 999999999ULL) / 1000000000ULL;
     lcd->diagnostic_busy_until_cycles = lcd->cpu_cycles + cycles;
     if (!lcd->strict_timing) return;
     lcd->busy_until_cycles = lcd->cpu_cycles + cycles;
@@ -279,6 +218,7 @@ static void execute_command(lcd_t *lcd, bool rs, uint8_t data) {
             lcd->ac = 0;
             lcd->cgram_mode = false;
             lcd->shift_offset = 0;
+            lcd->increment = true;
             set_busy(lcd, LCD_TIME_CLEAR_NS);
         } else if (data == 0x02 || data == 0x03) {
             /* Return Home */
@@ -302,11 +242,7 @@ static void execute_command(lcd_t *lcd, bool rs, uint8_t data) {
             bool display_shift = (data & 0x08) != 0;
             bool right         = (data & 0x04) != 0;
             if (display_shift) {
-                /* Offset selects the leftmost visible DDRAM column. */
-                lcd->shift_offset += right ? -1 : 1;
-                /* Wrap within 40-column DDRAM bank */
-                if (lcd->shift_offset >= 40)  lcd->shift_offset -= 40;
-                if (lcd->shift_offset < 0)    lcd->shift_offset += 40;
+                shift_display(lcd, right ? -1 : 1);
             } else {
                 /* Cursor shift: temporarily override increment direction */
                 bool saved = lcd->increment;
@@ -319,7 +255,8 @@ static void execute_command(lcd_t *lcd, bool rs, uint8_t data) {
             /* Function Set: DL=bit4, N=bit3, F=bit2 */
             lcd->bus_8bit  = (data & 0x10) != 0;
             lcd->two_line  = (data & 0x08) != 0;
-            lcd->font_5x10 = (data & 0x04) != 0;
+            lcd->font_5x10 = !lcd->two_line && (data & 0x04) != 0;
+            lcd->shift_offset %= display_span(lcd);
             if (!lcd->initialised) {
                 lcd->init_step++;
                 /* Datasheet requires 3 Function Set commands before BF is valid.
@@ -349,9 +286,7 @@ static void execute_command(lcd_t *lcd, bool rs, uint8_t data) {
             if (lcd->ac < LCD_DDRAM_SIZE)
                 lcd->ddram[lcd->ac] = data;
             if (lcd->shift_on) {
-                lcd->shift_offset += lcd->increment ? 1 : -1;
-                if (lcd->shift_offset >= 40) lcd->shift_offset -= 40;
-                if (lcd->shift_offset < 0)   lcd->shift_offset += 40;
+                shift_display(lcd, lcd->increment ? 1 : -1);
             }
         }
         advance_ac(lcd);
@@ -387,6 +322,8 @@ void lcd_reset(lcd_t *lcd) {
     lcd->shift_offset   = 0;
     lcd->nibble_pending = false;
     lcd->nibble_high    = 0;
+    lcd->nibble_rejected = false;
+    lcd->nibble_rs = false;
     lcd->busy_until_cycles = 0;
     lcd->init_step      = 0;
     lcd->initialised    = false;
@@ -402,7 +339,7 @@ void lcd_tick(lcd_t *lcd) {
     lcd->cpu_cycles++;
     /* Blink: toggle every 0.4s per datasheet (0.4 * cpu_hz cycles) */
     uint64_t blink_period = (lcd->cpu_hz * 2) / 5;
-    if (blink_period == 0) blink_period = 400000;
+    if (blink_period == 0) blink_period = 1;
     lcd->blink_cycle++;
     if (lcd->blink_cycle >= blink_period) {
         lcd->blink_cycle = 0;
@@ -430,9 +367,11 @@ uint8_t lcd_strobe(lcd_t *lcd, bool rs, bool rw, uint8_t data, bool *busy_out) {
         warning = LCD_WARNING_UNINITIALISED_DATA;
     else if (!rw && lcd->initialised && lcd->cpu_cycles < lcd->diagnostic_busy_until_cycles)
         warning = LCD_WARNING_BUSY_WRITE;
+    bool control_changed = !lcd->bus_8bit && lcd->nibble_pending &&
+        (rs != lcd->diagnostic_rs || rw != lcd->diagnostic_rw);
     if (!lcd->bus_8bit) {
         if (lcd->nibble_pending) {
-            if (rs != lcd->diagnostic_rs || rw != lcd->diagnostic_rw)
+            if (control_changed)
                 warning = LCD_WARNING_NIBBLE_CONTROL;
         } else {
             lcd->diagnostic_rs = rs;
@@ -448,76 +387,53 @@ uint8_t lcd_strobe(lcd_t *lcd, bool rs, bool rw, uint8_t data, bool *busy_out) {
                 (lcd->cpu_cycles < lcd->busy_until_cycles);
     if (busy_out) *busy_out = busy;
 
+    /* A four-bit transfer is one byte, not two independent operations.
+     * Preserve phase even for a write rejected while busy. A change of
+     * RS/RW mid-byte is invalid: discard that pair after reporting it. */
+    if (control_changed) {
+        lcd->nibble_pending = false;
+        return 0xFF;
+    }
+
     if (rw) {
-        /* Read operation */
-        if (!rs) {
-            /* Read BF + AC */
-            uint8_t result = lcd->ac & 0x7F;
-            if (busy) result |= 0x80;
-            if (!lcd->bus_8bit) {
-                /* 4-bit: return high nibble first */
-                if (!lcd->nibble_pending) {
-                    lcd->nibble_pending = true;
-                    lcd->nibble_high = result;
-                    return (result >> 4) & 0x0F;
-                } else {
-                    lcd->nibble_pending = false;
-                    return lcd->nibble_high & 0x0F;
-                }
+        uint8_t result = rs ? lcd_read_data(lcd) : lcd_read_bf_ac(lcd);
+        if (!lcd->bus_8bit) {
+            if (!lcd->nibble_pending) {
+                lcd->nibble_pending = true;
+                lcd->nibble_high = result;
+                return (result >> 4) & 0x0F;
             }
-            return result;
-        } else {
-            /* Read data */
-            uint8_t result;
-            if (lcd->cgram_mode)
-                result = lcd->cgram[lcd->ac & 0x3F];
-            else
-                result = lcd->ac < LCD_DDRAM_SIZE ? lcd->ddram[lcd->ac] : 0x20;
+            lcd->nibble_pending = false;
+            result = lcd->nibble_high & 0x0F;
+        } else if (lcd->is_4bit_iface) {
+            /* During power-on an LCD in 8-bit mode has only D4-D7 wired. */
+            result >>= 4;
+        }
+        if (rs) {
             advance_ac(lcd);
             set_busy(lcd, LCD_TIME_READ_NS);
-            if (!lcd->bus_8bit) {
-                if (!lcd->nibble_pending) {
-                    lcd->nibble_pending = true;
-                    lcd->nibble_high = result;
-                    return (result >> 4) & 0x0F;
-                } else {
-                    lcd->nibble_pending = false;
-                    return lcd->nibble_high & 0x0F;
-                }
-            }
-            return result;
         }
-    } else {
-        /* Write operation */
-        /* During init, commands must execute regardless of busy flag.
-         * Only ignore if busy AND fully initialised. */
-        if (busy && lcd->strict_timing && lcd->initialised) return 0xFF;
-
-        if (!lcd->bus_8bit) {
-            /* 4-bit mode — assemble byte from two nibbles */
-            if (!lcd->nibble_pending) {
-                /* First nibble (high bits in D4-D7) */
-                lcd->nibble_pending = true;
-                lcd->nibble_high    = (data & 0x0F) << 4;
-                lcd->nibble_rs      = rs;
-                return 0xFF;
-            } else {
-                /* Second nibble — assemble full byte */
-                lcd->nibble_pending = false;
-                uint8_t full = lcd->nibble_high | (data & 0x0F);
-                execute_command(lcd, lcd->nibble_rs, full);
-                return 0xFF;
-            }
-        } else {
-            /* 8-bit mode (LCD power-on state during 4-bit init).
-             * In 4-bit interface mode, read_data_pins returns only D4-D7
-             * as bits 0-3 (e.g. nibble $3 arrives as data=$03).
-             * Shift left 4 so execute_command sees $30 = function set. */
-            uint8_t cmd = lcd->is_4bit_iface ? (uint8_t)(data << 4) : data;
-            execute_command(lcd, rs, cmd);
-            return 0xFF;
-        }
+        return result;
     }
+
+    bool reject = busy && lcd->initialised;
+    if (!lcd->bus_8bit) {
+        if (!lcd->nibble_pending) {
+            lcd->nibble_pending = true;
+            lcd->nibble_high = (data & 0x0F) << 4;
+            lcd->nibble_rs = rs;
+            lcd->nibble_rejected = reject;
+        } else {
+            lcd->nibble_pending = false;
+            if (!lcd->nibble_rejected && !reject)
+                execute_command(lcd, lcd->nibble_rs,
+                                lcd->nibble_high | (data & 0x0F));
+        }
+    } else if (!reject) {
+        /* Four physical data wires during the 8-bit power-on sequence. */
+        execute_command(lcd, rs, lcd->is_4bit_iface ? (uint8_t)(data << 4) : data);
+    }
+    return 0xFF;
 }
 
 uint8_t lcd_read_bf_ac(const lcd_t *lcd) {
@@ -534,43 +450,96 @@ uint8_t lcd_read_data(const lcd_t *lcd) {
     return lcd->ac < LCD_DDRAM_SIZE ? lcd->ddram[lcd->ac] : 0x20;
 }
 
-uint8_t lcd_get_char(const lcd_t *lcd, int col, int row) {
-    if (!lcd->display_on) return 0x20;
-    /* DDRAM layout for 20x4:
-     *   Row 0: 0x00-0x13   Row 1: 0x40-0x53
-     *   Row 2: 0x14-0x27   Row 3: 0x54-0x67
-     * Display shift applies within each row's 40-column logical space.
-     * We compute the shifted column then map to the correct DDRAM address. */
-    static const int row_base[4] = {0x00, 0x40, 0x14, 0x54};
-    if (row < 0 || row >= lcd->rows || row >= 4) return 0x20;
-    if (col < 0 || col >= lcd->cols) return 0x20;
-    int shifted_col = (col + lcd->shift_offset + 40) % 40;
-    int addr = row_base[row] + shifted_col;
-    if (addr < 0 || addr >= LCD_DDRAM_SIZE) return 0x20;
-    return lcd->ddram[addr];
+uint8_t lcd_read_pins(const lcd_t *lcd, bool rs, int bus_width) {
+    uint8_t value = rs ? lcd_read_data(lcd) : lcd_read_bf_ac(lcd);
+    if (!lcd->bus_8bit) {
+        uint8_t nibble = lcd->nibble_pending ? (lcd->nibble_high & 0x0F)
+                                            : (value >> 4);
+        return bus_width == 8 ? (uint8_t)(nibble << 4) : nibble;
+    }
+    return bus_width == 4 ? value >> 4 : value;
 }
 
-void lcd_get_bitmap(const lcd_t *lcd, uint8_t char_code, uint8_t *out_pixels) {
-    if ((char_code & 0xF8) == 0x00) {
-        /* CGRAM character — codes 0x00-0x07 (and mirror 0x08-0x0F) */
-        int slot = char_code & 0x07;
-        for (int r = 0; r < 8; r++)
-            out_pixels[r] = lcd->cgram[slot * 8 + r] & 0x1F;
+uint8_t lcd_get_char(const lcd_t *lcd, int col, int row) {
+    int addr = ddram_addr(lcd, col, row);
+    return lcd->display_on && addr >= 0 && addr < LCD_DDRAM_SIZE
+        ? lcd->ddram[addr] : 0x20;
+}
+
+int lcd_dot_rows(const lcd_t *lcd) {
+    return lcd->font_5x10 ? 11 : 8;
+}
+
+void lcd_set_rom(lcd_t *lcd, lcd_rom_t rom) {
+    lcd->rom = rom == LCD_ROM_A02 ? LCD_ROM_A02 : LCD_ROM_A00;
+    lcd->custom_rom = false;
+}
+
+bool lcd_set_custom_rom(lcd_t *lcd, const uint8_t *data, size_t size) {
+    if (!data || size != LCD_CGROM_BYTES) return false;
+    memmove(lcd->rom_data, data, size);
+    lcd->custom_rom = true;
+    return true;
+}
+
+void lcd_get_glyph(const lcd_t *lcd, uint8_t code,
+                   uint8_t out[LCD_DOT_ROWS_MAX]) {
+    memset(out, 0, LCD_DOT_ROWS_MAX);
+    int rows = lcd_dot_rows(lcd);
+    if (code < 0x10) {
+        /* 5×10: 16 bytes per slot; code bits 1–2 select one of four
+         * characters. Row 10 is the cursor row; rows 11–15 stay RAM. */
+        int base = lcd->font_5x10 ? ((code >> 1) & 3) * 16 : (code & 7) * 8;
+        for (int r = 0; r < rows; r++) out[r] = lcd->cgram[base+r] & 31;
+    } else if (lcd->custom_rom) {
+        for (int r = 0; r < rows; r++) out[r] = lcd->rom_data[16*code+r] & 31;
     } else {
-        /* CGROM */
-        for (int r = 0; r < 8; r++)
-            out_pixels[r] = lcd_cgrom[char_code][r] & 0x1F;
+        const uint8_t *glyph = NULL;
+        if (lcd->rom == LCD_ROM_A02) {
+            if (code == 0x5c || code >= 0x7e || code < 0x20)
+                glyph = lcd_a02_extra[code];
+        } else if (code == 0x5c || code >= 0x80 || code < 0x20)
+            glyph = lcd_a00_extra[code];
+        if (glyph) {
+            for (int r = 0; r < rows; r++) out[r] = glyph[r] & 31;
+        } else {
+            memcpy(out, lcd_ascii[code], 8);
+        }
     }
+}
+
+void lcd_get_bitmap(const lcd_t *lcd, uint8_t code, uint8_t *out) {
+    uint8_t glyph[LCD_DOT_ROWS_MAX];
+    lcd_get_glyph(lcd, code, glyph);
+    memcpy(out, glyph, 8);
+}
+
+static bool cursor_position(const lcd_t *lcd, int col, int row) {
+    int addr = ddram_addr(lcd, col, row);
+    return lcd->display_on && !lcd->cgram_mode && addr >= 0 &&
+           lcd->ac == (uint8_t)addr;
 }
 
 bool lcd_cursor_at(const lcd_t *lcd, int col, int row) {
-    if (!lcd->display_on || !lcd->cursor_on) return false;
-    if (!lcd->cgram_mode) {
-        int addr = ddram_addr(lcd, col, row);
-        if (addr < 0) return false;
-        return (lcd->ac == (uint8_t)addr);
+    return lcd->cursor_on && cursor_position(lcd, col, row);
+}
+
+bool lcd_blink_at(const lcd_t *lcd, int col, int row) {
+    return lcd_blink_on(lcd) && cursor_position(lcd, col, row);
+}
+
+void lcd_get_cell(const lcd_t *lcd, int col, int row,
+                  uint8_t out[LCD_DOT_ROWS_MAX]) {
+    int addr = ddram_addr(lcd, col, row);
+    if (!lcd->display_on || addr < 0 || addr >= LCD_DDRAM_SIZE) {
+        memset(out, 0, LCD_DOT_ROWS_MAX);
+        return;
     }
-    return false;
+    lcd_get_glyph(lcd, lcd->ddram[addr], out);
+    int rows = lcd_dot_rows(lcd);
+    if (lcd_blink_at(lcd, col, row))
+        memset(out, 31, (size_t)rows);
+    if (lcd_cursor_at(lcd, col, row)) out[rows-1] = 31;
 }
 
 bool lcd_blink_on(const lcd_t *lcd) {

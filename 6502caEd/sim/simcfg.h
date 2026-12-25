@@ -1,4 +1,5 @@
 #pragma once
+#include "console_cursor.h"
 /* simcfg.h — simulator configuration file load/save
  * Same key=value format as versions.txt — blank lines and # comments ignored,
  * all whitespace stripped before parsing.
@@ -47,6 +48,9 @@ typedef struct {
     bool        acia_enable;
     uint32_t    acia_base;
     int         acia_tcp_port;
+    char        acia_tcp_address[ACIA_TCP_ADDRESS_SIZE];
+    /* Transient application preference: never read/written by sim.cfg or profiles. */
+    bool        suppress_hardware_security_warnings;
     bool acia_w65c51n_tx_fault; /* Independent transmit-fault preference. */
     acia_model_t acia_model; /* Generic 6551, W65C51S or W65C51N. */
     int         acia_transport;  /* 0 TCP, 1 native serial */
@@ -56,6 +60,7 @@ typedef struct {
     bool        simio_enable;
     uint32_t    simio_tx_addr;
     uint32_t    simio_rx_addr;
+    cursor_mode_t console_cursor_mode;
 
     /* Debug window visible on start */
     bool        debug_window;
@@ -92,8 +97,8 @@ typedef struct {
 /* Fill cfg with sensible defaults */
 void simcfg_defaults(simcfg_t *cfg);
 
-/* Load from file — missing keys keep their default values.
- * Returns true on success (file opened), false if file not found. */
+/* Load from file — missing keys keep their current values.
+ * Returns true on a complete successful read; on failure cfg is unchanged. */
 bool simcfg_load(simcfg_t *cfg, const char *path);
 
 /* Save to file. Returns true on success. */

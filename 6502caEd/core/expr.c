@@ -47,11 +47,12 @@ typedef struct {
   unsigned base_col;
   sv_t src;
   const symtab_t *syms;
-  const uint16_t *anon_addrs;
+  const uint32_t *anon_addrs;
   size_t anon_count;
   size_t anon_here;
   bool allow_undef;
   bool unresolved;
+  bool after_value;
   const char *proc_name;    // current .proc scope, or NULL
   const char *parent_label; // most recent global label (for @-local resolution), or NULL
   const char *p;
@@ -96,6 +97,7 @@ static bool parse_string_tok(lex_t *L, tok_t *out) {
   L->rel_col++;
 
   size_t cap = 32, len = 0;
+  bool closed=false;
   char *buf = (char *)malloc(cap);
   if (!buf) {
     diag_at(L, start_col, 1, "out of memory");
@@ -105,6 +107,7 @@ static bool parse_string_tok(lex_t *L, tok_t *out) {
   while (L->p < L->end) {
     char c = *L->p;
     if (c == '"') {
+      closed=true;
       L->p++;
       L->rel_col++;
       break;
@@ -167,6 +170,11 @@ static bool parse_string_tok(lex_t *L, tok_t *out) {
     L->rel_col++;
   }
 
+  if (!closed) {
+    free(buf);
+    diag_at(L,start_col,1,"unterminated string literal");
+    return false;
+  }
   out->k = TK_STR;
   out->lex.p = start;
   out->lex.len = (size_t)(L->p - start);
@@ -269,6 +277,10 @@ static bool next_tok(lex_t *L) {
     return true;
   }
   char c = *L->p;
+  /* & and % are prefixes in operand position, operators after a value. */
+  L->after_value = L->cur.k==TK_NUM || L->cur.k==TK_STR ||
+                   L->cur.k==TK_IDENT || L->cur.k==TK_RPAREN ||
+                   (L->cur.k==TK_STAR && !L->after_value);
 
   // multi-char operators (check before single-char cases)
   if ((L->end - L->p) >= 2) {
@@ -436,7 +448,7 @@ static bool next_tok(lex_t *L) {
        Otherwise it is bitwise AND.  This mirrors the '%' / binary-literal logic. */
     char nx = (L->p + 1 < L->end) ? L->p[1] : 0;
     bool is_hex_digit = (nx >= '0' && nx <= '9') || (nx >= 'a' && nx <= 'f') || (nx >= 'A' && nx <= 'F');
-    if (!is_hex_digit) {
+    if (L->after_value || !is_hex_digit) {
       t.k = TK_AMP;
       t.lex.len = 1;
       L->p++;
@@ -470,7 +482,7 @@ static bool next_tok(lex_t *L) {
   case '%':
     // '%' starts a binary literal only when followed by 0 or 1.
     // Otherwise treat as modulo operator.
-    if (L->p + 1 < L->end && (L->p[1] == '0' || L->p[1] == '1')) {
+    if (!L->after_value && L->p + 1 < L->end && (L->p[1] == '0' || L->p[1] == '1')) {
       // fall through to number parsing below (handled by parse_num_tok)
       break;
     }
@@ -515,7 +527,8 @@ static bool next_tok(lex_t *L) {
     while (q < L->end) {
       char d = *q;
       if (is_ws(d) || d == '+' || d == '-' || d == '*' || d == '/' ||
-          d == '(' || d == ')' || d == '<' || d == '>' || d == ',')
+          d == '(' || d == ')' || d == '<' || d == '>' || d == ',' ||
+          d == '&' || d == '|' || d == '^' || d == '%' || d == '=' || d == '!' || d == '~')
         break;
       q++;
     }
@@ -547,6 +560,12 @@ static bool next_tok(lex_t *L) {
       while (q < L->end && is_ident_char(*q))
         q++;
     }
+    /* Fully qualified procedure/local references, e.g. foo::bar. */
+    while (L->end-q>=3 && q[0]==':' && q[1]==':' &&
+           (is_ident_start(q[2]) || q[2]=='@')) {
+      q+=3;
+      while (q<L->end && is_ident_char(*q)) q++;
+    }
     t.k = TK_IDENT;
     t.lex.p = s;
     t.lex.len = (size_t)(q - s);
@@ -562,8 +581,8 @@ static bool next_tok(lex_t *L) {
       const char *w  = (kl > 0 && kw[0] == '.') ? kw + 1 : kw;
       size_t      wl = (kl > 0 && kw[0] == '.') ? kl - 1 : kl;
       /* case-fold comparison helper: tolower each char */
-#define KW_EQ2(a,b)   ((w[0]|32)==(a) && (w[1]|32)==(b) && wl==2)
-#define KW_EQ3(a,b,d) ((w[0]|32)==(a) && (w[1]|32)==(b) && (w[2]|32)==(d) && wl==3)
+#define KW_EQ2(a,b)   (wl==2 && (w[0]|32)==(a) && (w[1]|32)==(b))
+#define KW_EQ3(a,b,d) (wl==3 && (w[0]|32)==(a) && (w[1]|32)==(b) && (w[2]|32)==(d))
       if      (KW_EQ2('o','r'))           t.k = TK_OROR;
       else if (KW_EQ3('a','n','d'))       t.k = TK_ANDAND;
       else if (KW_EQ3('n','o','t'))       t.k = TK_BANG;
@@ -680,7 +699,7 @@ static bool nud(lex_t *L, tok_t t, expr_val_t *out) {
           return false;
         }
         // Advance past '(' so parse_expr_bp starts at the inner expression
-        next_tok(L);
+        if (!next_tok(L)) return false;
         expr_val_t inner = {0};
         if (!parse_expr_bp(L, 0, &inner)) {
           expr_val_free(&inner);
@@ -695,7 +714,7 @@ static bool nud(lex_t *L, tok_t t, expr_val_t *out) {
           return false;
         }
         // Advance past ')' so the caller's lookahead is correct
-        next_tok(L);
+        if (!next_tok(L)) { expr_val_free(&inner); return false; }
         if (inner.kind != EXPR_VAL_NUM) {
           diag_addf(L->diags, DIAG_ERROR, L->file, L->line_no, t.col,
                     (unsigned)t.lex.len,
@@ -1006,6 +1025,9 @@ static bool led(lex_t *L, tok_t op, expr_val_t *left, expr_val_t *out) {
       expr_val_free(&right);
       return val_set_str_owned(out, b, n);
     }
+    if (L->allow_undef && L->unresolved) {
+      expr_val_free(left); expr_val_free(&right); return val_set_num(out,0);
+    }
     int64_t n;
     if (__builtin_add_overflow(left->num,right.num,&n)) {
       diag_addf(L->diags,DIAG_ERROR,L->file,L->line_no,op.col,1,"integer overflow");
@@ -1024,6 +1046,9 @@ static bool led(lex_t *L, tok_t op, expr_val_t *left, expr_val_t *out) {
     return false;
   }
 
+  if (L->allow_undef && L->unresolved) {
+    expr_val_free(left); expr_val_free(&right); return val_set_num(out,0);
+  }
   int64_t n = left->num;
   if (op.k == TK_ANDAND)
     n = ((left->num != 0) && (right.num != 0)) ? 1 : 0;
@@ -1169,7 +1194,7 @@ static bool parse_expr_bp_inner(lex_t *L, int rbp, expr_val_t *out) {
  * ret: false on error (diagnostic emitted) */
 bool expr_eval(const char *file, unsigned line_no, unsigned base_col, sv_t src,
                const symtab_t *syms,
-               const uint16_t* anon_addrs, size_t anon_count, size_t anon_here,
+               const uint32_t* anon_addrs, size_t anon_count, size_t anon_here,
                bool allow_undef, bool *out_unresolved,
                expr_val_t *out, diags_t *diags,
                const char *proc_name, const char *parent_label) {
@@ -1210,12 +1235,14 @@ bool expr_eval(const char *file, unsigned line_no, unsigned base_col, sv_t src,
   expr_val_t v = {0};
   if (!parse_expr_bp(&L, 0, &v)) {
     expr_val_free(&v);
+    if (L.cur.k==TK_STR) free((void *)(intptr_t)L.cur.num);
     return false;
   }
   if (L.cur.k != TK_EOF) {
     diag_addf(diags, DIAG_ERROR, L.file, line_no, L.cur.col,
               (unsigned)(L.cur.lex.len ? L.cur.lex.len : 1),
               "unexpected trailing tokens in expression");
+    if (L.cur.k==TK_STR) free((void *)(intptr_t)L.cur.num);
     expr_val_free(&v);
     return false;
   }

@@ -16,6 +16,7 @@ void simcfg_defaults(simcfg_t *cfg) {
     cfg->acia_enable    = true;
     cfg->acia_base      = 0x9020;
     cfg->acia_tcp_port  = 6551;
+    snprintf(cfg->acia_tcp_address,sizeof(cfg->acia_tcp_address),"%s",ACIA_TCP_DEFAULT_ADDRESS);
     cfg->acia_transport = 0;
     cfg->acia_w65c51n_tx_fault = true;
     cfg->acia_model = ACIA_MODEL_GENERIC_6551;
@@ -53,12 +54,25 @@ static bool parse_bool(const char *s) {
 }
 
 bool simcfg_load(simcfg_t *cfg, const char *path) {
-    FILE *f = fopen(path, "r");
+    if (!cfg || !path || !*path) return false;
+    FILE *f = fopen(path, "rb");
     if (!f) return false;
 
+    simcfg_t candidate=*cfg, *dest=cfg;
+    cfg=&candidate;
     bool explicit_model = false, legacy_present = false, legacy_fault = false;
-    char line[512];
-    while (fgets(line, sizeof(line), f)) {
+    bool ok=true;
+    char line[1024];
+    for (;;) {
+        size_t len=0;
+        int ch;
+        while ((ch=fgetc(f))!=EOF && ch!='\n') {
+            if (!ch || len==sizeof(line)-1) { ok=false; break; }
+            line[len++]=(char)ch;
+        }
+        if (!ok || ferror(f)) { ok=false; break; }
+        if (ch==EOF && !len) break;
+        line[len]=0;
         char *s = strip(line);
         if (!*s || *s == '#') continue;
 
@@ -99,6 +113,12 @@ bool simcfg_load(simcfg_t *cfg, const char *path) {
         else if (!strcmp(key,"acia_enable"))    cfg->acia_enable   = parse_bool(val);
         else if (!strcmp(key,"acia_base"))      cfg->acia_base     = parse_hex(val);
         else if (!strcmp(key,"acia_tcp_port"))  cfg->acia_tcp_port = atoi(val);
+        else if (!strcmp(key,"acia_tcp_address")) {
+            if (acia_ipv4_parse(val,NULL))
+                snprintf(cfg->acia_tcp_address,sizeof(cfg->acia_tcp_address),"%s",val);
+            else
+                cfg->acia_tcp_address[0] = 0; /* fail closed; never silently widen binding */
+        }
         else if (!strcmp(key,"acia_model")) {
             if (!strcasecmp(val,"w65c51s")) { cfg->acia_model = ACIA_MODEL_W65C51S; explicit_model = true; }
             else if (!strcasecmp(val,"w65c51n")) { cfg->acia_model = ACIA_MODEL_W65C51N; explicit_model = true; }
@@ -112,39 +132,54 @@ bool simcfg_load(simcfg_t *cfg, const char *path) {
             cfg->acia_w65c51n_tx_fault = legacy_fault;
         }
         else if (!strcmp(key,"acia_transport")) cfg->acia_transport = !strcmp(val,"serial") ? 1 : 0;
-        else if (!strcmp(key,"acia_serial_device")) snprintf(cfg->acia_serial_device,sizeof(cfg->acia_serial_device),"%s",val);
+        else if (!strcmp(key,"acia_serial_device")) {
+            if (strlen(val)>=sizeof(cfg->acia_serial_device)) { ok=false; break; }
+            strcpy(cfg->acia_serial_device,val);
+        }
         else if (!strcmp(key,"simio_enable"))   cfg->simio_enable  = parse_bool(val);
         else if (!strcmp(key,"simio_tx_addr"))  cfg->simio_tx_addr = parse_hex(val);
         else if (!strcmp(key,"simio_rx_addr"))  cfg->simio_rx_addr = parse_hex(val);
+        else if (!strcmp(key,"console_cursor")) {
+            cfg->console_cursor_mode=!strcmp(val,"always")?CURSOR_ALWAYS:
+                !strcmp(val,"never")?CURSOR_NEVER:CURSOR_AUTO;
+        }
         else if (!strcmp(key,"debug_window"))   cfg->debug_window  = parse_bool(val);
         else if (!strcmp(key,"on_rts"))         cfg->on_rts        = atoi(val);
         else if (!strcmp(key,"on_brk"))         cfg->on_brk        = atoi(val);
         else if (!strcmp(key,"stp_on_db"))      cfg->stp_on_db     = parse_bool(val);
-        else if (!strcmp(key,"last_profile"))   snprintf(cfg->last_profile,
-                                                     sizeof(cfg->last_profile),
-                                                     "%s", val);
+        else if (!strcmp(key,"last_profile")) {
+            if (strlen(val)>=sizeof(cfg->last_profile)) { ok=false; break; }
+            strcpy(cfg->last_profile,val);
+        }
         else {
             /* ROM slots: rom0_file, rom0_addr, rom0_bank, rom0_enable, etc. */
             for (int i = 0; i < SIMCFG_MAX_ROMS; i++) {
-                char prefix[8];
+                char prefix[32];
                 snprintf(prefix, sizeof(prefix), "rom%d_", i);
                 if (strncmp(key, prefix, strlen(prefix)) != 0) continue;
                 const char *sub = key + strlen(prefix);
-                if      (!strcmp(sub,"file"))   snprintf(cfg->roms[i].path, 512, "%s", val);
+                if      (!strcmp(sub,"file")) {
+                    if (strlen(val)>=sizeof(cfg->roms[i].path)) { ok=false; break; }
+                    strcpy(cfg->roms[i].path,val);
+                }
                 else if (!strcmp(sub,"addr"))   cfg->roms[i].load_addr = parse_hex(val);
                 else if (!strcmp(sub,"bank"))   cfg->roms[i].bank      = parse_hex(val);
                 else if (!strcmp(sub,"enable")) cfg->roms[i].enabled   = parse_bool(val);
                 break;
             }
+            if (!ok) break;
         }
     }
-    fclose(f);
+    if (fclose(f)!=0) ok=false;
+    if (!ok) return false;
     if (!explicit_model && legacy_present)
         cfg->acia_model = legacy_fault ? ACIA_MODEL_W65C51N : ACIA_MODEL_GENERIC_6551;
+    *dest=candidate;
     return true;
 }
 
 bool simcfg_save(const simcfg_t *cfg, const char *path) {
+    if (!cfg || !path || !*path) return false;
     FILE *f = fopen(path, "w");
     if (!f) return false;
 
@@ -177,6 +212,7 @@ bool simcfg_save(const simcfg_t *cfg, const char *path) {
     fprintf(f, "acia_enable   = %d\n", cfg->acia_enable ? 1 : 0);
     fprintf(f, "acia_base     = %04X\n", cfg->acia_base);
     fprintf(f, "acia_tcp_port = %d\n", cfg->acia_tcp_port);
+    fprintf(f, "acia_tcp_address = %s\n", cfg->acia_tcp_address);
     fprintf(f, "acia_w65c51n_tx_fault = %d\n", cfg->acia_w65c51n_tx_fault);
     fprintf(f, "acia_model = %s\n", cfg->acia_model == ACIA_MODEL_W65C51N ? "w65c51n" :
         cfg->acia_model == ACIA_MODEL_W65C51S ? "w65c51s" : "generic6551");
@@ -185,7 +221,8 @@ bool simcfg_save(const simcfg_t *cfg, const char *path) {
 
     fprintf(f, "simio_enable  = %d\n", cfg->simio_enable ? 1 : 0);
     fprintf(f, "simio_tx_addr = %04X\n", cfg->simio_tx_addr);
-    fprintf(f, "simio_rx_addr = %04X\n\n", cfg->simio_rx_addr);
+    fprintf(f, "simio_rx_addr = %04X\n", cfg->simio_rx_addr);
+    fprintf(f, "console_cursor = %s\n\n",cfg->console_cursor_mode==CURSOR_ALWAYS?"always":cfg->console_cursor_mode==CURSOR_NEVER?"never":"auto");
 
     fprintf(f, "debug_window  = %d\n", cfg->debug_window ? 1 : 0);
     fprintf(f, "on_rts        = %d\n", cfg->on_rts);  /* 0=push-reset-vec, 1=halt */
@@ -194,6 +231,7 @@ bool simcfg_save(const simcfg_t *cfg, const char *path) {
     if (cfg->last_profile[0])
         fprintf(f, "last_profile  = %s\n", cfg->last_profile);
 
-    fclose(f);
-    return true;
+    bool ok=!ferror(f);
+    if (fclose(f)!=0) ok=false;
+    return ok;
 }

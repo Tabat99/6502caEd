@@ -2,20 +2,28 @@
 #include "mini_memory.h"
 #include <stdio.h>
 
+static inline void mini_memory_discard(sim_win_t *w) {
+    w->mini_dirty=false;w->mini_message[0]=0;
+    memset(w->mini_pending,0,sizeof w->mini_pending);
+}
+
 /* Four bytes per row; debugger reads must never acknowledge peripheral I/O. */
 static void mini_memory_refresh(sim_win_t *w) {
     if (!w->mini_status) return;
-    uint8_t bytes[128]={0}; bool valid[128]={0};
+    uint8_t bytes[128]={0}; bool valid[128]={0}, writable[128]={0};
     pthread_mutex_lock(&w->sim.state_lock);
-    bool editable=!w->sim.running || w->sim.paused;
-    uint32_t limit=w->sim.mem.ram_size?(uint32_t)w->sim.mem.ram_size-1:0;
-    for(unsigned block=0;block<16;block++) {
-        unsigned offset=block*8;
-        if(w->mini_base>UINT32_MAX-offset) continue;
-        unsigned mask=mini_memory_read(&w->sim,&w->profile,w->mini_base+offset,bytes+offset);
-        for(unsigned i=0;i<8;i++) valid[offset+i]=(mask&(1u<<i))!=0;
+    bool editable=!w->sim.instruction_active && (!w->sim.running || w->sim.paused);
+    uint32_t limit=mini_memory_limit(&w->sim);
+    bool base_changed=w->mini_base>limit;
+    if(base_changed) {w->mini_base=0;w->mini_dirty=false;w->mini_message[0]=0;}
+    for(unsigned i=0;i<128;i++) {
+        if(w->mini_base>UINT32_MAX-i || w->mini_base+i>limit) continue;
+        uint32_t addr=w->mini_base+i;
+        writable[i]=mini_memory_pointer(&w->sim,&w->profile,addr)!=NULL;
+        valid[i]=mem_debug_try_read(&w->sim.mem,addr,&bytes[i]);
     }
     pthread_mutex_unlock(&w->sim.state_lock);
+    if(base_changed) gtk_editable_set_text(GTK_EDITABLE(w->mini_address),"0000");
     if(!editable || !w->mini_dirty) memset(w->mini_pending,0,sizeof(w->mini_pending));
     if(!editable) w->mini_dirty=false;
     w->mini_sync=true;
@@ -28,16 +36,18 @@ static void mini_memory_refresh(sim_win_t *w) {
         gtk_label_set_text(GTK_LABEL(w->mini_rows[r]),address);
         for(unsigned c=0;c<4;c++) {
             unsigned i=r*4+c;
-            if(i<8 && valid[i]) w->mini_mask|=1u<<i;
-            if(!valid[i]) w->mini_pending[i]=false;
+            if(i<8 && writable[i]) w->mini_mask|=1u<<i;
+            if(!writable[i]) w->mini_pending[i]=false;
             if(!w->mini_pending[i]) {
                 char text[3];snprintf(text,sizeof(text),"%02X",bytes[i]);
-                gtk_editable_set_text(GTK_EDITABLE(w->mini_bytes[i]),valid[i]?text:"--");
+                const char *shown=valid[i]?text:"--";
+                if(strcmp(gtk_editable_get_text(GTK_EDITABLE(w->mini_bytes[i])),shown))
+                    gtk_editable_set_text(GTK_EDITABLE(w->mini_bytes[i]),shown);
             }
             uint32_t shown=bytes[i];
             if(w->mini_pending[i] && !mini_memory_parse_hex(gtk_editable_get_text(GTK_EDITABLE(w->mini_bytes[i])),255,&shown)) shown=0;
             ascii[c]=valid[i]?(shown>=32 && shown<=126?(char)shown:'.'):' ';
-            gtk_widget_set_sensitive(w->mini_bytes[i],editable && valid[i]);
+            gtk_widget_set_sensitive(w->mini_bytes[i],editable && writable[i]);
         }
         ascii[4]=0;gtk_label_set_text(GTK_LABEL(w->mini_ascii[r]),ascii);
     }
@@ -58,8 +68,8 @@ static void mini_memory_changed(GtkEditable *entry,gpointer ud) {
 static void mini_memory_go(GtkWidget *button,gpointer ud) {
     (void)button;sim_win_t *w=ud;uint32_t addr;
     pthread_mutex_lock(&w->sim.state_lock);
-    bool editable=!w->sim.running || w->sim.paused;
-    uint32_t limit=w->sim.mem.ram_size?(uint32_t)w->sim.mem.ram_size-1:0;
+    bool editable=!w->sim.instruction_active && (!w->sim.running || w->sim.paused);
+    uint32_t limit=mini_memory_limit(&w->sim);
     pthread_mutex_unlock(&w->sim.state_lock);
     if(!editable) snprintf(w->mini_message,sizeof(w->mini_message),"Pause/stop to change the address.");
     else if(!mini_memory_parse_hex(gtk_editable_get_text(GTK_EDITABLE(w->mini_address)),limit,&addr))
@@ -70,8 +80,8 @@ static void mini_memory_go(GtkWidget *button,gpointer ud) {
 static void mini_memory_page(GtkButton *button,gpointer ud) {
     sim_win_t *w=ud;
     pthread_mutex_lock(&w->sim.state_lock);
-    bool editable=!w->sim.running || w->sim.paused;
-    uint32_t limit=w->sim.mem.ram_size?(uint32_t)w->sim.mem.ram_size-1:0;
+    bool editable=!w->sim.instruction_active && (!w->sim.running || w->sim.paused);
+    uint32_t limit=mini_memory_limit(&w->sim);
     pthread_mutex_unlock(&w->sim.state_lock);
     if(!editable) return;
     uint64_t addr=GTK_WIDGET(button)==w->mini_prev?(w->mini_base>=128?w->mini_base-128:0):(uint64_t)w->mini_base+128;
@@ -89,7 +99,7 @@ static void mini_memory_commit(GtkButton *button,gpointer ud) {
         bytes[i]=(uint8_t)v;
     }
     pthread_mutex_lock(&w->sim.state_lock);
-    bool ok=!w->sim.running || w->sim.paused;
+    bool ok=!w->sim.instruction_active && (!w->sim.running || w->sim.paused);
     for(unsigned i=0;ok && i<128;i++) if(w->mini_pending[i])
         ok=w->mini_base<=UINT32_MAX-i && (targets[i]=mini_memory_pointer(&w->sim,&w->profile,w->mini_base+i))!=NULL;
     if(ok) for(unsigned block=0;block<16;block++) {
@@ -156,6 +166,6 @@ static GtkWidget *build_mini_memory(sim_win_t *w) {
     w->mini_status=gtk_label_new("");gtk_label_set_wrap(GTK_LABEL(w->mini_status),TRUE);
     gtk_label_set_max_width_chars(GTK_LABEL(w->mini_status),28);gtk_label_set_xalign(GTK_LABEL(w->mini_status),0.0f);
     gtk_box_append(GTK_BOX(box),w->mini_status);
-    gtk_widget_set_tooltip_text(frame,"4 bytes per row, 128 bytes per page. Scroll within a page; Prev/Next changes page. I/O and unmapped bytes show --. Hex editing unlocks when paused/stopped. Write commits pending edits; navigation discards them.");
+    gtk_widget_set_tooltip_text(frame,"4 bytes per row, 128 bytes per page. Scroll within a page; Prev/Next changes page. Readable I/O is displayed read-only using safe peeks; unreadable/unmapped bytes show --. Hex editing unlocks when paused/stopped. Write commits pending edits; navigation discards them.");
     mini_memory_refresh(w);return frame;
 }

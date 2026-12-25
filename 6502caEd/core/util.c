@@ -67,6 +67,7 @@ bool parse_int_literal(sv_t tok, int64_t* out) {
     if (i >= tok.len) return false;
 
     int64_t v = 0;
+    bool have_digit = false;
     for (; i < tok.len; ++i) {
         char c = tok.p[i];
         if (c == '_') continue;  /* allow underscore separators */
@@ -74,8 +75,10 @@ bool parse_int_literal(sv_t tok, int64_t* out) {
         if (d < 0 || d >= base) return false;
         if (v > (INT64_MAX - d) / base) return false;
         v = v * base + d;
+        have_digit = true;
     }
-    *out = v;
+    if (!have_digit) return false;
+    if (out) *out = v;
     return true;
 }
 

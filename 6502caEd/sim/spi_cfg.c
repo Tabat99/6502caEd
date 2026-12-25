@@ -17,11 +17,13 @@ static const uint64_t size_table[SD_SIZE_COUNT] = {
     8192ULL * 1024 * 1024,           /* 8GB   */
     16384ULL* 1024 * 1024,           /* 16GB  */
     32768ULL* 1024 * 1024,           /* 32GB  */
+    64ULL << 30, 128ULL << 30, 256ULL << 30, 512ULL << 30, 1ULL << 40, 2ULL << 40,
 };
 
 static const char *size_labels[SD_SIZE_COUNT] = {
     "128KB","512KB","2MB","32MB","128MB","512MB",
-    "1GB","2GB","4GB","8GB","16GB","32GB"
+    "1GB","2GB","4GB","8GB","16GB","32GB",
+    "64GiB","128GiB","256GiB","512GiB","1TiB","2TiB"
 };
 
 uint64_t sd_size_bytes(sd_size_id_t id) {

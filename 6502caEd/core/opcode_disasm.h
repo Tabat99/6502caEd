@@ -61,6 +61,10 @@ static inline op_t opcode_decode(unsigned cpu, uint8_t opcode,
     for (size_t i=sizeof g_ops/sizeof *g_ops; i>0; --i)
         if (g_ops[i-1].opcode==opcode && (g_ops[i-1].cpu_mask&mask))
             return g_ops[i-1];
+    if (cpu==OP_CPU_65C02)
+        for(size_t i=0;i<sizeof g_cmos_nops/sizeof *g_cmos_nops;i++)
+            if(g_cmos_nops[i].opcode==opcode) return g_cmos_nops[i];
+    if (cpu==OP_CPU_6502 && allow_undoc && opcode==0xeb) return disasm_extras[0];
     if (cpu==OP_CPU_6502 && allow_undoc)
         for (size_t i=0;i<sizeof g_ops_undoc/sizeof *g_ops_undoc;++i)
             if (g_ops_undoc[i].opcode==opcode) return g_ops_undoc[i];

@@ -28,6 +28,8 @@ typedef struct {
     sym_entry_t* entries;
     size_t cap;    /* allocated slot count (power of two)  */
     size_t count;  /* number of occupied slots             */
+    bool (*resolve_missing)(void *context, sv_t key, int32_t *value);
+    void *resolve_context;
 } symtab_t;
 
 /* Initialise an empty symbol table (pre-allocates 256 slots).

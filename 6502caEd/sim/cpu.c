@@ -1,6 +1,7 @@
-/* cpu.c — cycle-accurate 6502/65C02/65816 emulation core
+/* cpu.c — instruction-timed 6502/65C02/65816 emulation core
  *
- * Cycle counts per opcode match the original hardware datasheets.
+ * Instruction totals follow the selected CPU family. Bus accesses are
+ * ordered within an instruction but peripherals tick at its boundary.
  * Undocumented 6502 opcodes are included (NOPs, LAX, SAX, etc.).
  * 65816 data instructions use width-aware addressing and arithmetic.
  */
@@ -116,6 +117,17 @@ static void arithmetic(cpu_state_t *c, uint16_t op, bool wide, bool sub) {
         cout = sub ? !chain : !!chain;
         if (!sub) overflow = (~(a^b)&(a^intermediate)&sign)!=0;
         result = adjusted;
+        /* WDC 65C02 SBC applies a low-digit correction to the entire
+         * binary difference. For invalid BCD digits this can borrow again
+         * from the upper digit; NMOS and 65816 isolate the digit correction.
+         * Valid packed decimal operands produce the same result on all. */
+        if (sub && c->type == CPU_65C02) {
+            int corrected = bin;
+            if ((int)(a & 15) - (int)(b & 15) - (int)(1-carry) < 0)
+                corrected -= 6;
+            if (bin < 0) corrected -= 0x60;
+            result = (unsigned)corrected & mask;
+        }
         /* NMOS exposes binary Z and pre-adjust N on ADC, binary N/Z on SBC. */
         if (c->type == CPU_6502) {
             flag_result = (sub ? (unsigned)bin : intermediate) & mask;
@@ -144,6 +156,20 @@ static void cmp16(cpu_state_t *c, uint16_t reg, uint16_t op) {
          | (r & 0x8000 ? FLAG_N : 0)
          | ((r & 0xFFFF) == 0 ? FLAG_Z : 0)
          | (r >= 0 ? FLAG_C : 0);
+}
+
+/* Operand phase of a memory read-modify-write. NMOS rewrites the old
+ * byte; the shared WDC 65C02 model reads it a second time (the first
+ * value is latched). These are observable accesses, not extra cycles:
+ * the existing instruction totals already include the modify cycle. */
+static uint8_t rmw_read8(cpu_state_t *c, uint32_t ea, cpu_read_fn rd,
+                         cpu_write_fn wr, void *ud) {
+    uint8_t old=rd(ea,ud);
+    if (c->type==CPU_6502 || (c->type==CPU_65816 && c->emulation))
+        wr(ea,old,ud);
+    else if (c->type==CPU_65C02)
+        (void)rd(ea,ud);
+    return old;
 }
 
 /* 65816 data addressing: direct page and stack are in bank zero;
@@ -203,6 +229,19 @@ static uint16_t read816(ea816_t e, bool wide, cpu_read_fn rd, void *ud) {
 static void write816(ea816_t e, bool wide, uint16_t v, cpu_write_fn wr, void *ud) {
     wr(e.addr,LO(v),ud);
     if (wide) wr(next816(e),HI(v),ud);
+}
+/* 65816 native modify cycles are internal (VDA/VPA inactive).
+ * Emulation mode retains the NMOS double-write operand sequence.
+ * Wide native RMW writes the high byte first, unlike ordinary stores. */
+static uint16_t rmw_read816(cpu_state_t *c, ea816_t e, bool wide,
+                            cpu_read_fn rd, cpu_write_fn wr, void *ud) {
+    if (c->emulation) return rmw_read8(c,e.addr,rd,wr,ud);
+    return read816(e,wide,rd,ud);
+}
+static void rmw_write816(ea816_t e, bool wide, uint16_t v,
+                         cpu_write_fn wr, void *ud) {
+    if (wide) wr(next816(e),HI(v),ud);
+    wr(e.addr,LO(v),ud);
 }
 static void nz816(cpu_state_t *c, uint16_t v, bool wide) {
     if (wide) set_nz16(c,v); else set_nz8(c,(uint8_t)v);
@@ -304,9 +343,9 @@ static int alu816(cpu_state_t *c, uint8_t op, bool m8, bool x8,
         c->P=(c->P&~FLAG_Z)|((a&v)?0:FLAG_Z); return cycles+wide;
     case 0x04: case 0x0c: case 0x14: case 0x1c:
         e=address816(c,(op&8)?13:5,true,x8,rd,ud,&cycles);
-        v=read816(e,wide,rd,ud);
+        v=rmw_read816(c,e,wide,rd,wr,ud);
         c->P=(c->P&~FLAG_Z)|((a&v)?0:FLAG_Z);
-        write816(e,wide,(op&16)?v&~a:v|a,wr,ud); return cycles+2+2*wide;
+        rmw_write816(e,wide,(op&16)?v&~a:v|a,wr,ud); return cycles+2+2*wide;
     }
     /* Accumulator and memory increment/decrement and shift/rotate. */
     bool acc=op==0x1a||op==0x3a||op==0x0a||op==0x2a||op==0x4a||op==0x6a;
@@ -315,7 +354,7 @@ static int alu816(cpu_state_t *c, uint8_t op, bool m8, bool x8,
     if (acc) v=wide?a:LO(a);
     else {
         mode=mode==6?5:mode==14?13:mode==22?21:29;
-        e=address816(c,mode,true,x8,rd,ud,&cycles); v=read816(e,wide,rd,ud);
+        e=address816(c,mode,true,x8,rd,ud,&cycles); v=rmw_read816(c,e,wide,rd,wr,ud);
     }
     unsigned sign=wide?0x8000:0x80, mask=wide?0xffff:0xff;
     bool carry=(c->P&FLAG_C)!=0, out=false;
@@ -332,7 +371,7 @@ static int alu816(cpu_state_t *c, uint8_t op, bool m8, bool x8,
     }
     v &= mask;
     if(acc) { set_a816(c,v,wide); return 2; }
-    write816(e,wide,v,wr,ud); nz816(c,v,wide);
+    rmw_write816(e,wide,v,wr,ud); nz816(c,v,wide);
     return cycles+2+2*wide;
 }
 
@@ -476,6 +515,45 @@ static int nmos_extra(cpu_state_t *c,uint8_t op,cpu_read_fn rd,cpu_write_fn wr,v
     int cyc=0,extra=0;
     if(op==0xdb && c->stp_on_db) return 0;
     switch(op) {
+    /* Deterministic representative NMOS model. XAA uses a fixed $EE
+     * internal mask; actual unstable opcodes differ between chips. */
+    case 0x0b: case 0x2b: {
+        uint8_t v=LO(c->A)&fetch8(c,rd,ud);
+        c->A=v;set_nz8(c,v);c->P=(c->P&~FLAG_C)|((v&0x80)?FLAG_C:0);
+        return 2;
+    }
+    case 0x4b: c->A=do_lsr(c,LO(c->A)&fetch8(c,rd,ud));return 2;
+    case 0x6b: {
+        uint8_t a=LO(c->A)&fetch8(c,rd,ud);
+        uint8_t v=(a>>1)|((c->P&FLAG_C)?0x80:0);
+        set_nz8(c,v);
+        c->P=(c->P&~(FLAG_C|FLAG_V))|(((v^(v<<1))&0x40)?FLAG_V:0);
+        if(c->P&FLAG_D) {
+            if((a&15)+(a&1)>5) v=(v&0xf0)|((v+6)&15);
+            if((a&0xf0)+(a&0x10)>0x50) {v+=0x60;c->P|=FLAG_C;}
+        } else if(v&0x40) c->P|=FLAG_C;
+        c->A=v;return 2;
+    }
+    case 0x8b: c->A=(LO(c->A)|0xee)&LO(c->X)&fetch8(c,rd,ud);set_nz8(c,LO(c->A));return 2;
+    case 0xcb: {
+        unsigned a=LO(c->A&c->X),v=fetch8(c,rd,ud);
+        c->X=(uint8_t)(a-v);set_nz8(c,LO(c->X));
+        c->P=(c->P&~FLAG_C)|(a>=v?FLAG_C:0);return 2;
+    }
+    case 0xbb: {
+        base=fetch16(c,rd,ud);extra=addr_absy(c,base,&ea);
+        uint8_t v=rd(ea,ud)&LO(c->SP);c->A=c->X=c->SP=v;set_nz8(c,v);return 4+extra;
+    }
+    case 0x93: case 0x9f: case 0x9b: case 0x9c: case 0x9e: {
+        if(op==0x93) base=rd16_bug(fetch8(c,rd,ud),rd,ud);
+        else base=fetch16(c,rd,ud);
+        extra=op==0x9c?addr_absx(c,base,&ea):addr_absy(c,base,&ea);
+        uint8_t v=op==0x9c?LO(c->Y):op==0x9e?LO(c->X):LO(c->A&c->X);
+        if(op==0x9b)c->SP=v;
+        v&=(uint8_t)(HI(base)+1);
+        if(extra) ea=WORD(LO(ea),v);
+        wr(ea,v,ud);return op==0x93?6:5;
+    }
     case 0x02:case 0x12:case 0x22:case 0x32:case 0x42:case 0x52:
     case 0x62:case 0x72:case 0x92:case 0xb2:case 0xd2:case 0xf2:
         c->jammed=c->stopped=true; c->PC=(uint16_t)(c->PC-1); return 2;
@@ -503,7 +581,7 @@ static int nmos_extra(cpu_state_t *c,uint8_t op,cpu_read_fn rd,cpu_write_fn wr,v
     default:return 0;
     }
     if(sax){wr(ea,LO(c->A&c->X),ud);return cyc;}
-    uint8_t v=rd(ea,ud);
+    uint8_t v=rmw?rmw_read8(c,ea,rd,wr,ud):rd(ea,ud);
     if(lax){c->A=c->X=v;set_nz8(c,v);return cyc+extra;}
     switch(family){
     case 0:v=do_asl(c,v);wr(ea,v,ud);c->A=LO(c->A|v);set_nz8(c,LO(c->A));break;
@@ -532,7 +610,11 @@ int cpu_step(cpu_state_t *cpu, cpu_read_fn rd, cpu_write_fn wr, void *ud) {
 
     /* RESET overrides every halt state, including STP/WAI/JAM. */
     if (c->reset) {
+        /* A hardware reset event consumes cycles on the existing timeline.
+         * The explicit UI/API reset still starts a fresh counter. */
+        uint64_t before=c->cycles;
         cpu_reset(c,rd,ud);
+        c->cycles=before+7;
         return 7;
     }
     if (c->jammed) { c->stopped=true; c->cycles++; return 1; }
@@ -569,14 +651,29 @@ int cpu_step(cpu_state_t *cpu, cpu_read_fn rd, cpu_write_fn wr, void *ud) {
     } else if(c->type==CPU_65C02) {
         /* Rockwell/WDC bit instructions. */
         if((op&15)==7 || (op&15)==15){
-            uint8_t zp=fetch8(c,rd,ud),v=rd(zp,ud),mask=1u<<((op>>4)&7);
+            uint8_t zp=fetch8(c,rd,ud),mask=1u<<((op>>4)&7);
+            uint8_t v=(op&15)==7?rmw_read8(c,zp,rd,wr,ud):rd(zp,ud);
             int n=5;
             if((op&15)==7){wr(zp,op&0x80?v|mask:v&~mask,ud);}
             else {int8_t off=fetch8(c,rd,ud);n+=do_branch(c,!!(v&mask)==!!(op&0x80),off);}
             c->cycles+=n;return n;
         }
-        if(!(cmos_legal[op>>3]&(1u<<(op&7))) && op!=0xcb && op!=0xdb)
-            return unsupported(c,op);
+        if(!(cmos_legal[op>>3]&(1u<<(op&7))) && op!=0xcb && op!=0xdb) {
+            /* WDC W65C02S reserved NOPs (length and instruction timing).
+             * Address-only dummy accesses are not fully modelled. */
+            int n=0,bytes=1;
+            switch(op) {
+            case 0x02:case 0x22:case 0x42:case 0x62:case 0x82:case 0xc2:case 0xe2:n=2;bytes=2;break;
+            case 0x44:n=3;bytes=2;break;
+            case 0x54:case 0xd4:case 0xf4:n=4;bytes=2;break;
+            case 0x5c:n=8;bytes=3;break;
+            case 0xdc:case 0xfc:n=4;bytes=3;break;
+            default:if((op&15)==3||(op&15)==11)n=1;break;
+            }
+            if(!n)return unsupported(c,op);
+            for(int i=1;i<bytes;i++)(void)fetch8(c,rd,ud);
+            c->cycles+=n;return n;
+        }
     }
     int cyc = 2; /* minimum */
     int page_cycles = 0; /* separate from opcode's base cycle assignment */
@@ -737,7 +834,7 @@ int cpu_step(cpu_state_t *cpu, cpu_read_fn rd, cpu_write_fn wr, void *ud) {
             c->P = pop8_816(c, rd, ud);
             /* In native mode, M and X can be 0; don't force them */
         } else {
-            c->P = pop8(c, rd, ud) | FLAG_U;
+            c->P = (pop8(c, rd, ud) | FLAG_U) & ~FLAG_B;
         }
         cyc = 4;
     } break;
@@ -864,14 +961,14 @@ int cpu_step(cpu_state_t *cpu, cpu_read_fn rd, cpu_write_fn wr, void *ud) {
 
     /* ------------------------------------------------------------------ */
     /* INC/DEC */
-    case 0xE6: { uint16_t ea=ZP;  uint8_t v=rd(ea,ud)+1; wr(ea,v,ud); set_nz8(c,v); cyc=5; } break;
-    case 0xF6: { uint16_t ea=ZPX; uint8_t v=rd(ea,ud)+1; wr(ea,v,ud); set_nz8(c,v); cyc=6; } break;
-    case 0xEE: { uint16_t ea=ABS; uint8_t v=rd(ea,ud)+1; wr(ea,v,ud); set_nz8(c,v); cyc=6; } break;
-    case 0xFE: { uint16_t ea=ABSX_w; uint8_t v=rd(ea,ud)+1; wr(ea,v,ud); set_nz8(c,v); cyc=7; } break;
-    case 0xC6: { uint16_t ea=ZP;  uint8_t v=rd(ea,ud)-1; wr(ea,v,ud); set_nz8(c,v); cyc=5; } break;
-    case 0xD6: { uint16_t ea=ZPX; uint8_t v=rd(ea,ud)-1; wr(ea,v,ud); set_nz8(c,v); cyc=6; } break;
-    case 0xCE: { uint16_t ea=ABS; uint8_t v=rd(ea,ud)-1; wr(ea,v,ud); set_nz8(c,v); cyc=6; } break;
-    case 0xDE: { uint16_t ea=ABSX_w; uint8_t v=rd(ea,ud)-1; wr(ea,v,ud); set_nz8(c,v); cyc=7; } break;
+    case 0xE6: { uint16_t ea=ZP;  uint8_t v=rmw_read8(c,ea,rd,wr,ud)+1; wr(ea,v,ud); set_nz8(c,v); cyc=5; } break;
+    case 0xF6: { uint16_t ea=ZPX; uint8_t v=rmw_read8(c,ea,rd,wr,ud)+1; wr(ea,v,ud); set_nz8(c,v); cyc=6; } break;
+    case 0xEE: { uint16_t ea=ABS; uint8_t v=rmw_read8(c,ea,rd,wr,ud)+1; wr(ea,v,ud); set_nz8(c,v); cyc=6; } break;
+    case 0xFE: { uint16_t ea=ABSX_w; uint8_t v=rmw_read8(c,ea,rd,wr,ud)+1; wr(ea,v,ud); set_nz8(c,v); cyc=7; } break;
+    case 0xC6: { uint16_t ea=ZP;  uint8_t v=rmw_read8(c,ea,rd,wr,ud)-1; wr(ea,v,ud); set_nz8(c,v); cyc=5; } break;
+    case 0xD6: { uint16_t ea=ZPX; uint8_t v=rmw_read8(c,ea,rd,wr,ud)-1; wr(ea,v,ud); set_nz8(c,v); cyc=6; } break;
+    case 0xCE: { uint16_t ea=ABS; uint8_t v=rmw_read8(c,ea,rd,wr,ud)-1; wr(ea,v,ud); set_nz8(c,v); cyc=6; } break;
+    case 0xDE: { uint16_t ea=ABSX_w; uint8_t v=rmw_read8(c,ea,rd,wr,ud)-1; wr(ea,v,ud); set_nz8(c,v); cyc=7; } break;
     /* INX/INY/DEX/DEY */
     case 0xE8: { uint8_t v=LO(c->X)+1; c->X=(c->X&0xFF00)|v; set_nz8(c,v); cyc=2; } break;
     case 0xC8: { uint8_t v=LO(c->Y)+1; c->Y=(c->Y&0xFF00)|v; set_nz8(c,v); cyc=2; } break;
@@ -884,28 +981,28 @@ int cpu_step(cpu_state_t *cpu, cpu_read_fn rd, cpu_write_fn wr, void *ud) {
     /* ------------------------------------------------------------------ */
     /* Shifts */
     case 0x0A: { uint8_t v=do_asl(c,LO(c->A)); c->A=(c->A&0xFF00)|v; cyc=2; } break;
-    case 0x06: { uint16_t ea=ZP;  wr(ea,do_asl(c,rd(ea,ud)),ud); cyc=5; } break;
-    case 0x16: { uint16_t ea=ZPX; wr(ea,do_asl(c,rd(ea,ud)),ud); cyc=6; } break;
-    case 0x0E: { uint16_t ea=ABS; wr(ea,do_asl(c,rd(ea,ud)),ud); cyc=6; } break;
-    case 0x1E: { uint16_t ea=ABSX_w; wr(ea,do_asl(c,rd(ea,ud)),ud); cyc=7; } break;
+    case 0x06: { uint16_t ea=ZP;  wr(ea,do_asl(c,rmw_read8(c,ea,rd,wr,ud)),ud); cyc=5; } break;
+    case 0x16: { uint16_t ea=ZPX; wr(ea,do_asl(c,rmw_read8(c,ea,rd,wr,ud)),ud); cyc=6; } break;
+    case 0x0E: { uint16_t ea=ABS; wr(ea,do_asl(c,rmw_read8(c,ea,rd,wr,ud)),ud); cyc=6; } break;
+    case 0x1E: { uint16_t ea=(c->type==CPU_65C02)?ABSX_r:ABSX_w; wr(ea,do_asl(c,rmw_read8(c,ea,rd,wr,ud)),ud); cyc=c->type==CPU_65C02?6:7; } break;
 
     case 0x4A: { uint8_t v=do_lsr(c,LO(c->A)); c->A=(c->A&0xFF00)|v; cyc=2; } break;
-    case 0x46: { uint16_t ea=ZP;  wr(ea,do_lsr(c,rd(ea,ud)),ud); cyc=5; } break;
-    case 0x56: { uint16_t ea=ZPX; wr(ea,do_lsr(c,rd(ea,ud)),ud); cyc=6; } break;
-    case 0x4E: { uint16_t ea=ABS; wr(ea,do_lsr(c,rd(ea,ud)),ud); cyc=6; } break;
-    case 0x5E: { uint16_t ea=ABSX_w; wr(ea,do_lsr(c,rd(ea,ud)),ud); cyc=7; } break;
+    case 0x46: { uint16_t ea=ZP;  wr(ea,do_lsr(c,rmw_read8(c,ea,rd,wr,ud)),ud); cyc=5; } break;
+    case 0x56: { uint16_t ea=ZPX; wr(ea,do_lsr(c,rmw_read8(c,ea,rd,wr,ud)),ud); cyc=6; } break;
+    case 0x4E: { uint16_t ea=ABS; wr(ea,do_lsr(c,rmw_read8(c,ea,rd,wr,ud)),ud); cyc=6; } break;
+    case 0x5E: { uint16_t ea=(c->type==CPU_65C02)?ABSX_r:ABSX_w; wr(ea,do_lsr(c,rmw_read8(c,ea,rd,wr,ud)),ud); cyc=c->type==CPU_65C02?6:7; } break;
 
     case 0x2A: { uint8_t v=do_rol(c,LO(c->A)); c->A=(c->A&0xFF00)|v; cyc=2; } break;
-    case 0x26: { uint16_t ea=ZP;  wr(ea,do_rol(c,rd(ea,ud)),ud); cyc=5; } break;
-    case 0x36: { uint16_t ea=ZPX; wr(ea,do_rol(c,rd(ea,ud)),ud); cyc=6; } break;
-    case 0x2E: { uint16_t ea=ABS; wr(ea,do_rol(c,rd(ea,ud)),ud); cyc=6; } break;
-    case 0x3E: { uint16_t ea=ABSX_w; wr(ea,do_rol(c,rd(ea,ud)),ud); cyc=7; } break;
+    case 0x26: { uint16_t ea=ZP;  wr(ea,do_rol(c,rmw_read8(c,ea,rd,wr,ud)),ud); cyc=5; } break;
+    case 0x36: { uint16_t ea=ZPX; wr(ea,do_rol(c,rmw_read8(c,ea,rd,wr,ud)),ud); cyc=6; } break;
+    case 0x2E: { uint16_t ea=ABS; wr(ea,do_rol(c,rmw_read8(c,ea,rd,wr,ud)),ud); cyc=6; } break;
+    case 0x3E: { uint16_t ea=(c->type==CPU_65C02)?ABSX_r:ABSX_w; wr(ea,do_rol(c,rmw_read8(c,ea,rd,wr,ud)),ud); cyc=c->type==CPU_65C02?6:7; } break;
 
     case 0x6A: { uint8_t v=do_ror(c,LO(c->A)); c->A=(c->A&0xFF00)|v; cyc=2; } break;
-    case 0x66: { uint16_t ea=ZP;  wr(ea,do_ror(c,rd(ea,ud)),ud); cyc=5; } break;
-    case 0x76: { uint16_t ea=ZPX; wr(ea,do_ror(c,rd(ea,ud)),ud); cyc=6; } break;
-    case 0x6E: { uint16_t ea=ABS; wr(ea,do_ror(c,rd(ea,ud)),ud); cyc=6; } break;
-    case 0x7E: { uint16_t ea=ABSX_w; wr(ea,do_ror(c,rd(ea,ud)),ud); cyc=7; } break;
+    case 0x66: { uint16_t ea=ZP;  wr(ea,do_ror(c,rmw_read8(c,ea,rd,wr,ud)),ud); cyc=5; } break;
+    case 0x76: { uint16_t ea=ZPX; wr(ea,do_ror(c,rmw_read8(c,ea,rd,wr,ud)),ud); cyc=6; } break;
+    case 0x6E: { uint16_t ea=ABS; wr(ea,do_ror(c,rmw_read8(c,ea,rd,wr,ud)),ud); cyc=6; } break;
+    case 0x7E: { uint16_t ea=(c->type==CPU_65C02)?ABSX_r:ABSX_w; wr(ea,do_ror(c,rmw_read8(c,ea,rd,wr,ud)),ud); cyc=c->type==CPU_65C02?6:7; } break;
 
     /* ------------------------------------------------------------------ */
     /* BIT */
@@ -917,10 +1014,10 @@ int cpu_step(cpu_state_t *cpu, cpu_read_fn rd, cpu_write_fn wr, void *ud) {
     case 0x3C: if(c->type==CPU_6502){cyc=2;break;} do_bit8(c,rd(ABSX_r,ud)); cyc=4; break;
 
     /* TRB/TSB (65C02) */
-    case 0x14: if(c->type==CPU_6502){cyc=2;break;} { uint16_t ea=ZP; uint8_t v=rd(ea,ud); c->P=(c->P&~FLAG_Z)|((v&LO(c->A))?0:FLAG_Z); wr(ea,v&~LO(c->A),ud); cyc=5; } break; /* TRB zp */
-    case 0x04: if(c->type==CPU_6502){cyc=2;break;} { uint16_t ea=ZP; uint8_t v=rd(ea,ud); c->P=(c->P&~FLAG_Z)|((v&LO(c->A))?0:FLAG_Z); wr(ea,v|LO(c->A),ud); cyc=5; } break;  /* TSB zp */
-    case 0x1C: if(c->type==CPU_6502){cyc=2;break;} { uint16_t ea=ABS; uint8_t v=rd(ea,ud); c->P=(c->P&~FLAG_Z)|((v&LO(c->A))?0:FLAG_Z); wr(ea,v&~LO(c->A),ud); cyc=6; } break;
-    case 0x0C: if(c->type==CPU_6502){cyc=2;break;} { uint16_t ea=ABS; uint8_t v=rd(ea,ud); c->P=(c->P&~FLAG_Z)|((v&LO(c->A))?0:FLAG_Z); wr(ea,v|LO(c->A),ud); cyc=6; } break;
+    case 0x14: if(c->type==CPU_6502){cyc=2;break;} { uint16_t ea=ZP; uint8_t v=rmw_read8(c,ea,rd,wr,ud); c->P=(c->P&~FLAG_Z)|((v&LO(c->A))?0:FLAG_Z); wr(ea,v&~LO(c->A),ud); cyc=5; } break; /* TRB zp */
+    case 0x04: if(c->type==CPU_6502){cyc=2;break;} { uint16_t ea=ZP; uint8_t v=rmw_read8(c,ea,rd,wr,ud); c->P=(c->P&~FLAG_Z)|((v&LO(c->A))?0:FLAG_Z); wr(ea,v|LO(c->A),ud); cyc=5; } break;  /* TSB zp */
+    case 0x1C: if(c->type==CPU_6502){cyc=2;break;} { uint16_t ea=ABS; uint8_t v=rmw_read8(c,ea,rd,wr,ud); c->P=(c->P&~FLAG_Z)|((v&LO(c->A))?0:FLAG_Z); wr(ea,v&~LO(c->A),ud); cyc=6; } break;
+    case 0x0C: if(c->type==CPU_6502){cyc=2;break;} { uint16_t ea=ABS; uint8_t v=rmw_read8(c,ea,rd,wr,ud); c->P=(c->P&~FLAG_Z)|((v&LO(c->A))?0:FLAG_Z); wr(ea,v|LO(c->A),ud); cyc=6; } break;
 
     /* ------------------------------------------------------------------ */
     /* Flag ops */
@@ -951,7 +1048,7 @@ int cpu_step(cpu_state_t *cpu, cpu_read_fn rd, cpu_write_fn wr, void *ud) {
     case 0x6C: { /* JMP (ind) — 6502 page wrap bug */
         uint16_t ptr=ABS;
         c->PC = (c->type==CPU_6502 ? rd16_bug(ptr,rd,ud) : bank_word(ptr,rd,ud));
-        cyc=5; } break;
+        cyc=c->type==CPU_65C02?6:5; } break;
     case 0x7C: if(c->type==CPU_6502){cyc=2;break;} /* JMP (abs,X) 65C02 */
         { uint16_t ptr=(uint16_t)(ABS+c->X); c->PC=bank_word(((uint32_t)c->PBR<<16)|ptr,rd,ud); cyc=6; } break;
 
@@ -980,7 +1077,7 @@ int cpu_step(cpu_state_t *cpu, cpu_read_fn rd, cpu_write_fn wr, void *ud) {
             c->PC  = pop16_816(c, rd, ud);
             c->PBR = pop8_816(c, rd, ud);
         } else {
-            c->P  = pop8(c, rd, ud) | FLAG_U;
+            c->P  = (pop8(c, rd, ud) | FLAG_U) & ~FLAG_B;
             c->PC = pop16(c, rd, ud);
         }
         cyc = (c->type==CPU_65816 && !c->emulation) ? 7 : 6;
@@ -996,13 +1093,15 @@ int cpu_step(cpu_state_t *cpu, cpu_read_fn rd, cpu_write_fn wr, void *ud) {
         if (c->type != CPU_65816) break;
         uint16_t ptr=(uint16_t)(ABS+c->X);
         uint16_t dst=bank_word(((uint32_t)c->PBR<<16)|ptr,rd,ud);
-        if (c->emulation) push16(c,(uint16_t)(c->PC-1),wr,ud);
-        else push16_816(c,(uint16_t)(c->PC-1),wr,ud);
+        /* W65C816S section 7.1: this instruction uses a full-width
+         * stack during the two pushes, even in emulation mode.
+         * The normal post-instruction invariant restores page one. */
+        push16_816(c,(uint16_t)(c->PC-1),wr,ud);
         c->PC=dst; cyc=8;
     } break;
     /* BRK */
     case 0x00: {
-        c->PC=(uint16_t)(c->PC+1); /* skip padding byte */
+        (void)IMM8; /* BRK signature/padding byte */
         uint16_t vec = (c->type==CPU_65816&&!c->emulation) ? 0xFFE6 : 0xFFFE;
         do_irq(c,rd,wr,ud,vec,true);
         cyc=(c->type==CPU_65816&&!c->emulation)?8:7;
@@ -1318,9 +1417,9 @@ int cpu_step(cpu_state_t *cpu, cpu_read_fn rd, cpu_write_fn wr, void *ud) {
  * cpu_flags_str
  * ------------------------------------------------------------------------- */
 void cpu_flags_str(uint8_t P, cpu_type_t type, bool emulation, char *out) {
-    /* NV-BDIZC for 6502/65C02, NV-MXDIZC for 65816 native */
+    /* NV-BDIZC for 6502/65C02, NVMXDIZC for 65816 native */
     const char *names = (type == CPU_65816 && !emulation)
-                        ? "NV-MXDIZC"
+                        ? "NVMXDIZC"
                         : "NV-BDIZC";
     for (int i = 0; i < 8; i++) {
         out[i] = (P & (0x80 >> i)) ? names[i] : '.';

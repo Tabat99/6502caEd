@@ -30,11 +30,13 @@ typedef struct {
     uint32_t          size;    /* Size in bytes */
     mem_region_type_t type;
     uint8_t          *data;    /* For RAM/ROM: pointer into mem_t.ram */
+    uint8_t *(*debug_storage)(uint32_t addr, void *ud); /* optional debugger-only backing pointer */
     io_read_fn        io_peek;  /* optional side-effect-free debugger read */
     io_read_fn        io_rd;   /* For IO regions */
     io_write_fn       io_wr;
     void             *io_ud;
     char              label[24];
+    bool              assembled_rom; /* profile ROM overlay, loadable without IO callbacks */
     bool              mirror_16; /* repeat an IO range in each 64 KiB bank */
     const bool       *bank_enabled;
     const uint8_t    *bank_select;
@@ -83,6 +85,15 @@ bool mem_add_banked_io_peek(mem_t *m, uint16_t base, uint32_t size,
                             io_read_fn rd, io_write_fn wr, io_read_fn peek,
                             void *ud, const char *label);
 uint8_t mem_debug_read(uint32_t addr, void *ud);
+/* Resolve the same mapping as CPU accesses; never invokes bus callbacks. */
+uint8_t *mem_debug_storage(mem_t *m, uint32_t addr);
+bool mem_debug_try_read(mem_t *m, uint32_t addr, uint8_t *value);
+
+/* Classify an assembly load to physical backing storage. For software
+ * banking, validate the bank-zero mapping regardless of current bank.
+ * Profile ROM overlays must be explicitly marked assembled_rom. */
+bool mem_assembly_target(mem_t *m,uint32_t addr);
+const char *mem_assembly_target_label(mem_t *m,uint32_t addr);
 
 /* Load a binary file into RAM at given offset, returns bytes loaded or -1 */
 int  mem_load_bin(mem_t *m, uint32_t data_offset, const char *path);

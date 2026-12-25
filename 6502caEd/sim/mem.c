@@ -119,19 +119,37 @@ int mem_load_bin(mem_t *m, uint32_t data_offset, const char *path) {
     return ok ? (int)n : -1;
 }
 
-static mem_region_t *find_region(mem_t *m, uint32_t addr) {
+static mem_region_t *find_region_mode(mem_t *m, uint32_t addr, bool load_bank0) {
     /* Search in reverse so later-added regions take priority over earlier ones.
      * This allows ROM regions to overlay a general RAM region added first. */
     for (int i = m->n_regions - 1; i >= 0; i--) {
         mem_region_t *r = &m->regions[i];
         if (r->bank_select &&
-            r->bank_filter != ((r->bank_enabled && *r->bank_enabled) ? *r->bank_select : 0))
+            r->bank_filter != ((!load_bank0 && r->bank_enabled && *r->bank_enabled) ? *r->bank_select : 0))
             continue;
         uint32_t match_addr = r->mirror_16 ? (addr & 0xffff) : addr;
         if (addr <= 0xffffff && match_addr >= r->base && match_addr - r->base < r->size)
             return r;
     }
     return NULL;
+}
+
+static mem_region_t *find_region(mem_t *m,uint32_t addr) {
+    return find_region_mode(m,addr,false);
+}
+bool mem_assembly_target(mem_t *m,uint32_t addr) {
+    if(!m || !m->ram || addr>=m->ram_size) return false;
+    mem_region_t *r=find_region_mode(m,addr,true);
+    if(!r) return false;
+    if(r->type==MEM_IO) return r->assembled_rom;
+    if(r->type!=MEM_RAM && r->type!=MEM_ROM) return false;
+    /* The image uses physical addresses, not aliases or remapped storage. */
+    return r->data && r->data+(addr-r->base)==m->ram+addr;
+}
+const char *mem_assembly_target_label(mem_t *m,uint32_t addr) {
+    if(!m || !m->ram || addr>=m->ram_size) return "outside configured memory";
+    mem_region_t *r=find_region_mode(m,addr,true);
+    return r?r->label:"unmapped memory";
 }
 
 uint8_t mem_read(uint32_t addr, void *ud) {
@@ -158,15 +176,30 @@ void mem_write(uint32_t addr, uint8_t val, void *ud) {
     }
 }
 
-uint8_t mem_debug_read(uint32_t addr, void *ud) {
-    mem_t *m = ud;
+uint8_t *mem_debug_storage(mem_t *m, uint32_t addr) {
     mem_region_t *r = find_region(m,addr);
-    if (!r) return 0xff;
+    if (!r) return NULL;
     if (r->type==MEM_RAM || r->type==MEM_ROM)
-        return r->data[addr-r->base];
-    if (r->type==MEM_IO && r->io_peek)
-        return r->io_peek(addr,r->io_ud);
-    return 0xff; /* unreadable/write-only device; do not execute a bus read */
+        return r->data ? r->data+(addr-r->base) : NULL;
+    if (r->type==MEM_IO && r->debug_storage)
+        return r->debug_storage(addr,r->io_ud);
+    return NULL;
+}
+bool mem_debug_try_read(mem_t *m, uint32_t addr, uint8_t *value) {
+    mem_region_t *r = find_region(m,addr);
+    if (!r || !value) return false;
+    if (r->type==MEM_RAM || r->type==MEM_ROM) {
+        *value=r->data[addr-r->base]; return true;
+    }
+    if (r->type==MEM_IO && r->io_peek) {
+        *value=r->io_peek(addr,r->io_ud); return true;
+    }
+    return false;
+}
+uint8_t mem_debug_read(uint32_t addr, void *ud) {
+    uint8_t value=0xff;
+    mem_debug_try_read(ud,addr,&value);
+    return value;
 }
 uint8_t mem_peek(mem_t *m, uint32_t addr) {
     return mem_debug_read(addr, m);

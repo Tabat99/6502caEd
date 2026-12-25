@@ -61,58 +61,60 @@ void diag_addf(diags_t* d, diag_severity_t sev, const char* file,
  * past the last character (before the newline).
  * Used by diags_print to extract the source line for display. */
 static const char* line_ptr(const char* text, unsigned target_line, const char** out_end) {
-    unsigned line = 1;
+    if (!target_line) return NULL;
     const char* p = text;
-    const char* start = p;
-    while (*p && line < target_line) {
-        if (*p == '\n') { line++; start = p + 1; }
-        p++;
+    for (unsigned line = 1; line < target_line; ++line) {
+        p = strchr(p, '\n');
+        if (!p) return NULL;
+        ++p;
     }
-    const char* e = start;
-    while (*e && *e != '\n') e++;
-    if (out_end) *out_end = e;
-    return start;
+    const char* e = strchr(p, '\n');
+    *out_end = e ? e : p + strlen(p);
+    return p;
 }
 
-/* Print all diagnostics to stderr.
- * For each diagnostic, prints:
- *   file:line:col: severity: message
- *   <source line>
- *   ^~~~~ (caret underline)
- * The source line is loaded from the diagnostic's file when possible;
- * otherwise the caller's source_text is used as a fallback. */
-/* Print all diagnostics to stderr, each followed by the relevant source line
- * with a caret-underline showing the highlighted column span.
- * Attempts to load the diagnostic's file from disk; falls back to source_text.
- * in:  d           — diagnostic list to print
- *      source_text — preprocessed source used as fallback for line display */
+/* Show a bounded excerpt around the reported column. The header retains the
+ * exact original line and column, even if an excerpt has been shortened. */
 void diags_print(const diags_t* d, const char* source_text) {
+    enum { PREVIEW = 240 };
+    if (!d) return;
+    const char* cached = NULL;
+    const char* text = source_text;
+    source_t fs = {0};
     for (size_t i = 0; i < d->count; ++i) {
         const diag_t* x = &d->items[i];
+        const char* file = x->file ? x->file : "<input>";
         const char* sev = (x->sev == DIAG_ERROR) ? "error" : "warning";
-        fprintf(stderr, "%s:%u:%u: %s: %s\n", x->file, x->line, x->col, sev, x->msg);
-        // Try to show the source line from the diagnostic's file.
-        // Falls back to the provided source_text (typically the preprocessed main input).
-        const char* text = source_text;
-        source_t fs = {0};
-        if (x->file && x->file[0] && strcmp(x->file, "<input>") != 0) {
-            if (source_load(x->file, &fs)) {
+        fprintf(stderr, "%s:%u:%u: %s: %s\n", file, x->line, x->col, sev, x->msg);
+        if (!cached || strcmp(cached,file)) {
+            source_free(&fs);
+            text = source_text;
+            cached = file;
+            if (*file && strcmp(file,"<input>") && source_load(file,&fs)) {
                 source_strip_comments_preserve_layout(&fs);
                 text = fs.text;
             }
         }
-        if (!text) { source_free(&fs); continue; }
+        if (!text) continue;
         const char* le = NULL;
-        const char* ls = line_ptr(text, x->line, &le);
-        fwrite(ls, 1, (size_t)(le - ls), stderr);
-        fputc('\n', stderr);
-        /* Print caret underline: spaces up to col, then ^ followed by ~ repeats. */
-        unsigned col = x->col ? x->col : 1;
-        for (unsigned sp = 1; sp < col; ++sp) fputc(' ', stderr);
-        fputc('^', stderr);
-        for (unsigned k = 1; k < x->len; ++k) fputc('~', stderr);
-        fputc('\n', stderr);
-
-        source_free(&fs);
+        const char* ls = line_ptr(text,x->line,&le);
+        if (!ls) continue;
+        size_t len = (size_t)(le-ls);
+        size_t pos = x->col ? (size_t)x->col-1 : 0;
+        if (pos > len) continue; /* No misleading caret outside the line. */
+        size_t start = pos > PREVIEW/2 && len > PREVIEW ? pos-PREVIEW/2 : 0;
+        size_t end = len-start > PREVIEW ? start+PREVIEW : len;
+        if (start) fputs("...",stderr);
+        fwrite(ls+start,1,end-start,stderr);
+        if (end<len) fputs("...",stderr);
+        fputc('\n',stderr);
+        if (start) fputs("   ",stderr);
+        for (size_t j=start;j<pos;++j) fputc(ls[j]=='\t'?'\t':' ',stderr);
+        fputc('^',stderr);
+        size_t available = end>pos ? end-pos : 1;
+        size_t span = x->len<available ? x->len : available;
+        for (size_t j=1;j<span;++j) fputc('~',stderr);
+        fputc('\n',stderr);
     }
+    source_free(&fs);
 }

@@ -3,9 +3,9 @@
  *
  * Provides:
  *  - Pin mapper for MOSI/MISO/SCK/CS
- *  - Card image file management (attach, create, eject, duplicate)
+ *  - Card image file management (attach, create, eject, duplicate, wipe, format)
  *  - Status display (inserted/ejected, size, path)
- *  - Strict timing toggle
+ *  - Strict timing and read-only toggles
  */
 #include <gtk/gtk.h>
 #include "sd.h"
@@ -26,7 +26,13 @@ typedef struct {
     GtkWidget  *btn_eject;      /* Eject */
     GtkWidget  *btn_create;     /* Create new image */
     GtkWidget  *btn_duplicate;  /* Duplicate current image */
+    GtkWidget  *btn_wipe;      /* Wipe existing image */
+    GtkWidget  *btn_format;    /* Format existing image */
     GtkWidget  *btn_strict;     /* Strict timing checkbox */
+    GtkWidget *btn_read_only;  /* Write protection checkbox */
+    bool read_only_sync;
+    bool ram_failed;
+    bool ram_prompt_active;
     GtkWidget *lbl_clock;
     GtkWidget *timing_spin[4];
     bool timing_sync;
@@ -53,8 +59,17 @@ void sd_ui_update(struct sim_win_t *w);
 /* Apply a new config (called when profile changes) */
 void sd_ui_apply_cfg(struct sim_win_t *w, const spi_cfg_t *cfg);
 
+/* Ask for explicit consent to reopen an automatically inserted source
+ * image as writable; called only after the simulator window is created. */
+/* Returns true if a dialog was started; it then continues ACIA consent. */
+bool sd_ui_confirm_source_write(struct sim_win_t *w);
+
 /* Update CPU Hz for timing (called when speed changes) */
 void sd_ui_set_cpu_hz(struct sim_win_t *w, uint64_t cpu_hz);
 
 /* Reset SD state (called when simulator resets) */
 void sd_ui_reset(struct sim_win_t *w);
+
+/* Save/discard/cancel prompt. Returns true when no volatile card remains.
+ * Called before eject, replacement, close or application quit. */
+bool sd_ui_finish_ram(struct sim_win_t *w);

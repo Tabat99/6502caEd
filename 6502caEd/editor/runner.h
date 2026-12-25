@@ -37,6 +37,7 @@ typedef struct {
 // Options for run_assembler_ex — zero-initialise for safe defaults.
 typedef struct {
   bool allow_undoc;  // allow undocumented/illegal opcodes
+  bool banked_check; // GTK check-only path accepts 24-bit 65816 origins
 } runner_opts_t;
 
 // Extended assembler call with explicit options.

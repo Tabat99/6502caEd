@@ -81,3 +81,39 @@ bool asm_assemble(const char *file, const char *preprocessed_text,
                   uint8_t *written_explicit,
                   uint16_t *min_written, uint16_t *max_written,
                   uint16_t *out_start, uint16_t *out_end, diags_t *diags);
+
+/* P10h.1: sparse assembly image. Allocate banks only when bytes are emitted.
+ * Initialize once (zero initializer or asm_image_init), release with
+ * asm_image_free. The assembler replaces the image on every call and clears
+ * it on failure; callers must not retain bank pointers across calls.
+ * Unallocated banks are all zero/unwritten. Assembler calls must be serialized
+ * as with the legacy API. Addresses are inclusive, physical 24-bit values. */
+#define ASM_BANK_SIZE 65536u
+#define ASM_BANK_COUNT 256u
+typedef struct {
+  uint8_t data[ASM_BANK_SIZE];
+  uint8_t written[ASM_BANK_SIZE];
+  uint8_t explicit_bytes[ASM_BANK_SIZE];
+} asm_bank_t;
+typedef struct {
+  asm_bank_t *banks[ASM_BANK_COUNT];
+  uint32_t min_written, max_written;
+  uint32_t out_start, out_end;
+  bool has_bytes;
+  char **input_paths; /* Owned main/include/incbin paths, for output protection. */
+  size_t input_count;
+} asm_image_t;
+bool asm_paths_same_file(const char *a,const char *b);
+bool asm_image_output_conflicts(const asm_image_t *image,const char *path);
+void asm_image_init(asm_image_t *image);
+void asm_image_free(asm_image_t *image);
+/* Read one byte (zero for absent/unwritten banks); optionally report its masks.
+ * Returns false for out-of-range addresses or a NULL image/output pointer. */
+bool asm_image_read(const asm_image_t *image, uint32_t address,
+                    uint8_t *value, bool *written, bool *explicit_byte);
+/* Full 24-bit origins only when settings->cpu is ASM_CPU_65816.
+ * 6502/65C02 remain 16-bit. Explicit .org is required at each bank boundary.
+ * Legacy asm_assemble continues to use a 64 KiB output buffer. */
+bool asm_assemble_image(const char *file, const char *preprocessed_text,
+                        const asm_settings_t *settings, const char *start_expr,
+                        const char *end_expr, asm_image_t *image, diags_t *diags);

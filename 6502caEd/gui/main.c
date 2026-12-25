@@ -20,6 +20,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "recent_history.h"
+#include "startup_session.h"
+#include "comment_spans.h"
 
 /* ── Platform abstractions ───────────────────────────────────────────── */
 #ifdef _WIN32
@@ -68,6 +71,9 @@ static void _gui_exe_dir(char *out, size_t cap) {
 // Use the existing assembler's diagnostics for semantic error highlighting.
 #include "../license_text.h"
 #include "../core/asm.h"
+#include "../core/asm_export.h"
+#include "banked_memory.h"
+#include "banked_memmap.h"
 #include "../core/diag.h"
 #include "../core/preproc.h"
 #include "../core/source.h"
@@ -126,6 +132,11 @@ typedef struct AppState {
   GtkLabel *title;
 
   GtkNotebook *notebook;
+  GtkFlowBox *tab_flow;
+  GtkWidget *tab_context;
+  gpointer tab_close_batch;
+  gboolean tab_syncing;
+  GQueue closed_tabs;
   GPtrArray *docs; /* EditorDoc* */
   EditorDoc *active_doc;
 
@@ -235,6 +246,7 @@ typedef struct AppState {
   /* Assemble options */
   gboolean asm_clear_mem; /* TRUE: clear 64KB image before assembling */
   gboolean allow_undoc;   /* TRUE: allow undocumented/illegal opcodes */
+  gboolean suppress_hardware_security_warnings; /* personal-only policy */
   gboolean undoc_recheck_pending; /* fallback when no EditorDoc is active */
   gboolean fold_comments; /* TRUE: fold comment blocks (2+ lines) */
   gboolean fold_macros;   /* TRUE: fold macro bodies */
@@ -248,7 +260,12 @@ typedef struct AppState {
   /* Recent files — most-recently-used first */
 #define RECENT_FILES_MAX 10
   char *recent_files[RECENT_FILES_MAX];
-  GMenu *recent_menu;        /* dynamic submenu rebuilt on open */
+  GMenu *recent_menu;        /* Open Recent submenu */
+  GtkWidget *recent_rows;    /* stable custom submenu widget */
+  GtkWidget *recent_context; /* secondary-click popover, if open */
+  GtkWidget *recent_fallback_dialog; /* only if GTK cannot host the custom submenu */
+  GtkWidget *recent_fallback_clear;
+  gboolean recent_clear_pending; /* one clear-all confirmation at a time */
   int win_width, win_height; /* saved window geometry */
 
   /* Jump history buffer for back/forward navigation */
@@ -258,6 +275,15 @@ typedef struct AppState {
   gboolean auto_indent;      /* auto-indent enabled */
   gboolean word_wrap;        /* word wrap enabled */
   gboolean reopen_last_file; /* reopen files from last session on startup */
+  GPtrArray *startup_paths;   /* non-NULL while restoring the saved session */
+  GPtrArray *startup_actions; /* enabled actions temporarily suspended */
+  guint startup_index, startup_tick_id, startup_restore_id;
+  guint startup_skipped;
+  GCancellable *startup_io;
+  gboolean startup_highlight_pending;
+  gboolean startup_aborted;
+  gboolean startup_timing;
+  gint64 startup_started_us;
   gboolean _prefs_loaded;    /* internal: TRUE after first gtk_prefs_load */
   int tab_width;             /* spaces per tab */
 
@@ -274,20 +300,7 @@ typedef struct AppState {
   diags_t sem_diags; /* background/inline (buffer) diagnostics */
   diags_t asm_diags; /* last explicit Assemble diagnostics */
 
-  /* Memory image (64KB) for viewer/editor */
-  guint8 *mem_image;            /* active memory image (malloc 64KB) */
-  gboolean mem_valid;           /* has meaningful contents */
-  gboolean mem_dirty;           /* edited via memory viewer */
-  asm_cpu_t mem_cpu;            /* CPU of last assembly, for disassembly */
-  gboolean mem_6502u;           /* source selected .cpu 6502u */
-  gpointer mem_view;            /* (MemViewState*) active window, if any */
-  guint16 mem_last_addr;        /* address when viewer was last closed */
-  gboolean mem_last_addr_valid; /* TRUE once viewer has been used */
-  guint16 mem_asm_start;        /* min_written from last successful assemble */
-  gboolean mem_asm_valid;       /* TRUE once assembly has been done */
   /* Set when a tab-close is pending after a Save As dialog completes */
-  GtkWidget *pending_close_page; /* page widget to close after save-as */
-  EditorDoc *pending_close_doc;  /* doc to destroy after save-as */
 
   /* Editor colour configuration (overridable via config file next to the
    * executable) */
@@ -721,6 +734,38 @@ static void gtk_session_path(char *out, size_t cap) {
   gchar *dir = g_build_filename(home ? home : ".", ".config", "6502caEd", NULL);
   config_path_join(out, cap, dir, "session.ini");
   g_free(dir);
+}
+
+/* Security policy is intentionally separate from the importable/cascading
+ * project and executable preferences. Only the personal config directory
+ * is ever consulted; source code and project prefs cannot suppress consent. */
+static gchar *hardware_security_path(void) {
+  return g_build_filename(g_get_home_dir(), ".config", "6502caEd",
+                          "hardware-security.ini", NULL);
+}
+
+static gboolean hardware_security_load(void) {
+  gchar *path = hardware_security_path();
+  gchar *contents = NULL;
+  gboolean result = FALSE;
+  if (g_file_get_contents(path, &contents, NULL, NULL))
+    result = !strcmp(contents, "suppress_hardware_security_warnings=1\n");
+  g_free(contents);
+  g_free(path);
+  return result;
+}
+
+static gboolean hardware_security_save(gboolean suppress, GError **error) {
+  gchar *path = hardware_security_path();
+  gchar *dir = g_path_get_dirname(path);
+  g_mkdir_with_parents(dir, 0700);
+  g_free(dir);
+  const char *value = suppress ? "suppress_hardware_security_warnings=1\n"
+                               : "suppress_hardware_security_warnings=0\n";
+  gboolean ok = g_file_set_contents_full(path, value, -1,
+      G_FILE_SET_CONTENTS_CONSISTENT, 0600, error);
+  g_free(path);
+  return ok;
 }
 
 /* Build the prefs.ini path next to the running executable into out. */
@@ -2394,15 +2439,12 @@ typedef struct EditorDoc {
   diags_t sem_diags;
   diags_t asm_diags;
 
-  guint8 *mem_image; /* malloc 64KB */
-  gboolean mem_valid;
-  gboolean mem_dirty;
+  viewer_image_t *mem_image; /* shared immutable sparse snapshot */
   asm_cpu_t mem_cpu;
+  int mem_profile_undoc;
   gboolean mem_6502u;
-  gpointer mem_view; /* (MemViewState*) window for this doc, if any */
-  guint16 mem_asm_start;
-  gboolean mem_asm_valid;
-  guint16 mem_last_addr;
+  gpointer mem_view;
+  guint32 mem_last_addr;
   gboolean mem_last_addr_valid;
 } EditorDoc;
 
@@ -2455,6 +2497,7 @@ static bool app_doc_is_open(AppState *s, const char *path) {
 }
 
 static void app_doc_destroy(EditorDoc *d);
+static void mem_view_close_for_document(EditorDoc *d);
 static EditorDoc *app_doc_new(AppState *s, const char *path);
 static void app_activate_doc(AppState *s, EditorDoc *d);
 static void search_context_init(AppState *s); /* forward decl */
@@ -2550,8 +2593,8 @@ static void app_doc_destroy(EditorDoc *d) {
     g_free(d->path);
   diags_free(&d->sem_diags);
   diags_free(&d->asm_diags);
-  if (d->mem_image)
-    g_free(d->mem_image);
+  mem_view_close_for_document(d);
+  viewer_image_unref(d->mem_image);
   /*
    * IMPORTANT (GTK ownership):
    * Widgets are owned by the notebook/container. Unref'ing them here can
@@ -2729,8 +2772,8 @@ static const char *g_ac_mnemonics[] = {
     "WDM", "XBA", "XCE", "COP",
     "RMB0", "RMB1", "RMB2", "RMB3", "RMB4", "RMB5", "RMB6", "RMB7", "SMB0", "SMB1", "SMB2", "SMB3", "SMB4", "SMB5", "SMB6", "SMB7", "BBR0", "BBR1", "BBR2", "BBR3", "BBR4", "BBR5", "BBR6", "BBR7", "BBS0", "BBS1", "BBS2", "BBS3", "BBS4", "BBS5", "BBS6", "BBS7",
     /* undocumented */
-    "AHX", "ALR", "ANC", "ARR", "AXS", "DCP", "ISC", "KIL", "LAS", "LAX", "RLA",
-    "RRA", "SAX", "SHX", "SHY", "SLO", "SRE", "TAS", "XAA", NULL};
+    "AHX", "ALR", "ANC", "ANC2", "ARR", "AXS", "DCP", "ISC", "JAM", "KIL", "LAS", "LAX", "RLA",
+    "RRA", "SAX", "SHX", "SHY", "SLO", "SRE", "TAS", "USBC", "XAA", NULL};
 
 static const char *g_ac_directives[] = {
     ".align",   ".assert",    ".byte",        ".cpu",    ".def",      ".define",
@@ -3190,12 +3233,6 @@ static EditorDoc *app_doc_new(AppState *s, const char *path) {
 
   diags_init(&d->sem_diags);
   diags_init(&d->asm_diags);
-  d->mem_valid = FALSE;
-  d->mem_dirty = FALSE;
-  d->mem_view = NULL;
-
-  d->mem_image = g_malloc0(65536);
-
   if (path)
     d->path = g_strdup(path);
 
@@ -3242,7 +3279,7 @@ static EditorDoc *app_doc_new(AppState *s, const char *path) {
   d->tag_fold_marker = s->tag_fold_marker;
   d->tag_curline = s->tag_curline;
   d->curline_applied = s->curline_applied;
-  d->hl_idle_id = s->hl_idle_id;
+  d->hl_idle_id = 0;
 
   d->label_defs =
       g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
@@ -3292,21 +3329,24 @@ static EditorDoc *app_doc_new(AppState *s, const char *path) {
   s->view = old_view;
   s->buf = old_buf;
 
-  if (path)
-    d->path = g_strdup(path);
-
   return d;
 }
 
 /* Activate a doc: swap alias fields + diags to make existing code operate on
  * active tab */
 static void app_activate_doc(AppState *s, EditorDoc *d) {
-  if (!s || !d)
+  if (!s || !d || s->active_doc == d)
     return;
 
   /* Save current doc state back (diags) */
   if (s->active_doc) {
     EditorDoc *cur = s->active_doc;
+    if (s->hl_idle_id) {
+      if (g_main_context_find_source_by_id(NULL, s->hl_idle_id))
+        g_source_remove(s->hl_idle_id);
+      s->hl_idle_id = 0;
+      cur->hl_idle_id = 0;
+    }
     /* swap diagnostics structs */
     diags_t tmp = cur->sem_diags;
     cur->sem_diags = s->sem_diags;
@@ -3316,17 +3356,6 @@ static void app_activate_doc(AppState *s, EditorDoc *d) {
     cur->asm_diags = s->asm_diags;
     s->asm_diags = tmp;
 
-    cur->mem_valid = s->mem_valid;
-    cur->mem_dirty = s->mem_dirty;
-    cur->mem_cpu = s->mem_cpu;
-    cur->mem_6502u = s->mem_6502u;
-    if (s->mem_image && cur->mem_image)
-      memcpy(cur->mem_image, s->mem_image, 65536);
-    cur->mem_view = s->mem_view;
-    cur->mem_asm_start = s->mem_asm_start;
-    cur->mem_asm_valid = s->mem_asm_valid;
-    cur->mem_last_addr = s->mem_last_addr;
-    cur->mem_last_addr_valid = s->mem_last_addr_valid;
     cur->dirty = s->dirty;
     /* s->path is an alias to cur->path while active; do not free/dup here. */
   }
@@ -3386,19 +3415,6 @@ static void app_activate_doc(AppState *s, EditorDoc *d) {
   d->asm_diags = s->asm_diags;
   s->asm_diags = tmp;
 
-  /* Memory image alias via copy into AppState storage */
-  s->mem_valid = d->mem_valid;
-  s->mem_dirty = d->mem_dirty;
-  s->mem_cpu = d->mem_cpu;
-  s->mem_6502u = d->mem_6502u;
-  if (s->mem_image && d->mem_image)
-    memcpy(s->mem_image, d->mem_image, 65536);
-  s->mem_view = d->mem_view;
-  s->mem_asm_start = d->mem_asm_start;
-  s->mem_asm_valid = d->mem_asm_valid;
-  s->mem_last_addr = d->mem_last_addr;
-  s->mem_last_addr_valid = d->mem_last_addr_valid;
-
   /* Update UI title */
   update_title(s);
 
@@ -3422,54 +3438,11 @@ static EditorDoc *app_get_active_doc(AppState *s) {
   return NULL;
 }
 
-static void tab_close_clicked(GtkButton *btn, gpointer user_data);
-
-static void app_add_doc_tab(AppState *s, EditorDoc *d, const char *label) {
-  if (!s || !s->notebook || !d)
-    return;
-
-  /* Custom tab label: text + a small close button. The global '+' button is an
-     action widget at the end of the notebook (not per-tab). */
-  GtkWidget *box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
-  GtkWidget *lbl = gtk_label_new(label ? label : "(untitled)");
-  gtk_label_set_xalign(GTK_LABEL(lbl), 0.0f);
-  /* Prevent tabs from expanding to fill the full width. */
-  gtk_widget_set_hexpand(lbl, FALSE);
-  gtk_box_append(GTK_BOX(box), lbl);
-
-  GtkWidget *close = gtk_button_new_with_label("x");
-  gtk_widget_set_focusable(close, FALSE);
-  gtk_widget_add_css_class(close, "flat");
-  gtk_box_append(GTK_BOX(box), close);
-  /* Pass the page widget to the handler (it can recover the doc + index). */
-  g_signal_connect(close, "clicked", G_CALLBACK(tab_close_clicked),
-                   d->scroller);
-
-  /* Stash pointers on the page widget so we can update the label later. */
-  g_object_set_data(G_OBJECT(d->scroller), "tab-label", lbl);
-
-  int page = gtk_notebook_append_page(s->notebook, d->scroller, box);
-  /* Bind the notebook page widget to its document so tab switching stays
-     correct even if the user reorders tabs. */
-  g_object_set_data(G_OBJECT(d->scroller), "app-doc", d);
-  gtk_notebook_set_tab_reorderable(s->notebook, d->scroller, TRUE);
-  /* Keep tabs compact instead of stretching across the full bar. */
-  {
-    GtkNotebookPage *page =
-        gtk_notebook_get_page(GTK_NOTEBOOK(s->notebook), d->scroller);
-    if (page) {
-      // These are GObject properties on GtkNotebookPage in GTK4.
-      g_object_set(G_OBJECT(page), "tab-expand", FALSE, "tab-fill", FALSE,
-                   NULL);
-    }
-  }
-  gtk_notebook_set_current_page(s->notebook, page);
-}
+#include "editor_tabs.h"
 
 static void on_notebook_switch_page(GtkNotebook *nb, GtkWidget *page,
                                     guint page_num, gpointer user_data) {
   (void)nb;
-  (void)page;
   AppState *s = (AppState *)user_data;
   if (!s)
     return;
@@ -3490,263 +3463,21 @@ static void on_notebook_switch_page(GtkNotebook *nb, GtkWidget *page,
       return;
     d = g_ptr_array_index(s->docs, page_num);
   }
-  app_activate_doc(s, d);
+  if (s->active_doc != d)
+    app_activate_doc(s, d);
 
   /* Re-run semantic highlighting/diagnostics when switching documents.
      Otherwise files opened via the include manager can appear "unchecked"
      until edited. */
+  tab_select(s, page, (int)page_num);
   schedule_highlight(s);
-}
-
-/* Close-button on the last remaining tab acts as a request to exit the app. */
-/* Forward declarations needed by tab-close callbacks */
-static gboolean save_buffer_to_file(AppState *s, const char *path,
-                                    GError **err);
-static void action_save_as(GSimpleAction *a, GVariant *p, gpointer user_data);
-
-/* Context for the "save before closing last tab?" dialog */
-typedef struct {
-  AppState *s;
-  GtkWidget *page; /* the tab page widget to remove after decision */
-  EditorDoc *d;    /* the doc being closed */
-} LastTabCloseCtx;
-
-static void last_tab_do_replace(AppState *s, GtkWidget *page, EditorDoc *d) {
-  /* Open a fresh untitled tab first so there is always one visible */
-  EditorDoc *nd = app_doc_new(s, NULL);
-  if (nd) {
-    g_ptr_array_add(s->docs, nd);
-    app_add_doc_tab(s, nd, "(untitled)");
-    int idx = gtk_notebook_get_n_pages(s->notebook) - 1;
-    if (idx >= 0)
-      gtk_notebook_set_current_page(s->notebook, idx);
-    app_activate_doc(s, nd);
-  }
-  /* Now remove the old tab */
-  GtkNotebook *nb = s->notebook;
-  int page_idx = gtk_notebook_page_num(nb, page);
-  if (page_idx >= 0)
-    gtk_notebook_remove_page(nb, page_idx);
-  if (d && s->docs) {
-    for (guint i = 0; i < s->docs->len; i++) {
-      if (g_ptr_array_index(s->docs, i) == d) {
-#if GLIB_CHECK_VERSION(2, 58, 0)
-        EditorDoc *stolen = (EditorDoc *)g_ptr_array_steal_index(s->docs, i);
-        if (stolen)
-          app_doc_destroy(stolen);
-#else
-        g_ptr_array_remove_index(s->docs, i);
-#endif
-        break;
-      }
-    }
-  }
-}
-
-/* Response callback for the save-before-close dialog on last tab close. */
-static void last_tab_save_response(GtkDialog *dlg, int response_id,
-                                   gpointer user_data) {
-  LastTabCloseCtx *ctx = (LastTabCloseCtx *)user_data;
-  AppState *s = ctx->s;
-  GtkWidget *page = ctx->page;
-  EditorDoc *d = ctx->d;
-  g_free(ctx);
-  gtk_window_destroy(GTK_WINDOW(dlg));
-  if (!s)
-    return;
-
-  if (response_id == GTK_RESPONSE_CANCEL)
-    return;
-
-  if (response_id == GTK_RESPONSE_YES) {
-    if (s->path) {
-      /* Has a path: save synchronously then replace */
-      GError *err = NULL;
-      save_buffer_to_file(s, s->path, &err);
-      if (err)
-        g_clear_error(&err);
-      last_tab_do_replace(s, page, d);
-    } else {
-      /* No path: open Save As dialog; complete close in save_finish_cb */
-      s->pending_close_page = page;
-      s->pending_close_doc = d;
-      action_save_as(NULL, NULL, s);
-    }
-    return;
-  }
-  /* GTK_RESPONSE_NO: discard */
-  last_tab_do_replace(s, page, d);
-}
-
-static void last_tab_exit_response(GtkDialog *dlg, int response_id,
-                                   gpointer user_data) {
-  AppState *s = (AppState *)user_data;
-  gtk_window_destroy(GTK_WINDOW(dlg));
-  if (!s || !s->win)
-    return;
-  if (response_id == GTK_RESPONSE_ACCEPT)
-    gtk_window_close(GTK_WINDOW(s->win));
-}
-
-static void on_notebook_pages_changed(GtkNotebook *nb, GtkWidget *page,
-                                      guint page_num, gpointer user_data) {
-  (void)nb;
-  (void)page;
-  (void)page_num;
-  /* No-op: the '+' button is a notebook action widget, not part of tab labels.
-   */
-  (void)user_data;
-}
-
-/* Context for the "save before closing a tab?" dialog (multi-tab case) */
-typedef struct {
-  AppState *s;
-  GtkWidget *page;
-  EditorDoc *d;
-} TabCloseCtx;
-
-static void tab_do_close(AppState *s, GtkWidget *page, EditorDoc *d) {
-  GtkNotebook *nb = s->notebook;
-  int page_idx = gtk_notebook_page_num(nb, page);
-  if (page_idx >= 0)
-    gtk_notebook_remove_page(nb, page_idx);
-  if (d && s->docs) {
-    for (guint i = 0; i < s->docs->len; i++) {
-      if (g_ptr_array_index(s->docs, i) == d) {
-#if GLIB_CHECK_VERSION(2, 58, 0)
-        EditorDoc *stolen = (EditorDoc *)g_ptr_array_steal_index(s->docs, i);
-        if (stolen)
-          app_doc_destroy(stolen);
-#else
-        g_ptr_array_remove_index(s->docs, i);
-#endif
-        break;
-      }
-    }
-  }
-  /* Safety net: should never be zero here in the multi-tab path,
-     but guard just in case. */
-  if (gtk_notebook_get_n_pages(nb) == 0) {
-    EditorDoc *nd = app_doc_new(s, NULL);
-    if (nd) {
-      g_ptr_array_add(s->docs, nd);
-      app_add_doc_tab(s, nd, "(untitled)");
-      gtk_notebook_set_current_page(nb, 0);
-    }
-  }
-}
-
-static void tab_close_save_response(GtkDialog *dlg, int response_id,
-                                    gpointer user_data) {
-  TabCloseCtx *ctx = (TabCloseCtx *)user_data;
-  AppState *s = ctx->s;
-  GtkWidget *page = ctx->page;
-  EditorDoc *d = ctx->d;
-  g_free(ctx);
-  gtk_window_destroy(GTK_WINDOW(dlg));
-  if (!s)
-    return;
-  if (response_id == GTK_RESPONSE_CANCEL)
-    return;
-  if (response_id == GTK_RESPONSE_YES) {
-    if (s->path) {
-      /* Has a path: save synchronously then close */
-      GError *err = NULL;
-      save_buffer_to_file(s, s->path, &err);
-      if (err)
-        g_clear_error(&err);
-      tab_do_close(s, page, d);
-    } else {
-      /* No path: open Save As; complete close in save_finish_cb */
-      s->pending_close_page = page;
-      s->pending_close_doc = d;
-      action_save_as(NULL, NULL, s);
-    }
-    return;
-  }
-  /* GTK_RESPONSE_NO: discard */
-  tab_do_close(s, page, d);
-}
-
-static void tab_close_clicked(GtkButton *btn, gpointer user_data) {
-  (void)btn;
-  GtkWidget *page = GTK_WIDGET(user_data);
-  if (!page)
-    return;
-
-  /* Find the notebook. In GTK4 the page is usually packed into an internal
-     stack, so use ancestor walking. */
-  GtkWidget *nbw = gtk_widget_get_ancestor(page, GTK_TYPE_NOTEBOOK);
-  if (!nbw)
-    return;
-  GtkNotebook *nb = GTK_NOTEBOOK(nbw);
-
-  AppState *s = (AppState *)g_object_get_data(G_OBJECT(nb), "app-state");
-  if (!s)
-    return;
-
-  EditorDoc *d = (EditorDoc *)g_object_get_data(G_OBJECT(page), "app-doc");
-
-  /* If this is the last remaining tab, open a new untitled tab instead
-     of quitting. If the current tab has unsaved changes, prompt first. */
-  if (gtk_notebook_get_n_pages(nb) == 1) {
-    gboolean is_dirty =
-        (d && d->buf && gtk_text_buffer_get_modified(GTK_TEXT_BUFFER(d->buf)));
-    if (is_dirty) {
-      const char *label = (d->path && d->path[0]) ? d->path : "(untitled)";
-      char msg[512];
-      snprintf(msg, sizeof(msg), "Save changes to %s?", label);
-      GtkWidget *dlg = gtk_message_dialog_new(
-          GTK_WINDOW(s->win), GTK_DIALOG_MODAL, GTK_MESSAGE_QUESTION,
-          GTK_BUTTONS_NONE, "%s", msg);
-      gtk_dialog_add_button(GTK_DIALOG(dlg), "Cancel", GTK_RESPONSE_CANCEL);
-      gtk_dialog_add_button(GTK_DIALOG(dlg), "Discard", GTK_RESPONSE_NO);
-      gtk_dialog_add_button(GTK_DIALOG(dlg), "Save", GTK_RESPONSE_YES);
-      gtk_dialog_set_default_response(GTK_DIALOG(dlg), GTK_RESPONSE_YES);
-      LastTabCloseCtx *ctx = g_new0(LastTabCloseCtx, 1);
-      ctx->s = s;
-      ctx->page = page;
-      ctx->d = d;
-      g_signal_connect(dlg, "response", G_CALLBACK(last_tab_save_response),
-                       ctx);
-      gtk_window_present(GTK_WINDOW(dlg));
-    } else {
-      last_tab_do_replace(s, page, d);
-    }
-    return;
-  }
-
-  /* Prompt if unsaved changes */
-  gboolean is_dirty =
-      (d && d->buf && gtk_text_buffer_get_modified(GTK_TEXT_BUFFER(d->buf)));
-  if (is_dirty) {
-    const char *label = (d->path && d->path[0]) ? d->path : "(untitled)";
-    char msg[512];
-    snprintf(msg, sizeof(msg), "Save changes to %s?", label);
-    GtkWidget *dlg = gtk_message_dialog_new(
-        GTK_WINDOW(s->win), GTK_DIALOG_MODAL, GTK_MESSAGE_QUESTION,
-        GTK_BUTTONS_NONE, "%s", msg);
-    gtk_dialog_add_button(GTK_DIALOG(dlg), "Cancel", GTK_RESPONSE_CANCEL);
-    gtk_dialog_add_button(GTK_DIALOG(dlg), "Discard", GTK_RESPONSE_NO);
-    gtk_dialog_add_button(GTK_DIALOG(dlg), "Save", GTK_RESPONSE_YES);
-    gtk_dialog_set_default_response(GTK_DIALOG(dlg), GTK_RESPONSE_YES);
-    TabCloseCtx *ctx = g_new0(TabCloseCtx, 1);
-    ctx->s = s;
-    ctx->page = page;
-    ctx->d = d;
-    g_signal_connect(dlg, "response", G_CALLBACK(tab_close_save_response), ctx);
-    gtk_window_present(GTK_WINDOW(dlg));
-    return;
-  }
-
-  tab_do_close(s, page, d);
 }
 
 /* Callback for the '+' tab button: open a new empty document. */
 static void tab_plus_clicked(GtkButton *btn, gpointer user_data) {
   (void)btn;
   AppState *s = (AppState *)user_data;
-  if (!s)
+  if (!s || s->tab_close_batch)
     return;
   // Mirror action_new() behaviour (append a new untitled doc and activate it).
   EditorDoc *d = app_doc_new(s, NULL);
@@ -3784,21 +3515,6 @@ static char *path_with_default_ext(const char *path, const char *def_ext) {
   if (has_ext)
     return g_strdup(path);
   return g_strconcat(path, def_ext, NULL);
-}
-
-static asm_cpu_t cpu_from_preproc_defs(const defs_t *defs) {
-  if (!defs)
-    return ASM_CPU_6502;
-  const char *cpuv = defs_get((defs_t *)defs, sv_from_cstr("cpu"));
-  if (!cpuv)
-    return ASM_CPU_6502;
-  if (strcmp(cpuv, "6503") == 0 || strcmp(cpuv, "65c02") == 0 ||
-      strcmp(cpuv, "65C02") == 0)
-    return ASM_CPU_65C02;
-  if (strcmp(cpuv, "65816") == 0 || strcmp(cpuv, "65c816") == 0 ||
-      strcmp(cpuv, "65816s") == 0 || strcmp(cpuv, "w65c816") == 0)
-    return ASM_CPU_65816;
-  return ASM_CPU_6502;
 }
 
 /* ---------------- Problems panel (bottom diagnostics list) --------------- */
@@ -4015,6 +3731,14 @@ static void dialog_add_default_keys(GtkWidget *dlg, int ok_resp,
 
 typedef struct MemViewState {
   AppState *app;
+  EditorDoc *doc;
+  char *snapshot_name; /* non-NULL for read-only map inspection */
+  GtkWidget *bank_select;
+  gboolean changing_bank;
+  gboolean m8,x8;
+  guint bank;
+  guint scroll_idle_id;
+  GtkWidget *close_dialog;
   GtkWidget *win;
   GtkWidget *hdr; /* ADT-style status line (monospace) */
   GtkWidget *tv;
@@ -4022,8 +3746,8 @@ typedef struct MemViewState {
   GtkTextTag *tag_sel_hex;
   GtkTextTag *tag_sel_ascii;
 
-  guint8 *orig; /* snapshot of app->mem_image when opened */
-  guint8 *work; /* editable copy */
+  viewer_edit_t edits;
+  const guint8 *work; /* current bank; changed through viewer_edit_write */
   guint16 addr; /* selected byte address */
 
   gboolean hex_mode; /* FALSE=ASCII entry, TRUE=hex byte entry */
@@ -4031,7 +3755,7 @@ typedef struct MemViewState {
 
   /* TAB toggles between data-entry mode and an address-entry (goto) mode. */
   gboolean addr_mode; /* TRUE when typing edits the address instead of memory */
-  guint16 addr_entry; /* working address during addr_mode */
+  guint32 addr_entry; /* full physical address during goto */
   int addr_digits;    /* 0..4 hex digits entered */
 
   /* View mode (ADT-style cycling). */
@@ -4040,10 +3764,10 @@ typedef struct MemViewState {
   /* Disasm mode: maps each address to a text-buffer offset for the
    * corresponding byte */
   uint32_t *disasm_offs;  /* [65536], or NULL when not in DISASM view */
-  uint16_t *disasm_start; /* [65536], start PC for containing instruction,
-                             0xFFFF=unknown */
-  uint16_t *disasm_prev;  /* [65536], previous instruction start for instruction
-                             PCs, 0xFFFF=none */
+  uint32_t *disasm_start; /* [65536], start PC for containing instruction,
+                             UINT32_MAX=unknown */
+  uint32_t *disasm_prev;  /* [65536], previous instruction start for instruction
+                             PCs, UINT32_MAX=none */
 
   /* Incremental selection highlight (avoid clearing tags over whole buffer each
    * keypress) */
@@ -4060,6 +3784,7 @@ typedef struct MemViewState {
   gboolean dirty;
   asm_cpu_t cpu; /* CPU type for disassembly (from last assembly) */
   gboolean source_6502u;
+  int profile_undoc; /* 0 inherit, 1 off, 2 on */
 
   /* When TRUE, selection updates must not auto-scroll the text view.
      Used to keep the view stable while typing hex bytes in DISASM mode. */
@@ -4072,8 +3797,6 @@ typedef struct MemViewState {
   int pending_scroll_offset;
 
   /* Key diagnostics (helps debug keys that never seem to arrive, e.g. End). */
-  char key_diag[128];
-  FILE *key_diag_fp;
 } MemViewState;
 
 // Some operations (notably scrolling to an iter) can trigger GTK snapshot
@@ -4091,10 +3814,8 @@ static inline gboolean mem_view_tv_ready(MemViewState *mv) {
 
 static gboolean mem_view_scroll_idle_cb(gpointer data) {
   MemViewState *mv = (MemViewState *)data;
-  if (!mv || !mv->tv)
-    return G_SOURCE_REMOVE;
-  if (!mv->pending_scroll)
-    return G_SOURCE_REMOVE;
+  if (!mv || !mv->tv) {if(mv) mv->scroll_idle_id=0;return G_SOURCE_REMOVE;}
+  if (!mv->pending_scroll) {mv->scroll_idle_id=0;return G_SOURCE_REMOVE;}
   if (!mem_view_tv_ready(mv))
     return G_SOURCE_CONTINUE;
 
@@ -4104,6 +3825,7 @@ static gboolean mem_view_scroll_idle_cb(gpointer data) {
   gtk_text_view_scroll_to_iter(GTK_TEXT_VIEW(mv->tv), &it, 0.1, FALSE, 0.0,
                                0.0);
   mv->pending_scroll = FALSE;
+  mv->scroll_idle_id=0;
   return G_SOURCE_REMOVE;
 }
 
@@ -4120,7 +3842,7 @@ static void mem_view_request_scroll_to_iter(MemViewState *mv,
   // can trigger GTK warnings on some systems.
   mv->pending_scroll_offset = gtk_text_iter_get_offset((GtkTextIter *)it);
   mv->pending_scroll = TRUE;
-  g_idle_add(mem_view_scroll_idle_cb, mv);
+  if(!mv->scroll_idle_id) mv->scroll_idle_id=g_timeout_add(16,mem_view_scroll_idle_cb,mv);
 }
 
 // Mouse hit-testing helpers
@@ -4135,36 +3857,29 @@ static int disasm_inst_len(MemViewState *mv, uint16_t pc);
 static void mem_view_refresh(MemViewState *mv);
 static void mem_view_update_hdr(MemViewState *mv);
 static void mem_view_destroy_cb(GtkWidget *w, gpointer user_data);
+static void mem_view_update_selection(MemViewState *mv);
+static unsigned mem_digits(const MemViewState *mv) {return viewer_address_digits(mv->cpu);}
+static uint32_t mem_full_addr(const MemViewState *mv) {return (mv->bank<<16)|mv->addr;}
+static int mem_hex_col(const MemViewState *mv) {return (int)mem_digits(mv)+2;}
+static int mem_ascii_col(const MemViewState *mv) {return mem_hex_col(mv)+16*3+2;}
+static int mem_instruction_columns(const MemViewState *mv) {return mv->cpu==ASM_CPU_65816?4:3;}
+static int mem_decode(MemViewState *mv,uint16_t pc,char *out,size_t cap) {
+  return viewer_edit_disasm(&mv->edits,mv->cpu,mv->bank,pc,mv->m8,mv->x8,
+      mv->profile_undoc ? mv->profile_undoc==2 : (mv->source_6502u || mv->app->allow_undoc),
+      out,cap);
+}
 
 static void mem_view_update_title(MemViewState *mv) {
-  if (!mv || !mv->win)
-    return;
-  char t[256];
-  const char *mode = "HEX";
-  if (mv->view_mode == 1)
-    mode = "DISASM";
-  else if (mv->view_mode == 2)
-    mode = "ASCII";
-  else if (mv->view_mode == 3)
-    mode = "BYTES";
-  const char *diag = (mv->key_diag[0] ? mv->key_diag : NULL);
-  if (mv->addr_mode) {
-    if (diag)
-      snprintf(t, sizeof(t),
-               "Memory Viewer [%s] - Goto %04X (ESC to exit)  |  %s", mode,
-               (unsigned)mv->addr_entry, diag);
-    else
-      snprintf(t, sizeof(t), "Memory Viewer [%s] - Goto %04X (ESC to exit)",
-               mode, (unsigned)mv->addr_entry);
-  } else {
-    const char *m =
-        mv->hex_mode ? "Hex entry (END toggles)" : "ASCII entry (END toggles)";
-    if (diag)
-      snprintf(t, sizeof(t), "Memory Viewer [%s] - %s  |  %s", mode, m, diag);
-    else
-      snprintf(t, sizeof(t), "Memory Viewer [%s] - %s", mode, m);
-  }
-  // gtk_window_set_title(GTK_WINDOW(mv->win), t);
+  if (!mv || !mv->win) return;
+  const char *modes[]={"HEX","DISASM","ASCII","BYTES"};
+  char title[128];
+  const char *name=mv->snapshot_name?mv->snapshot_name:
+      mv->doc && mv->doc->path?mv->doc->path:"Untitled";
+  char *base=g_path_get_basename(name);
+  g_snprintf(title,sizeof title,"Memory Viewer [%s%s] - %s",modes[mv->view_mode],
+      mv->doc?"":" / read-only snapshot",base);
+  g_free(base);
+  gtk_window_set_title(GTK_WINDOW(mv->win),title);
   mem_view_update_hdr(mv);
 }
 
@@ -4180,22 +3895,22 @@ static void mem_view_update_hdr(MemViewState *mv) {
   bin[8] = 0;
 
   if (mv->addr_mode) {
-    /* Build a 4-hex-digit field showing how many digits have been entered. */
-    char a[5] = {'_', '_', '_', '_', 0};
-    guint16 tmp = mv->addr_entry;
-    char full[5];
-    snprintf(full, sizeof(full), "%04X", (unsigned)tmp);
-    for (int i = 0; i < 4; i++) {
-      if (i < mv->addr_digits)
-        a[i] = full[i];
+    char a[7]="______";
+    unsigned digits=mem_digits(mv);
+    a[digits]=0;
+    char typed[16];
+    if(mv->addr_digits>0) {
+      snprintf(typed,sizeof typed,"%0*X",mv->addr_digits,(unsigned)mv->addr_entry);
+      memcpy(a,typed,(size_t)mv->addr_digits);
     }
-    snprintf(buf, sizeof(buf), "G %s   (Enter=go  Esc=cancel)", a);
+    snprintf(buf,sizeof buf,"Goto %s   (Enter=go  Esc=cancel)",a);
   } else {
-    snprintf(buf, sizeof(buf),
-             "%04X (%c) %02X %s   Entry type:%s  |  TAB:mode  END:entry type  "
-             "F1:goto",
-             (unsigned)mv->addr, ch, (unsigned)v, bin,
-             mv->hex_mode ? "Hex" : "Ascii");
+    if(!mv->doc)
+      snprintf(buf,sizeof buf,"%0*X (%c) %02X %s   Read-only snapshot | TAB:view  F1:goto",
+          (int)mem_digits(mv),(unsigned)mem_full_addr(mv),ch,(unsigned)v,bin);
+    else snprintf(buf,sizeof buf,"%0*X (%c) %02X %s   Entry:%s  |  TAB:view  END:entry  F1:goto%s",
+        (int)mem_digits(mv),(unsigned)mem_full_addr(mv),ch,(unsigned)v,bin,
+        mv->hex_mode?"Hex":"Ascii",mv->dirty?"  * edited":"");
   }
 
   gtk_label_set_text(GTK_LABEL(mv->hdr), buf);
@@ -4211,7 +3926,7 @@ static inline int mem_col_for_addr(guint16 a) { return (int)(a & 0x0F); }
    16 * "." (16 chars) +
    "|\n" (2 chars)
 */
-enum { MEM_LINE_HEX0 = 6, MEM_LINE_ASCII0 = 6 + (16 * 3) + 2 };
+
 
 static void mem_view_clear_selection(MemViewState *mv) {
   if (!mv || !mv->tb)
@@ -4267,9 +3982,7 @@ static void mem_view_update_selection(MemViewState *mv) {
       gtk_text_buffer_apply_tag(mv->tb, mv->tag_sel_hex, &a, &b);
 
       gtk_text_buffer_place_cursor(mv->tb, &a);
-      if (!mv->suppress_scroll && mem_view_tv_ready(mv))
-        gtk_text_view_scroll_to_iter(GTK_TEXT_VIEW(mv->tv), &a, 0.1, FALSE, 0.0,
-                                     0.0);
+      mem_view_request_scroll_to_iter(mv,&a);
     }
     mem_view_update_hdr(mv);
     return;
@@ -4279,7 +3992,7 @@ static void mem_view_update_selection(MemViewState *mv) {
     /* ASCII grid (32 bytes per row): "AAAA  ................................"
      */
     const int line = mv->addr >> 5;
-    const int col_ascii0 = 6;
+    const int col_ascii0 = mem_hex_col(mv);
     const int col = col_ascii0 + (mv->addr & 31);
 
     mv->sel_ascii_line = line;
@@ -4293,9 +4006,7 @@ static void mem_view_update_selection(MemViewState *mv) {
     gtk_text_buffer_apply_tag(mv->tb, mv->tag_sel_ascii, &a, &b);
 
     gtk_text_buffer_place_cursor(mv->tb, &a);
-    if (!mv->suppress_scroll && mem_view_tv_ready(mv))
-      gtk_text_view_scroll_to_iter(GTK_TEXT_VIEW(mv->tv), &a, 0.1, FALSE, 0.0,
-                                   0.0);
+    mem_view_request_scroll_to_iter(mv,&a);
     mem_view_update_hdr(mv);
     return;
   }
@@ -4304,12 +4015,12 @@ static void mem_view_update_selection(MemViewState *mv) {
   const int line = mv->addr >> 4;
   const int idx = mv->addr & 15;
 
-  int col_hex0 = MEM_LINE_HEX0;
-  int col_ascii0 = MEM_LINE_ASCII0;
+  int col_hex0 = mem_hex_col(mv);
+  int col_ascii0 = mem_ascii_col(mv);
 
   if (mv->view_mode == 3) {
     /* "AAAA: xx xx ..." -> first byte starts at column 6 */
-    col_hex0 = 6;
+    col_hex0 = mem_hex_col(mv);
   }
 
   /* HEX selection (always present in mode 0 and 3) */
@@ -4326,9 +4037,7 @@ static void mem_view_update_selection(MemViewState *mv) {
     gtk_text_buffer_apply_tag(mv->tb, mv->tag_sel_hex, &a, &b);
 
     gtk_text_buffer_place_cursor(mv->tb, &a);
-    if (!mv->suppress_scroll && mem_view_tv_ready(mv))
-      gtk_text_view_scroll_to_iter(GTK_TEXT_VIEW(mv->tv), &a, 0.1, FALSE, 0.0,
-                                   0.0);
+    mem_view_request_scroll_to_iter(mv,&a);
   }
 
   /* ASCII selection only in mode 0 */
@@ -4357,20 +4066,23 @@ static gboolean mem_view_click_to_addr(MemViewState *mv, GtkTextIter *it,
   const int line = gtk_text_iter_get_line(it);
   const int col = gtk_text_iter_get_line_offset(it);
 
+  if(line<0 || col<0 || (mv->view_mode==2 && line>=2048) ||
+     ((mv->view_mode==0 || mv->view_mode==3) && line>=4096) ||
+     (mv->view_mode==1 && gtk_text_iter_is_end(it))) return FALSE;
   // Most modes are fixed-width and can be mapped purely by (line,col)
   if (mv->view_mode == 0) {
     // Hex + ASCII view: "AAAA: <hex...> |<ascii>|"
     const int base = (line < 0) ? 0 : (line * 16);
-    if (col >= MEM_LINE_HEX0 && col < MEM_LINE_HEX0 + 16 * 3) {
-      const int idx = (col - MEM_LINE_HEX0) / 3;
+    if (col >= mem_hex_col(mv) && col < mem_hex_col(mv) + 16 * 3) {
+      const int idx = (col - mem_hex_col(mv)) / 3;
       if (idx >= 0 && idx < 16) {
         mv->addr = (uint16_t)(base + idx);
         mv->hex_mode = TRUE;
         return TRUE;
       }
     }
-    if (col >= MEM_LINE_ASCII0 && col < MEM_LINE_ASCII0 + 16) {
-      const int idx = col - MEM_LINE_ASCII0;
+    if (col >= mem_ascii_col(mv) && col < mem_ascii_col(mv) + 16) {
+      const int idx = col - mem_ascii_col(mv);
       if (idx >= 0 && idx < 16) {
         mv->addr = (uint16_t)(base + idx);
         // Only switch to ASCII entry if this build supports it; otherwise keep
@@ -4386,8 +4098,8 @@ static gboolean mem_view_click_to_addr(MemViewState *mv, GtkTextIter *it,
   if (mv->view_mode == 3) {
     // Hex-only view: "AAAA: <hex...>"
     const int base = (line < 0) ? 0 : (line * 16);
-    if (col >= MEM_LINE_HEX0 && col < MEM_LINE_HEX0 + 16 * 3) {
-      const int idx = (col - MEM_LINE_HEX0) / 3;
+    if (col >= mem_hex_col(mv) && col < mem_hex_col(mv) + 16 * 3) {
+      const int idx = (col - mem_hex_col(mv)) / 3;
       if (idx >= 0 && idx < 16) {
         mv->addr = (uint16_t)(base + idx);
         mv->hex_mode = TRUE;
@@ -4399,10 +4111,10 @@ static gboolean mem_view_click_to_addr(MemViewState *mv, GtkTextIter *it,
 
   if (mv->view_mode == 2) {
     // ASCII-only view: "AAAA  <ascii...>"
-    const int base = (line < 0) ? 0 : (line * 16);
-    if (col >= MEM_LINE_HEX0 && col < MEM_LINE_HEX0 + 16) {
-      const int idx = col - MEM_LINE_HEX0;
-      if (idx >= 0 && idx < 16) {
+    const int base = line * 32;
+    if (col >= mem_hex_col(mv) && col < mem_hex_col(mv) + 32) {
+      const int idx = col - mem_hex_col(mv);
+      if (idx >= 0 && idx < 32) {
         mv->addr = (uint16_t)(base + idx);
         mv->hex_mode = FALSE;
         return TRUE;
@@ -4416,26 +4128,25 @@ static gboolean mem_view_click_to_addr(MemViewState *mv, GtkTextIter *it,
     GtkTextIter ls = *it;
     gtk_text_iter_set_line_offset(&ls, 0);
     GtkTextIter le = ls;
-    gtk_text_iter_forward_chars(&le, 4);
+    gtk_text_iter_forward_chars(&le, (int)mem_digits(mv));
     GtkTextBuffer *buf = gtk_text_view_get_buffer(GTK_TEXT_VIEW(mv->tv));
     gchar *addr_txt = gtk_text_buffer_get_text(buf, &ls, &le, FALSE);
     if (!addr_txt)
       return FALSE;
-    char *endp = NULL;
-    long inst = strtol(addr_txt, &endp, 16);
+    uint32_t physical=0;
+    gboolean ok=viewer_parse_address(addr_txt,mv->cpu,&physical);
     g_free(addr_txt);
-    if (!endp || endp == addr_txt || inst < 0 || inst > 0xFFFF)
-      return FALSE;
+    if(!ok || (physical>>16)!=mv->bank) return FALSE;
+    uint16_t inst=(uint16_t)physical;
 
     int len = disasm_inst_len(mv, (uint16_t)inst);
     if (len < 1)
       len = 1;
-    if (len > 3)
-      len = 3;
+    if (len > mem_instruction_columns(mv)) len=mem_instruction_columns(mv);
 
     int idx = 0;
-    if (col >= MEM_LINE_HEX0 && col < MEM_LINE_HEX0 + (3 * 3)) {
-      idx = (col - MEM_LINE_HEX0) / 3;
+    if (col >= mem_hex_col(mv) && col < mem_hex_col(mv) + (mem_instruction_columns(mv) * 3)) {
+      idx = (col - mem_hex_col(mv)) / 3;
     }
     if (idx < 0)
       idx = 0;
@@ -4482,14 +4193,16 @@ static void mem_view_click_pressed_cb(GtkGestureClick *gesture, int n_press,
   gtk_widget_grab_focus(mv->tv);
 }
 
-static void mem_view_set_byte(MemViewState *mv, guint16 addr, guint8 v) {
-  if (!mv || !mv->work)
-    return;
-  if (mv->work[addr] == v)
-    return;
-  mv->work[addr] = v;
-  mv->dirty = TRUE;
-  mv->app->mem_dirty = TRUE;
+static gboolean mem_view_set_byte(MemViewState *mv, guint16 addr, guint8 v) {
+  if (!mv || !mv->work || !mv->doc) return FALSE;
+  if (mv->work[addr]==v) return TRUE;
+  if(!viewer_edit_write(&mv->edits,(mv->bank<<16)|addr,v)) {
+    show_error(mv->app,"Not enough memory to edit this bank.");
+    return FALSE;
+  }
+  mv->work=viewer_edit_bank(&mv->edits,mv->bank);
+  mv->dirty=TRUE;
+  return TRUE;
 }
 
 /* Update just one line worth of text in the buffer for the row containing addr.
@@ -4515,11 +4228,12 @@ static void mem_view_update_line(MemViewState *mv, guint16 addr) {
 
   char linebuf[96];
   int n = 0;
-  n += snprintf(linebuf + n, sizeof(linebuf) - n, "%04X: ", base);
+  n += snprintf(linebuf + n, sizeof(linebuf) - n, "%0*X: ", (int)mem_digits(mv),(unsigned)((mv->bank<<16)|base));
   for (int i = 0; i < 16; i++)
     n +=
         snprintf(linebuf + n, sizeof(linebuf) - n, "%02X ", mv->work[base + i]);
-  n += snprintf(linebuf + n, sizeof(linebuf) - n, " |%s|\n", ascii);
+  if(mv->view_mode==0) n += snprintf(linebuf + n, sizeof(linebuf) - n, " |%s|\n", ascii);
+  else n += snprintf(linebuf+n,sizeof(linebuf)-n,"\n");
 
   GtkTextIter a, b;
   gtk_text_buffer_get_iter_at_line(mv->tb, &a, line);
@@ -4534,29 +4248,23 @@ static void mem_view_update_line(MemViewState *mv, guint16 addr) {
 }
 
 static void mem_view_free(MemViewState *mv) {
-  if (!mv)
-    return;
-  /* Save last cursor address so next open resumes here */
-  if (mv->app) {
-    mv->app->mem_last_addr = mv->addr;
-    mv->app->mem_last_addr_valid = TRUE;
+  if(!mv) return;
+  if(mv->scroll_idle_id) g_source_remove(mv->scroll_idle_id);
+  if(mv->close_dialog) {
+    GtkWidget *dialog=mv->close_dialog;
+    g_object_remove_weak_pointer(G_OBJECT(dialog),(gpointer *)&mv->close_dialog);
+    mv->close_dialog=NULL;
+    g_signal_handlers_disconnect_by_data(dialog,mv);
+    gtk_window_destroy(GTK_WINDOW(dialog));
   }
-  if (mv->app && mv->app->mem_view == mv)
-    mv->app->mem_view = NULL;
-  mv->win = NULL;
-  mv->tb = NULL;
-  g_free(mv->orig);
-  g_free(mv->work);
-  if (mv->key_diag_fp) {
-    fclose(mv->key_diag_fp);
-    mv->key_diag_fp = NULL;
+  if(mv->doc && mv->doc->mem_view==mv) {
+    mv->doc->mem_last_addr=mem_full_addr(mv);
+    mv->doc->mem_last_addr_valid=TRUE;
+    mv->doc->mem_view=NULL;
   }
-  if (mv->disasm_offs)
-    g_free(mv->disasm_offs);
-  if (mv->disasm_start)
-    g_free(mv->disasm_start);
-  if (mv->disasm_prev)
-    g_free(mv->disasm_prev);
+  viewer_edit_free(&mv->edits);
+  g_free(mv->snapshot_name);
+  g_free(mv->disasm_offs);g_free(mv->disasm_start);g_free(mv->disasm_prev);
   g_free(mv);
 }
 
@@ -4569,16 +4277,26 @@ static void mem_view_destroy_cb(GtkWidget *w, gpointer user_data) {
   mem_view_free(mv);
 }
 
+static void mem_view_close_for_document(EditorDoc *d) {
+  if(d && d->mem_view) {
+    MemViewState *mv=d->mem_view;
+    d->mem_view=NULL;mv->doc=NULL;
+    gtk_window_destroy(GTK_WINDOW(mv->win));
+  }
+}
+
 static void mem_view_finish_close(MemViewState *mv, gboolean keep_changes) {
   if (!mv)
     return;
 
-  if (keep_changes) {
-    memcpy(mv->app->mem_image, mv->work, 65536);
-    mv->app->mem_valid = TRUE;
-    mv->app->mem_dirty = FALSE;
-  } else {
-    /* discard => leave app->mem_image as-is */
+  if(keep_changes && mv->doc) {
+    viewer_image_t *next=viewer_edit_commit(&mv->edits);
+    if(!next) {show_error(mv->app,"Not enough memory to keep edits; the viewer remains open.");return;}
+    viewer_image_unref(mv->doc->mem_image);
+    mv->doc->mem_image=next;
+    mv->doc->mem_cpu=mv->cpu;
+    mv->doc->mem_profile_undoc=mv->profile_undoc;
+    mv->doc->mem_6502u=mv->source_6502u;
   }
 
   mv->dirty = FALSE; /* so close-request won't prompt again */
@@ -4589,6 +4307,10 @@ static void mem_view_finish_close(MemViewState *mv, gboolean keep_changes) {
 static void mem_view_discard_confirm_response(GtkDialog *dlg, int resp,
                                               gpointer ud) {
   MemViewState *mv = (MemViewState *)ud;
+  if(mv && mv->close_dialog==GTK_WIDGET(dlg)) {
+    g_object_remove_weak_pointer(G_OBJECT(dlg),(gpointer *)&mv->close_dialog);
+    mv->close_dialog=NULL;
+  }
   gtk_window_destroy(GTK_WINDOW(dlg));
   if (!mv)
     return;
@@ -4602,6 +4324,10 @@ static void mem_view_discard_confirm_response(GtkDialog *dlg, int resp,
 static void mem_view_keep_discard_response(GtkDialog *dlg, int resp,
                                            gpointer ud) {
   MemViewState *mv = (MemViewState *)ud;
+  if(mv && mv->close_dialog==GTK_WIDGET(dlg)) {
+    g_object_remove_weak_pointer(G_OBJECT(dlg),(gpointer *)&mv->close_dialog);
+    mv->close_dialog=NULL;
+  }
   gtk_window_destroy(GTK_WINDOW(dlg));
   if (!mv)
     return;
@@ -4621,6 +4347,9 @@ static void mem_view_keep_discard_response(GtkDialog *dlg, int resp,
     gtk_dialog_set_default_response(GTK_DIALOG(q2), GTK_RESPONSE_CANCEL);
     g_signal_connect(q2, "response",
                      G_CALLBACK(mem_view_discard_confirm_response), mv);
+    gtk_window_set_destroy_with_parent(GTK_WINDOW(q2),TRUE);
+    mv->close_dialog=q2;
+    g_object_add_weak_pointer(G_OBJECT(q2),(gpointer *)&mv->close_dialog);
     gtk_window_present(GTK_WINDOW(q2));
     return;
   }
@@ -4634,6 +4363,7 @@ static gboolean mem_view_close_request(GtkWindow *w, gpointer user_data) {
   if (!mv)
     return FALSE;
 
+  if(mv->close_dialog) {gtk_window_present(GTK_WINDOW(mv->close_dialog));return TRUE;}
   if (mv->dirty) {
     GtkWidget *q = gtk_message_dialog_new(
         GTK_WINDOW(mv->win), GTK_DIALOG_MODAL, GTK_MESSAGE_QUESTION,
@@ -4645,6 +4375,9 @@ static gboolean mem_view_close_request(GtkWindow *w, gpointer user_data) {
     gtk_dialog_set_default_response(GTK_DIALOG(q), GTK_RESPONSE_ACCEPT);
     g_signal_connect(q, "response", G_CALLBACK(mem_view_keep_discard_response),
                      mv);
+    gtk_window_set_destroy_with_parent(GTK_WINDOW(q),TRUE);
+    mv->close_dialog=q;
+    g_object_add_weak_pointer(G_OBJECT(q),(gpointer *)&mv->close_dialog);
     gtk_window_present(GTK_WINDOW(q));
     return TRUE; /* stop close for now */
   }
@@ -4653,83 +4386,66 @@ static gboolean mem_view_close_request(GtkWindow *w, gpointer user_data) {
 }
 
 static int disasm_inst_len(MemViewState *mv, uint16_t pc) {
-  char tmp[64];
-  int len = (mv->cpu == ASM_CPU_65816)
-                ? asm_disasm_65816(mv->work, pc, tmp, sizeof(tmp))
-            : (mv->cpu == ASM_CPU_65C02)
-                ? asm_disasm_65c02(mv->work, pc, tmp, sizeof(tmp))
-                : asm_disasm_6502_ex(mv->work, pc, tmp, sizeof(tmp),
-                    mv->source_6502u || mv->app->allow_undoc);
-  if (len < 1)
-    len = 1;
-  return len;
+  char tmp[64];return mem_decode(mv,pc,tmp,sizeof tmp);
 }
-
 static uint16_t disasm_inst_start(MemViewState *mv, uint16_t addr) {
-  /* Prefer the map built during rendering (reliable), else fall back to a small
-   * heuristic. */
-  if (mv->disasm_start) {
-    uint16_t s = mv->disasm_start[addr];
-    if (s != 0xFFFF)
-      return s;
-  }
-
-  uint16_t best = addr;
-  for (int back = 0; back <= 2; back++) {
-    uint16_t cand = (uint16_t)(addr - (uint16_t)back);
-    int len = disasm_inst_len(mv, cand);
-    if ((uint16_t)(cand + (uint16_t)len) > addr) {
-      best = cand;
-      break;
-    }
-  }
-  return best;
+  if(mv->disasm_start && mv->disasm_start[addr]!=UINT32_MAX)
+    return (uint16_t)mv->disasm_start[addr];
+  return addr;
 }
 
-static void mem_view_keydiag(MemViewState *mv, const char *where, guint keyval,
-                             guint keycode, GdkModifierType state,
-                             gboolean handled) {
-  if (!mv)
-    return;
-
-  const char *name = gdk_keyval_name(keyval);
-  if (!name)
-    name = "(null)";
-
-  /* Update title so we can see what key GTK is delivering, even if stdout isn't
-   * visible. */
-  snprintf(mv->key_diag, sizeof(mv->key_diag),
-           "%s: %s (0x%X) code=%u state=0x%X %s", where ? where : "key", name,
-           (unsigned)keyval, (unsigned)keycode, (unsigned)state,
-           handled ? "[handled]" : "[pass]");
-  mem_view_update_title(mv);
-
-  /* Also log to a temp file (useful when app isn't launched from a terminal).
-   */
-  if (!mv->key_diag_fp) {
-    char path[512];
-    snprintf(path, sizeof(path), "%s/%s", g_get_tmp_dir(),
-             "6502caEd_keydiag.log");
-    mv->key_diag_fp = fopen(path, "a");
+static void mem_view_go(MemViewState *mv,uint32_t address) {
+  if(address>viewer_limit(mv->cpu)) return;
+  unsigned bank=address>>16;
+  gboolean changed=bank!=mv->bank;
+  mv->bank=bank;
+  mv->addr=(guint16)address;
+  mv->work=viewer_edit_bank(&mv->edits,bank);
+  if(changed) {
+    if(mv->bank_select) {
+      mv->changing_bank=TRUE;
+      gtk_drop_down_set_selected(GTK_DROP_DOWN(mv->bank_select),bank);
+      mv->changing_bank=FALSE;
+    }
+    mem_view_refresh(mv);
   }
-  if (mv->key_diag_fp) {
-    fprintf(mv->key_diag_fp, "%s\n", mv->key_diag);
-    fflush(mv->key_diag_fp);
-  }
+  mem_view_update_selection(mv);
+}
+static void mem_bank_changed(GObject *obj,GParamSpec *pspec,gpointer data) {
+  (void)pspec;
+  MemViewState *mv=data;
+  if(mv->changing_bank) return;
+  guint bank=gtk_drop_down_get_selected(GTK_DROP_DOWN(obj));
+  if(bank>=ASM_BANK_COUNT) return;
+  mv->hex_nibble=0;mv->addr_mode=FALSE;
+  mem_view_go(mv,(bank<<16)|mv->addr);
+  gtk_widget_grab_focus(mv->tv);
+}
+static void mem_width_changed(GtkCheckButton *button,gpointer data) {
+  MemViewState *mv=data;
+  gboolean wide=gtk_check_button_get_active(button);
+  if(g_object_get_data(G_OBJECT(button),"index-width")) mv->x8=!wide;
+  else mv->m8=!wide;
+  if(mv->view_mode==1) mem_view_refresh(mv);
+  gtk_widget_grab_focus(mv->tv);
 }
 
 static gboolean mem_view_key(GtkEventControllerKey *c, guint keyval,
                              guint keycode, GdkModifierType state,
                              gpointer user_data) {
-  (void)c;
+  (void)c; (void)keycode;
   MemViewState *mv = (MemViewState *)user_data;
   if (!mv)
     return GDK_EVENT_PROPAGATE;
 
-  /* Always record what key we got (even if we don't end up handling it). */
-  mem_view_keydiag(mv, "memview", keyval, keycode, state, FALSE);
-
   gboolean shift = (state & GDK_SHIFT_MASK) != 0;
+  if((state & GDK_CONTROL_MASK) && !(state & GDK_ALT_MASK) &&
+      (keyval==GDK_KEY_Home || keyval==GDK_KEY_End)) {
+    mv->addr_mode=FALSE;mv->hex_nibble=0;mv->addr_digits=0;
+    mem_view_go(mv,keyval==GDK_KEY_Home?0:viewer_limit(mv->cpu));
+    return GDK_EVENT_STOP;
+  }
+  if(state & (GDK_CONTROL_MASK|GDK_ALT_MASK)) return GDK_EVENT_PROPAGATE;
 
   if (keyval == GDK_KEY_Escape) {
     if (mv->addr_mode) {
@@ -4738,11 +4454,9 @@ static gboolean mem_view_key(GtkEventControllerKey *c, guint keyval,
       mv->hex_nibble = 0;
       mem_view_update_title(mv);
       mem_view_update_selection(mv);
-      mem_view_keydiag(mv, "memview", keyval, keycode, state, TRUE);
       return GDK_EVENT_STOP;
     }
     gtk_window_close(GTK_WINDOW(mv->win));
-    mem_view_keydiag(mv, "memview", keyval, keycode, state, TRUE);
     return GDK_EVENT_STOP;
   }
 
@@ -4758,7 +4472,6 @@ static gboolean mem_view_key(GtkEventControllerKey *c, guint keyval,
     mem_view_refresh(mv);
     mem_view_update_title(mv);
     mem_view_update_selection(mv);
-    mem_view_keydiag(mv, "memview", keyval, keycode, state, TRUE);
     return GDK_EVENT_STOP;
   }
 
@@ -4766,7 +4479,7 @@ static gboolean mem_view_key(GtkEventControllerKey *c, guint keyval,
    * and Ctrl+G conflicts with other uses). */
   if (keyval == GDK_KEY_F1) {
     mv->addr_mode = TRUE;
-    mv->addr_entry = mv->addr;
+    mv->addr_entry = 0;
     mv->addr_digits = 0;
     mv->hex_nibble = 0;
     mem_view_update_title(mv);
@@ -4777,23 +4490,20 @@ static gboolean mem_view_key(GtkEventControllerKey *c, guint keyval,
   /* Address entry mode */
   if (mv->addr_mode) {
     if (keyval == GDK_KEY_Return || keyval == GDK_KEY_KP_Enter) {
-      mv->addr = mv->addr_entry;
+      uint32_t target=mv->addr_digits ? mv->addr_entry : mem_full_addr(mv);
       mv->addr_mode = FALSE;
       mv->hex_nibble = 0;
       mv->addr_digits = 0;
-      /* Leaving goto mode should immediately clear the header/title prompt. */
+      mem_view_go(mv,target);
       mem_view_update_title(mv);
-      mem_view_update_selection(mv);
-      mem_view_keydiag(mv, "memview", keyval, keycode, state, TRUE);
       return GDK_EVENT_STOP;
     }
     if (keyval == GDK_KEY_BackSpace) {
       if (mv->addr_digits > 0)
         mv->addr_digits--;
       /* simple backspace: shift right by one nibble */
-      mv->addr_entry = (guint16)(mv->addr_entry >> 4);
+      mv->addr_entry >>= 4;
       mem_view_update_title(mv);
-      mem_view_keydiag(mv, "memview", keyval, keycode, state, TRUE);
       return GDK_EVENT_STOP;
     }
 
@@ -4806,10 +4516,10 @@ static gboolean mem_view_key(GtkEventControllerKey *c, guint keyval,
       v = 10 + (int)(keyval - GDK_KEY_A);
 
     if (v >= 0) {
-      mv->addr_entry =
-          (guint16)(((mv->addr_entry << 4) | (guint16)(v & 0xF)) & 0xFFFF);
-      if (mv->addr_digits < 4)
+      if(mv->addr_digits<(int)mem_digits(mv)) {
+        mv->addr_entry=(mv->addr_entry<<4)|(unsigned)v;
         mv->addr_digits++;
+      }
       mem_view_update_title(mv);
       return GDK_EVENT_STOP;
     }
@@ -4837,78 +4547,46 @@ static gboolean mem_view_key(GtkEventControllerKey *c, guint keyval,
       mv->hex_nibble = 0;
       mem_view_update_selection(mv);
     }
-    mem_view_keydiag(mv, "memview", keyval, keycode, state, TRUE);
     return GDK_EVENT_STOP;
   }
 
-  /* navigation */
-  guint16 a = mv->addr;
-  if (keyval == GDK_KEY_Left)
-    a = (guint16)(a - 1);
-  if (keyval == GDK_KEY_Right)
-    a = (guint16)(a + 1);
-  if (keyval == GDK_KEY_Up) {
-    if (shift) {
-      a = (guint16)(a - 0x100);
-    } else if (mv->view_mode == 1) {
-      /* DISASM view: move by instruction, preserving byte index where possible
-       * (ADT-like). */
-      const guint16 cur = mv->addr;
-      const guint16 cur_start = disasm_inst_start(mv, cur);
-      int idx = (int)((guint16)(cur - cur_start));
-
-      guint16 prev_start = cur_start;
-      if (mv->disasm_prev && cur_start != 0xFFFF) {
-        const guint16 p = mv->disasm_prev[cur_start];
-        if (p != 0xFFFF)
-          prev_start = p;
-      } else if (cur_start > 0) {
-        prev_start = disasm_inst_start(mv, (guint16)(cur_start - 1));
+  /* Physical navigation across banks for 65816. Disassembly up/down
+     uses instruction boundaries inside the selected bank. */
+  uint32_t cur=mem_full_addr(mv),target=cur;
+  int delta=0;
+  if(keyval==GDK_KEY_Left) delta=-1;
+  else if(keyval==GDK_KEY_Right) delta=1;
+  else if(keyval==GDK_KEY_Page_Up) delta=-256;
+  else if(keyval==GDK_KEY_Page_Down) delta=256;
+  else if(keyval==GDK_KEY_Up || keyval==GDK_KEY_Down) {
+    int sign=keyval==GDK_KEY_Up?-1:1;
+    if(shift) delta=sign*256;
+    else if(mv->view_mode!=1) delta=sign*(mv->view_mode==2?32:16);
+    else {
+      uint16_t inst=disasm_inst_start(mv,mv->addr);
+      int idx=mv->addr-inst;
+      if(sign<0 && mv->disasm_prev && mv->disasm_prev[inst]!=UINT32_MAX) {
+        uint16_t prev=(uint16_t)mv->disasm_prev[inst];
+        int len=disasm_inst_len(mv,prev);
+        target=(mv->bank<<16)| (prev+(unsigned)(idx<len?idx:len-1));
+      } else if(sign>0 && (unsigned)inst+disasm_inst_len(mv,inst)<65536u) {
+        uint16_t next=(uint16_t)(inst+disasm_inst_len(mv,inst));
+        int len=disasm_inst_len(mv,next);
+        target=(mv->bank<<16)|(next+(unsigned)(idx<len?idx:len-1));
+      } else {
+        target=viewer_move(mv->cpu,(mv->bank<<16)| (sign<0?0u:0xffffu),sign);
       }
-
-      const int prev_len = disasm_inst_len(mv, prev_start);
-      if (idx >= prev_len)
-        idx = prev_len - 1;
-      if (idx < 0)
-        idx = 0;
-      a = (guint16)(prev_start + (guint16)idx);
-    } else {
-      a = (guint16)(a - 16);
     }
   }
-  if (keyval == GDK_KEY_Down) {
-    if (shift) {
-      a = (guint16)(a + 0x100);
-    } else if (mv->view_mode == 1) {
-      /* DISASM view: move by instruction, preserving byte index where possible
-       * (ADT-like). */
-      const guint16 cur = mv->addr;
-      const guint16 cur_start = disasm_inst_start(mv, cur);
-      int idx = (int)((guint16)(cur - cur_start));
-
-      const int cur_len = disasm_inst_len(mv, cur_start);
-      guint16 next_start = (guint16)(cur_start + (guint16)cur_len);
-      const int next_len = disasm_inst_len(mv, next_start);
-      if (idx >= next_len)
-        idx = next_len - 1;
-      if (idx < 0)
-        idx = 0;
-      a = (guint16)(next_start + (guint16)idx);
-    } else {
-      a = (guint16)(a + 16);
-    }
-  }
-  if (keyval == GDK_KEY_Page_Up)
-    a = (guint16)(a - 0x100);
-  if (keyval == GDK_KEY_Page_Down)
-    a = (guint16)(a + 0x100);
-  if (a != mv->addr) {
-    mv->addr = a;
-    mv->hex_nibble = 0;
-    mem_view_update_selection(mv);
+  if(delta) target=viewer_move(mv->cpu,cur,delta);
+  if(delta || keyval==GDK_KEY_Up || keyval==GDK_KEY_Down) {
+    mv->hex_nibble=0;
+    mem_view_go(mv,target);
     return GDK_EVENT_STOP;
   }
 
+  /* Read-only map snapshots allow navigation, never byte entry. */
+  if(!mv->doc) return GDK_EVENT_PROPAGATE;
   /* input */
   if (mv->hex_mode) {
     int v = -1;
@@ -4924,13 +4602,13 @@ static gboolean mem_view_key(GtkEventControllerKey *c, guint keyval,
       guint8 cur = mv->work[mv->addr];
       if (mv->hex_nibble == 0) {
         cur = (guint8)((cur & 0x0F) | (v << 4));
-        mem_view_set_byte(mv, mv->addr, cur);
+        if(!mem_view_set_byte(mv,mv->addr,cur)) return GDK_EVENT_STOP;
         mv->hex_nibble = 1;
       } else {
         cur = (guint8)((cur & 0xF0) | (v & 0x0F));
-        mem_view_set_byte(mv, mv->addr, cur);
+        if(!mem_view_set_byte(mv,mv->addr,cur)) return GDK_EVENT_STOP;
         mv->hex_nibble = 0;
-        mv->addr = (guint16)(mv->addr + 1);
+        /* Advance after repainting the edited row/bank. */
       }
 
       /* In DISASM mode we rebuild the whole view on each edit. That can cause
@@ -4963,6 +4641,7 @@ static gboolean mem_view_key(GtkEventControllerKey *c, guint keyval,
         mem_view_update_line(mv, line_addr);
         mem_view_update_selection(mv);
       }
+      if(mv->hex_nibble==0) mem_view_go(mv,viewer_move(mv->cpu,mem_full_addr(mv),1));
       return GDK_EVENT_STOP;
     }
   } else {
@@ -4970,10 +4649,9 @@ static gboolean mem_view_key(GtkEventControllerKey *c, guint keyval,
     gunichar uc = gdk_keyval_to_unicode(keyval);
     if (uc >= 32 && uc <= 126) {
       guint16 line_addr = mv->addr;
-      mem_view_set_byte(mv, mv->addr, (guint8)uc);
+      if(!mem_view_set_byte(mv,mv->addr,(guint8)uc)) return GDK_EVENT_STOP;
       mem_view_update_line(mv, line_addr);
-      mv->addr = (guint16)(mv->addr + 1);
-      mem_view_update_selection(mv);
+      mem_view_go(mv,viewer_move(mv->cpu,mem_full_addr(mv),1));
       return GDK_EVENT_STOP;
     }
   }
@@ -4985,6 +4663,7 @@ static void mem_view_refresh(MemViewState *mv) {
   if (!mv || !mv->tb || !mv->work)
     return;
 
+  mv->sel_valid_hex=mv->sel_valid_ascii=FALSE;
   /* If leaving DISASM view, drop the address->offset map. */
   if (mv->view_mode != 1) {
     if (mv->disasm_offs) {
@@ -5018,32 +4697,24 @@ static void mem_view_refresh(MemViewState *mv) {
       mv->disasm_prev = NULL;
     }
     mv->disasm_offs = (uint32_t *)g_malloc0_n(65536, sizeof(uint32_t));
-    mv->disasm_start = (uint16_t *)g_malloc_n(65536, sizeof(uint16_t));
-    mv->disasm_prev = (uint16_t *)g_malloc_n(65536, sizeof(uint16_t));
-    memset(mv->disasm_start, 0xFF, 65536 * sizeof(uint16_t));
-    memset(mv->disasm_prev, 0xFF, 65536 * sizeof(uint16_t));
+    mv->disasm_start = (uint32_t *)g_malloc_n(65536, sizeof(uint32_t));
+    mv->disasm_prev = (uint32_t *)g_malloc_n(65536, sizeof(uint32_t));
+    memset(mv->disasm_start, 0xFF, 65536 * sizeof(uint32_t));
+    memset(mv->disasm_prev, 0xFF, 65536 * sizeof(uint32_t));
 
     GString *gs = g_string_sized_new(80 * 16384);
-    uint16_t prev_pc = 0xFFFF;
+    uint32_t prev_pc = UINT32_MAX;
     for (guint32 pc = 0; pc < 65536;) {
       const uint32_t line_off = (uint32_t)gs->len;
 
       char opbuf[64];
-      int len =
-          (mv->cpu == ASM_CPU_65816)
-              ? asm_disasm_65816(mv->work, (guint16)pc, opbuf, sizeof(opbuf))
-          : (mv->cpu == ASM_CPU_65C02)
-              ? asm_disasm_65c02(mv->work, (guint16)pc, opbuf, sizeof(opbuf))
-              : asm_disasm_6502_ex(mv->work, (guint16)pc, opbuf, sizeof(opbuf),
-                    mv->source_6502u || mv->app->allow_undoc);
-      if (len < 1)
-        len = 1;
+      int len=mem_decode(mv,(uint16_t)pc,opbuf,sizeof opbuf);
 
       char bytes[16] = "";
       {
-        /* Up to 3 bytes shown like the ADT screenshots. */
+        /* Four bytes for 65816; three for 6502/65C02. */
         int n = 0;
-        for (int i = 0; i < 3; i++) {
+        for (int i = 0; i < mem_instruction_columns(mv); i++) {
           if (i < len && (pc + (guint32)i) < 65536)
             n += snprintf(bytes + n, sizeof(bytes) - n, "%02X ",
                           mv->work[pc + i]);
@@ -5056,14 +4727,14 @@ static void mem_view_refresh(MemViewState *mv) {
          column. Line format is: "AAAA??????" then bytes, so byte0 starts at
          column 6, each byte is 3 columns ("HH???"). */
       for (int i = 0; i < len && (pc + (guint32)i) < 65536; i++) {
-        mv->disasm_offs[pc + (guint32)i] = line_off + 6u + (uint32_t)i * 3u;
-        mv->disasm_start[pc + (guint32)i] = (uint16_t)pc;
+        mv->disasm_offs[pc + (guint32)i] = line_off + (unsigned)mem_hex_col(mv) + (uint32_t)i * 3u;
+        mv->disasm_start[pc + (guint32)i] = pc;
       }
       mv->disasm_prev[pc] = prev_pc;
-      prev_pc = (uint16_t)pc;
+      prev_pc = pc;
 
       char linebuf[128];
-      int n = snprintf(linebuf, sizeof(linebuf), "%04X  %s %s\n", (unsigned)pc,
+      int n = snprintf(linebuf, sizeof(linebuf), "%0*X  %s %s\n", (int)mem_digits(mv),(unsigned)((mv->bank<<16)|pc),
                        bytes, opbuf);
       g_string_append_len(gs, linebuf, n);
       pc += (guint32)len;
@@ -5087,7 +4758,7 @@ static void mem_view_refresh(MemViewState *mv) {
       }
       ascii[bpl] = 0;
       char linebuf[160];
-      int n = snprintf(linebuf, sizeof(linebuf), "%04X  %s\n", base, ascii);
+      int n = snprintf(linebuf, sizeof(linebuf), "%0*X  %s\n", (int)mem_digits(mv),(unsigned)((mv->bank<<16)|base), ascii);
       g_string_append_len(gs, linebuf, n);
     }
     gtk_text_buffer_set_text(mv->tb, gs->str, (int)gs->len);
@@ -5102,7 +4773,7 @@ static void mem_view_refresh(MemViewState *mv) {
     for (int base = 0; base < 65536; base += 16) {
       char linebuf[96];
       int n = 0;
-      n += snprintf(linebuf + n, sizeof(linebuf) - n, "%04X: ", base);
+      n += snprintf(linebuf + n, sizeof(linebuf) - n, "%0*X: ", (int)mem_digits(mv),(unsigned)((mv->bank<<16)|base));
       for (int i = 0; i < 16; i++)
         n += snprintf(linebuf + n, sizeof(linebuf) - n, "%02X ",
                       mv->work[base + i]);
@@ -5126,7 +4797,7 @@ static void mem_view_refresh(MemViewState *mv) {
     ascii[16] = 0;
     char linebuf[96];
     int n = 0;
-    n += snprintf(linebuf + n, sizeof(linebuf) - n, "%04X: ", base);
+    n += snprintf(linebuf + n, sizeof(linebuf) - n, "%0*X: ", (int)mem_digits(mv),(unsigned)((mv->bank<<16)|base));
     for (int i = 0; i < 16; i++)
       n += snprintf(linebuf + n, sizeof(linebuf) - n, "%02X ",
                     mv->work[base + i]);
@@ -5138,44 +4809,29 @@ static void mem_view_refresh(MemViewState *mv) {
   mem_view_update_selection(mv);
 }
 
-/* Action handler: open or bring to front the memory viewer window. */
-static void action_memory_viewer(GSimpleAction *a, GVariant *p,
-                                 gpointer user_data) {
-  (void)a;
-  (void)p;
-  AppState *s = (AppState *)user_data;
-  if (!s)
-    return;
-
-  /* If already open, present it. */
-  if (s->mem_view) {
-    MemViewState *mv = (MemViewState *)s->mem_view;
+/* Open a document viewer or a read-only, independently retained assembly
+ * snapshot. The latter deliberately never refers to an EditorDoc. */
+static void mem_view_open_image(AppState *s,EditorDoc *doc,viewer_image_t *image,
+    asm_cpu_t cpu,gboolean source_6502u,int profile_undoc,
+    uint32_t initial,const char *snapshot_name) {
+  if(!s) return;
+  if(doc && doc->mem_view) {
+    MemViewState *mv=doc->mem_view;
     gtk_window_present(GTK_WINDOW(mv->win));
     return;
   }
-
-  MemViewState *mv = g_new0(MemViewState, 1);
-  mv->app = s;
-  mv->cpu = s->mem_cpu;
-  mv->source_6502u = s->mem_6502u;
-  mv->orig = (guint8 *)g_malloc(65536);
-  mv->work = (guint8 *)g_malloc(65536);
-
-  if (!s->mem_valid)
-    memset(s->mem_image, 0, 65536);
-  memcpy(mv->orig, s->mem_image, 65536);
-  memcpy(mv->work, s->mem_image, 65536);
-
-  /* Initial address priority:
-     1. Last address used in a previous viewer session this run
-     2. Start address of last successful assembly (min_written)
-     3. 0x0000 */
-  if (s->mem_last_addr_valid)
-    mv->addr = s->mem_last_addr;
-  else if (s->mem_asm_valid)
-    mv->addr = s->mem_asm_start;
-  else
-    mv->addr = 0;
+  MemViewState *mv=g_new0(MemViewState,1);
+  mv->app=s;mv->doc=doc;
+  mv->snapshot_name=doc?NULL:g_strdup(snapshot_name?snapshot_name:"Assembly");
+  mv->cpu=cpu;
+  mv->source_6502u=source_6502u;
+  mv->profile_undoc=profile_undoc;
+  mv->m8=mv->x8=TRUE;
+  viewer_edit_init(&mv->edits,image);
+  if(initial>viewer_limit(mv->cpu)) initial=0;
+  mv->bank=initial>>16;
+  mv->addr=(uint16_t)initial;
+  mv->work=viewer_edit_bank(&mv->edits,mv->bank);
   mv->hex_mode = FALSE;
   mv->hex_nibble = 0;
   mv->addr_mode = FALSE;
@@ -5188,26 +4844,40 @@ static void action_memory_viewer(GSimpleAction *a, GVariant *p,
   gtk_window_set_title(GTK_WINDOW(mv->win), "Memory Viewer");
   gtk_window_set_default_size(GTK_WINDOW(mv->win), 820, 640);
   gtk_window_set_transient_for(GTK_WINDOW(mv->win), s->win);
+  gtk_window_set_destroy_with_parent(GTK_WINDOW(mv->win),TRUE);
   apply_window_dark_hint(mv->win, s->dark_mode);
   if (s->app)
     gtk_application_add_window(s->app, GTK_WINDOW(mv->win));
 
-  mv->key_diag[0] = 0;
-  mv->key_diag_fp = NULL;
-  {
-    char path[256];
-    snprintf(path, sizeof(path), "%s/%s", g_get_tmp_dir(),
-             "6502caEd_keydiag.log");
-    mv->key_diag_fp = fopen(path, "a");
-    if (mv->key_diag_fp) {
-      setvbuf(mv->key_diag_fp, NULL, _IOLBF, 0);
-      fprintf(mv->key_diag_fp, "\n--- keydiag start ---\n");
-      fflush(mv->key_diag_fp);
-    }
-  }
-
   GtkWidget *vbox = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
   gtk_window_set_child(GTK_WINDOW(mv->win), vbox);
+  if(mv->cpu==ASM_CPU_65816) {
+    GtkWidget *bar=gtk_box_new(GTK_ORIENTATION_HORIZONTAL,8);
+    gtk_widget_set_margin_start(bar,8);gtk_widget_set_margin_end(bar,8);
+    gtk_widget_set_margin_top(bar,6);
+    gtk_box_append(GTK_BOX(bar),gtk_label_new("Bank"));
+    GtkStringList *banks=gtk_string_list_new(NULL);
+    for(unsigned b=0;b<ASM_BANK_COUNT;b++) {
+      char name[16];
+      g_snprintf(name,sizeof name,"%02X%s",b,image && image->image.banks[b]?" *":"");
+      gtk_string_list_append(banks,name);
+    }
+    mv->bank_select=gtk_drop_down_new(G_LIST_MODEL(banks),NULL);
+    gtk_drop_down_set_selected(GTK_DROP_DOWN(mv->bank_select),mv->bank);
+    gtk_widget_set_tooltip_text(mv->bank_select,"Select a 64 KiB bank; * indicates an initially occupied bank");
+    g_signal_connect(mv->bank_select,"notify::selected",G_CALLBACK(mem_bank_changed),mv);
+    gtk_box_append(GTK_BOX(bar),mv->bank_select);
+    gtk_box_append(GTK_BOX(bar),gtk_label_new("Disassembly widths:"));
+    GtkWidget *m=gtk_check_button_new_with_label("16-bit A");
+    GtkWidget *x=gtk_check_button_new_with_label("16-bit X/Y");
+    g_object_set_data(G_OBJECT(x),"index-width",GINT_TO_POINTER(1));
+    g_signal_connect(m,"toggled",G_CALLBACK(mem_width_changed),mv);
+    g_signal_connect(x,"toggled",G_CALLBACK(mem_width_changed),mv);
+    gtk_box_append(GTK_BOX(bar),m);gtk_box_append(GTK_BOX(bar),x);
+    gtk_widget_set_tooltip_text(m,"Assumed accumulator width for static disassembly");
+    gtk_widget_set_tooltip_text(x,"Assumed index width for static disassembly");
+    gtk_box_append(GTK_BOX(vbox),bar);
+  }
 
   mv->hdr = gtk_label_new("");
   gtk_label_set_xalign(GTK_LABEL(mv->hdr), 0.0f);
@@ -5251,14 +4921,6 @@ static void action_memory_viewer(GSimpleAction *a, GVariant *p,
   g_signal_connect(kc, "key-pressed", G_CALLBACK(mem_view_key), mv);
   gtk_widget_add_controller(mv->tv, kc);
 
-  /* Also attach a controller to the window: some environments (or IM/key
-     bindings) can swallow keys before they reach our view. This lets us confirm
-     whether the End key is arriving at all. */
-  GtkEventController *kcw = gtk_event_controller_key_new();
-  gtk_event_controller_set_propagation_phase(kcw, GTK_PHASE_CAPTURE);
-  g_signal_connect(kcw, "key-pressed", G_CALLBACK(mem_view_key), mv);
-  gtk_widget_add_controller(GTK_WIDGET(mv->win), kcw);
-
   // Mouse: click to move the byte cursor (and optionally pick ascii/hex side).
   // This makes navigation feel much more like ADT's MEX viewer.
   GtkGesture *gc = gtk_gesture_click_new();
@@ -5271,7 +4933,7 @@ static void action_memory_viewer(GSimpleAction *a, GVariant *p,
   g_object_set_data(G_OBJECT(mv->win), "disasm-memory-view", mv);
   g_signal_connect(mv->win, "destroy", G_CALLBACK(mem_view_destroy_cb), mv);
 
-  s->mem_view = mv;
+  if(doc) doc->mem_view = mv;
 
   mem_view_update_title(mv);
   mem_view_refresh(mv);
@@ -5280,17 +4942,19 @@ static void action_memory_viewer(GSimpleAction *a, GVariant *p,
   /* Ensure our TextView has focus so key events (like End) reach the
    * controller. */
   gtk_widget_grab_focus(mv->tv);
-  /* Defer scroll-to-addr until after the window is mapped and allocated.
-   * mem_view_update_selection above is a no-op for scrolling when the
-   * widget is not yet realised. */
-  if (mv->addr != 0) {
-    int line = (int)(mv->addr >> 4);
-    GtkTextIter it;
-    gtk_text_buffer_get_iter_at_line(mv->tb, &it, line);
-    mv->pending_scroll_offset = gtk_text_iter_get_offset(&it);
-    mv->pending_scroll = TRUE;
-    g_idle_add(mem_view_scroll_idle_cb, mv);
-  }
+
+}
+
+/* Ctrl+M retains the ordinary per-document editable viewer. */
+static void action_memory_viewer(GSimpleAction *a,GVariant *p,gpointer user_data) {
+  (void)a;(void)p;
+  AppState *s=user_data;
+  EditorDoc *doc=app_get_active_doc(s);
+  if(!doc) return;
+  uint32_t initial=doc->mem_last_addr_valid?doc->mem_last_addr:
+      doc->mem_image && doc->mem_image->image.has_bytes?doc->mem_image->image.min_written:0;
+  mem_view_open_image(s,doc,doc->mem_image,doc->mem_cpu,doc->mem_6502u,
+      doc->mem_profile_undoc,initial,NULL);
 }
 
 /* ---------------- End memory viewer/editor ---------------- */
@@ -5726,7 +5390,7 @@ static void problems_filter_changed(GObject *obj, GParamSpec *pspec,
 }
 
 static void problems_refresh_now(AppState *s) {
-  if (!s)
+  if (!s || s->startup_paths)
     return;
   if (s->problems_refresh_idle_id) {
     g_source_remove(s->problems_refresh_idle_id);
@@ -5860,7 +5524,10 @@ static gboolean save_buffer_to_file(AppState *s, const char *path,
 static void update_title(AppState *s);
 
 static void session_save(AppState *s) {
-  if (!s || !s->reopen_last_file) {
+  /* Closing before restoration finishes must not truncate the saved tabs. */
+  if (!s || s->startup_paths || s->startup_aborted)
+    return;
+  if (!s->reopen_last_file) {
     char path[PATH_MAX];
     gtk_session_path(path, sizeof(path));
     remove(path);
@@ -5891,89 +5558,352 @@ static void doc_update_tab_label(AppState *s, EditorDoc *d); /* fwd */
 
 static void set_status(AppState *s, const char *msg); /* fwd */
 
+static void action_open_recent(GSimpleAction *a, GVariant *p, gpointer user_data);
+static void recent_menu_rebuild(AppState *s);
+
 static void recent_files_add(AppState *s, const char *path) {
-  if (!s || !path || !path[0])
+  if (!s || !path || !path[0] || strpbrk(path, "\r\n"))
     return;
-  /* Remove existing entry for this path */
-  for (int i = 0; i < RECENT_FILES_MAX; i++) {
-    if (s->recent_files[i] && strcmp(s->recent_files[i], path) == 0) {
-      g_free(s->recent_files[i]);
-      /* Shift down */
-      for (int j = i; j < RECENT_FILES_MAX - 1; j++)
-        s->recent_files[j] = s->recent_files[j + 1];
-      s->recent_files[RECENT_FILES_MAX - 1] = NULL;
-      break;
-    }
-  }
-  /* Free last slot and shift up to make room at front */
+  /* Copy before removal, so even a path already stored in the MRU is safe. */
+  gchar *copy = g_strdup(path);
+  recent_history_remove(s->recent_files, RECENT_FILES_MAX, copy, g_free);
   g_free(s->recent_files[RECENT_FILES_MAX - 1]);
   for (int i = RECENT_FILES_MAX - 1; i > 0; i--)
     s->recent_files[i] = s->recent_files[i - 1];
-  s->recent_files[0] = g_strdup(path);
+  s->recent_files[0] = copy;
 }
 
-static void recent_files_save(AppState *s) {
+/* Rewrite just the recent= records. Preserve file= (session restore) and any
+ * other settings. Do not append duplicate history or delete original files.
+ * g_file_set_contents uses a replacement file rather than truncating the old
+ * session in place. This also persists Clear history immediately. */
+static gboolean recent_files_save(AppState *s) {
   char path[PATH_MAX];
   gtk_session_path(path, sizeof(path));
-  /* Append recent= lines to session file (session_save writes file= lines
-     first; we re-open and append) */
-  FILE *f = fopen(path, "a");
-  if (!f)
-    return;
-  for (int i = 0; i < RECENT_FILES_MAX; i++)
-    if (s->recent_files[i] && s->recent_files[i][0])
-      fprintf(f, "recent=%s\n", s->recent_files[i]);
-  fclose(f);
+  gchar *contents = NULL;
+  GError *error = NULL;
+  if (!g_file_get_contents(path, &contents, NULL, &error)) {
+    if (!g_error_matches(error, G_FILE_ERROR, G_FILE_ERROR_NOENT)) {
+      g_clear_error(&error);
+      return FALSE;
+    }
+    g_clear_error(&error);
+  }
+  char *out = recent_history_rewrite(contents, s->recent_files, RECENT_FILES_MAX);
+  g_free(contents);
+  if (!out) return FALSE;
+  gchar *dir = g_path_get_dirname(path);
+  g_mkdir_with_parents(dir, 0755);
+  g_free(dir);
+  gboolean saved = g_file_set_contents(path, out, -1, &error);
+  g_clear_error(&error);
+  free(out);
+  return saved;
 }
 
-static void recent_files_load(AppState *s) {
+typedef struct {
+  AppState *app;
+  GPtrArray *paths;
+  int recent_count;
+} StartupSessionLoad;
+
+static void startup_visit_record(void *context, bool recent, const char *path) {
+  StartupSessionLoad *load = context;
+  if (!recent) {
+    g_ptr_array_add(load->paths, g_strdup(path));
+    return;
+  }
+  if (load->recent_count >= RECENT_FILES_MAX)
+    return;
+  AppState *s = load->app;
+  for (int i = 0; i < load->recent_count; ++i)
+    if (!strcmp(s->recent_files[i], path)) return;
+  s->recent_files[load->recent_count++] = g_strdup(path);
+}
+
+/* Load the session and MRU together, without opening any source files yet.
+ * History is independent of the Reopen files on startup preference. */
+static void startup_load_session(AppState *s) {
   char spath[PATH_MAX];
   gtk_session_path(spath, sizeof(spath));
   gchar *contents = NULL;
   if (!g_file_get_contents(spath, &contents, NULL, NULL))
     return;
-  gchar **lines = g_strsplit(contents, "\n", -1);
-  int n = 0;
-  for (gchar **pp = lines; pp && *pp && n < RECENT_FILES_MAX; pp++) {
-    gchar *line = g_strstrip(*pp);
-    if (!g_str_has_prefix(line, "recent="))
-      continue;
-    const char *fpath = line + 7;
-    if (!fpath[0])
-      continue;
-    s->recent_files[n++] = g_strdup(fpath);
-  }
-  g_strfreev(lines);
+  recent_history_clear(s->recent_files, RECENT_FILES_MAX, g_free);
+  StartupSessionLoad load = {s, g_ptr_array_new_with_free_func(g_free), 0};
+  startup_session_parse(contents, s->reopen_last_file, startup_visit_record, &load);
   g_free(contents);
+  if (load.paths->len)
+    s->startup_paths = load.paths;
+  else
+    g_ptr_array_unref(load.paths);
 }
 
-/* Rebuild the File > Open Recent sub-menu from the MRU list. */
-static void recent_menu_rebuild(AppState *s) {
-  if (!s || !s->recent_menu)
+static void recent_context_closed(GtkPopover *popover, gpointer ud) {
+  AppState *s = ud;
+  if (s->recent_context == GTK_WIDGET(popover))
+    s->recent_context = NULL;
+  g_signal_handlers_disconnect_by_func(popover, G_CALLBACK(recent_context_closed), s);
+  if (gtk_widget_get_parent(GTK_WIDGET(popover)))
+    gtk_widget_unparent(GTK_WIDGET(popover));
+}
+
+static void recent_context_dismiss(AppState *s) {
+  GtkWidget *popover = s->recent_context;
+  if (!popover) return;
+  s->recent_context = NULL;
+  g_object_ref(popover);
+  g_signal_handlers_disconnect_by_func(popover, G_CALLBACK(recent_context_closed), s);
+  gtk_popover_popdown(GTK_POPOVER(popover));
+  if (gtk_widget_get_parent(popover)) gtk_widget_unparent(popover);
+  g_object_unref(popover);
+}
+
+static void recent_clear_response(GtkDialog *dialog, int response, gpointer ud) {
+  AppState *s = ud;
+  s->recent_clear_pending = FALSE;
+  gtk_window_destroy(GTK_WINDOW(dialog));
+  /* Escape, a closed dialog, and Cancel must all leave history untouched. */
+  if (response != GTK_RESPONSE_ACCEPT) return;
+  recent_history_clear(s->recent_files, RECENT_FILES_MAX, g_free);
+  recent_menu_rebuild(s);
+  set_status(s, recent_files_save(s) ? "Recent file history cleared."
+                                      : "History cleared for this session; could not save history.");
+}
+
+static void action_clear_recent(GSimpleAction *a, GVariant *p, gpointer ud) {
+  (void)a; (void)p;
+  AppState *s = ud;
+  if (!s || !s->win || s->recent_clear_pending) return;
+  /* The action is normally disabled for an empty history. Keep the guard
+     here too, for programmatic action requests. */
+  gboolean any = FALSE;
+  for (int i = 0; i < RECENT_FILES_MAX; ++i)
+    if (s->recent_files[i] && *s->recent_files[i]) { any = TRUE; break; }
+  if (!any) return;
+  recent_context_dismiss(s);
+  s->recent_clear_pending = TRUE;
+  GtkWidget *dialog = gtk_message_dialog_new(
+      s->recent_fallback_dialog && gtk_widget_get_visible(s->recent_fallback_dialog)
+          ? GTK_WINDOW(s->recent_fallback_dialog) : s->win,
+      GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT,
+      GTK_MESSAGE_QUESTION, GTK_BUTTONS_NONE,
+      "Clear all recent file history?");
+  gtk_window_set_title(GTK_WINDOW(dialog), "Clear Recent History");
+  gtk_message_dialog_format_secondary_text(GTK_MESSAGE_DIALOG(dialog),
+      "This removes all entries from Open Recent. Your files and open tabs will not be affected.");
+  gtk_dialog_add_button(GTK_DIALOG(dialog), "Cancel", GTK_RESPONSE_CANCEL);
+  GtkWidget *clear = gtk_dialog_add_button(GTK_DIALOG(dialog), "Clear history",
+                                           GTK_RESPONSE_ACCEPT);
+  gtk_widget_add_css_class(clear, "destructive-action");
+  gtk_dialog_set_default_response(GTK_DIALOG(dialog), GTK_RESPONSE_CANCEL);
+  g_signal_connect(dialog, "response", G_CALLBACK(recent_clear_response), s);
+  gtk_window_present(GTK_WINDOW(dialog));
+}
+
+static void action_clear_recent_item(GSimpleAction *a, GVariant *p, gpointer ud) {
+  (void)a;
+  AppState *s = ud;
+  if (!p) return;
+  const char *path = g_variant_get_string(p, NULL);
+  if (!recent_history_remove(s->recent_files, RECENT_FILES_MAX, path, g_free))
     return;
-  /* Clear existing items */
-  while (g_menu_model_get_n_items(G_MENU_MODEL(s->recent_menu)) > 0)
-    g_menu_remove(s->recent_menu, 0);
+  recent_menu_rebuild(s);
+  set_status(s, recent_files_save(s) ? "Recent file removed from history."
+                                      : "Item removed for this session; could not save history.");
+}
+
+static void recent_row_open(GtkWidget *row, AppState *s) {
+  const char *path = g_object_get_data(G_OBJECT(row), "recent-path");
+  if (!path) return;
+  /* Keep the target alive across the MRU rebuild. */
+  GVariant *target = g_variant_ref_sink(g_variant_new_string(path));
+  recent_context_dismiss(s);
+  for (GtkWidget *w = gtk_widget_get_parent(row); w; w = gtk_widget_get_parent(w))
+    if (GTK_IS_POPOVER(w)) gtk_popover_popdown(GTK_POPOVER(w));
+  if (s->recent_fallback_dialog)
+    gtk_widget_set_visible(s->recent_fallback_dialog, FALSE);
+  action_open_recent(NULL, target, s);
+  g_variant_unref(target);
+}
+
+static void recent_context_clear(GtkButton *button, gpointer ud) {
+  const char *path = g_object_get_data(G_OBJECT(button), "recent-path");
+  if (!path) return;
+  GVariant *target = g_variant_ref_sink(g_variant_new_string(path));
+  action_clear_recent_item(NULL, target, ud);
+  g_variant_unref(target);
+}
+
+static void recent_show_context(AppState *s, GtkWidget *row, double x, double y) {
+  const char *path = g_object_get_data(G_OBJECT(row), "recent-path");
+  if (!path) return;
+  recent_context_dismiss(s);
+  GtkWidget *popover = gtk_popover_new();
+  GtkWidget *clear = gtk_button_new_with_label("Clear from history");
+  gtk_widget_add_css_class(clear, "flat");
+  g_object_set_data_full(G_OBJECT(clear), "recent-path", g_strdup(path), g_free);
+  g_signal_connect(clear, "clicked", G_CALLBACK(recent_context_clear), s);
+  gtk_popover_set_child(GTK_POPOVER(popover), clear);
+  s->recent_context = popover;
+  gtk_widget_set_parent(popover, row);
+  GdkRectangle rect = {(int)x, (int)y, 1, 1};
+  gtk_popover_set_pointing_to(GTK_POPOVER(popover), &rect);
+  gtk_popover_set_position(GTK_POPOVER(popover), GTK_POS_BOTTOM);
+  g_signal_connect(popover, "closed", G_CALLBACK(recent_context_closed), s);
+  gtk_popover_popup(GTK_POPOVER(popover));
+}
+
+static void recent_row_pressed(GtkGestureClick *click, int n_press,
+                               double x, double y, gpointer ud) {
+  (void)n_press; (void)x; (void)y; (void)ud;
+  gtk_gesture_set_state(GTK_GESTURE(click), GTK_EVENT_SEQUENCE_CLAIMED);
+}
+
+static void recent_row_released(GtkGestureClick *click, int n_press,
+                                double x, double y, gpointer ud) {
+  (void)n_press;
+  GtkWidget *row = gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(click));
+  if (!row || x < 0 || y < 0 || x >= gtk_widget_get_width(row) ||
+      y >= gtk_widget_get_height(row)) return;
+  guint button = gtk_gesture_single_get_current_button(GTK_GESTURE_SINGLE(click));
+  if (button == GDK_BUTTON_PRIMARY)
+    recent_row_open(row, ud);
+  else if (button == GDK_BUTTON_SECONDARY)
+    recent_show_context(ud, row, x, y);
+}
+
+static gboolean recent_row_keys(GtkEventControllerKey *keys, guint keyval,
+                                guint keycode, GdkModifierType state, gpointer ud) {
+  (void)keycode;
+  GtkWidget *row = gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(keys));
+  if (keyval == GDK_KEY_Menu || (keyval == GDK_KEY_F10 && (state & GDK_SHIFT_MASK))) {
+    recent_show_context(ud, row, gtk_widget_get_width(row)/2.0, gtk_widget_get_height(row)/2.0);
+    return TRUE;
+  }
+  if (keyval == GDK_KEY_Return || keyval == GDK_KEY_KP_Enter || keyval == GDK_KEY_space) {
+    recent_row_open(row, ud);
+    return TRUE;
+  }
+  return FALSE;
+}
+
+/* Nested popover menus own separate custom-widget slots. The menu-bar
+ * convenience method may not reach the Open Recent submenu. */
+static gboolean recent_attach_rows(GtkWidget *widget, GtkWidget *rows) {
+  if (GTK_IS_POPOVER_MENU(widget) &&
+      gtk_popover_menu_add_child(GTK_POPOVER_MENU(widget), rows, "recent-history"))
+    return TRUE;
+  for (GtkWidget *child = gtk_widget_get_first_child(widget); child;
+       child = gtk_widget_get_next_sibling(child))
+    if (recent_attach_rows(child, rows)) return TRUE;
+  return FALSE;
+}
+
+static void recent_fallback_response(GtkDialog *dialog, int response, gpointer ud) {
+  (void)response;
+  recent_context_dismiss(ud);
+  gtk_widget_set_visible(GTK_WIDGET(dialog), FALSE);
+}
+
+static void recent_fallback_clear(GtkButton *button, gpointer ud) {
+  (void)button;
+  action_clear_recent(NULL, NULL, ud);
+}
+
+static void action_show_recent_history(GSimpleAction *a, GVariant *p, gpointer ud) {
+  (void)a; (void)p;
+  AppState *s = ud;
+  if (s->recent_fallback_dialog)
+    gtk_window_present(GTK_WINDOW(s->recent_fallback_dialog));
+}
+
+/* Never substitute plain action rows which lack secondary-click handling.
+ * If custom submenu insertion is unavailable, the same rows live in a
+ * small transient dialog opened directly by File > Open Recent. */
+static void recent_install_fallback(AppState *s, GMenuModel *model) {
+  GMenuModel *file = g_menu_model_get_item_link(model, 0, G_MENU_LINK_SUBMENU);
+  if (G_IS_MENU(file)) {
+    for (int i = 0; i < g_menu_model_get_n_items(file); ++i) {
+      GMenuModel *submenu = g_menu_model_get_item_link(file, i, G_MENU_LINK_SUBMENU);
+      gboolean match = submenu == G_MENU_MODEL(s->recent_menu);
+      g_clear_object(&submenu);
+      if (match) {
+        g_menu_remove(G_MENU(file), i);
+        g_menu_insert(G_MENU(file), i, "Open Recent", "app.show_recent_history");
+        break;
+      }
+    }
+  }
+  g_clear_object(&file);
+  GtkWidget *dialog = gtk_dialog_new_with_buttons("Open Recent", s->win,
+      GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT, "Close", GTK_RESPONSE_CLOSE, NULL);
+  s->recent_fallback_dialog = dialog;
+  gtk_window_set_hide_on_close(GTK_WINDOW(dialog), TRUE);
+  GtkWidget *content = gtk_dialog_get_content_area(GTK_DIALOG(dialog));
+  gtk_box_append(GTK_BOX(content), s->recent_rows);
+  gtk_box_append(GTK_BOX(content), gtk_separator_new(GTK_ORIENTATION_HORIZONTAL));
+  s->recent_fallback_clear = gtk_button_new_with_label("Clear history");
+  gtk_widget_add_css_class(s->recent_fallback_clear, "flat");
+  gtk_box_append(GTK_BOX(content), s->recent_fallback_clear);
+  g_signal_connect(s->recent_fallback_clear, "clicked", G_CALLBACK(recent_fallback_clear), s);
+  g_signal_connect(dialog, "response", G_CALLBACK(recent_fallback_response), s);
+}
+
+static void recent_menu_rebuild(AppState *s) {
+  if (!s || !s->recent_rows) return;
+  recent_context_dismiss(s);
+  GtkWidget *child;
+  while ((child = gtk_widget_get_first_child(s->recent_rows)))
+    gtk_box_remove(GTK_BOX(s->recent_rows), child);
   gboolean any = FALSE;
   for (int i = 0; i < RECENT_FILES_MAX; i++) {
-    if (!s->recent_files[i] || !s->recent_files[i][0])
-      continue;
-    gchar *base = g_path_get_basename(s->recent_files[i]);
-    /* Label: "basename  (dir)" */
-    gchar *dir = g_path_get_dirname(s->recent_files[i]);
-    char lbl[256];
-    g_snprintf(lbl, sizeof(lbl), "%s  (%s)", base, dir);
-    g_free(base);
-    g_free(dir);
-    GMenuItem *mi = g_menu_item_new(lbl, NULL);
-    g_menu_item_set_action_and_target_value(
-        mi, "app.open_recent", g_variant_new_string(s->recent_files[i]));
-    g_menu_append_item(s->recent_menu, mi);
-    g_object_unref(mi);
+    const char *path = s->recent_files[i];
+    if (!path || !*path) continue;
+    gchar *base = g_filename_display_basename(path);
+    gchar *dir = g_path_get_dirname(path);
+    gchar *display_dir = g_filename_display_name(dir);
+    gchar *label = g_strdup_printf("%s  (%s)", base, display_dir);
+    /* A plain focusable row has no implicit GtkButton/model-button activation. */
+    GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+    gtk_widget_set_focusable(row, TRUE);
+    gtk_widget_add_css_class(row, "recent-history-row");
+    gtk_widget_set_cursor_from_name(row, "pointer");
+    GtkWidget *text = gtk_label_new(label);
+    gtk_label_set_xalign(GTK_LABEL(text), 0);
+    gtk_label_set_ellipsize(GTK_LABEL(text), PANGO_ELLIPSIZE_MIDDLE);
+    gtk_label_set_max_width_chars(GTK_LABEL(text), 76);
+    gtk_widget_set_hexpand(text, TRUE);
+    gtk_box_append(GTK_BOX(row), text);
+    gchar *display_path = g_filename_display_name(path);
+    gchar *tip = g_strdup_printf("%s\nRight-click or Shift+F10 for Clear from history.", display_path);
+    gtk_widget_set_tooltip_text(row, tip);
+    g_free(tip); g_free(display_path);
+    g_object_set_data_full(G_OBJECT(row), "recent-path", g_strdup(path), g_free);
+    GtkGesture *click = gtk_gesture_click_new();
+    gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(click), 0);
+    gtk_event_controller_set_propagation_phase(GTK_EVENT_CONTROLLER(click), GTK_PHASE_CAPTURE);
+    gtk_event_controller_set_propagation_limit(GTK_EVENT_CONTROLLER(click), GTK_LIMIT_SAME_NATIVE);
+    g_signal_connect(click, "pressed", G_CALLBACK(recent_row_pressed), s);
+    g_signal_connect(click, "released", G_CALLBACK(recent_row_released), s);
+    gtk_widget_add_controller(row, GTK_EVENT_CONTROLLER(click));
+    GtkEventController *keys = gtk_event_controller_key_new();
+    g_signal_connect(keys, "key-pressed", G_CALLBACK(recent_row_keys), s);
+    gtk_widget_add_controller(row, keys);
+    gtk_box_append(GTK_BOX(s->recent_rows), row);
+    g_free(label); g_free(base); g_free(dir); g_free(display_dir);
     any = TRUE;
   }
-  if (!any)
-    g_menu_append(s->recent_menu, "(no recent files)", NULL);
+  if (!any) {
+    GtkWidget *empty = gtk_label_new("(no recent files)");
+    gtk_widget_set_sensitive(empty, FALSE);
+    gtk_widget_set_margin_top(empty, 6);
+    gtk_widget_set_margin_bottom(empty, 6);
+    gtk_box_append(GTK_BOX(s->recent_rows), empty);
+  }
+  if (s->recent_fallback_clear) gtk_widget_set_sensitive(s->recent_fallback_clear, any);
+  GAction *action = g_action_map_lookup_action(G_ACTION_MAP(s->app), "clear_recent");
+  if (action) g_simple_action_set_enabled(G_SIMPLE_ACTION(action), any);
 }
 
 static void action_open_recent(GSimpleAction *a, GVariant *p,
@@ -6012,55 +5942,242 @@ static void action_open_recent(GSimpleAction *a, GVariant *p,
   gtk_bookmarks_load(s, path);
 }
 
-/* Restore the previous session: reopen the last file if configured to do so. */
-static void session_load(AppState *s) {
-  if (!s || !s->reopen_last_file)
-    return;
-  char spath[PATH_MAX];
-  gtk_session_path(spath, sizeof(spath));
-  gchar *contents = NULL;
-  if (!g_file_get_contents(spath, &contents, NULL, NULL))
-    return;
-  gchar **lines = g_strsplit(contents, "\n", -1);
-  gboolean first = TRUE;
-  for (gchar **pp = lines; pp && *pp; pp++) {
-    gchar *line = g_strstrip(*pp);
-    if (!g_str_has_prefix(line, "file="))
-      continue;
-    const char *fpath = line + 5;
-    if (!fpath[0])
-      continue;
-    if (!g_file_test(fpath, G_FILE_TEST_EXISTS))
-      continue;
+/* Commit one saved tab at a time on the GTK thread. File I/O is off-thread;
+ * no widgets are touched by workers and no nested main loops are needed. */
+static void update_status_bar(AppState *s); /* fwd */
 
-    gchar *base = g_path_get_basename(fpath);
-    EditorDoc *d = NULL;
+static void load_contents_into_doc(AppState *s, EditorDoc *d, const char *path,
+                                   const char *contents, gsize len);
 
-    if (first && s->active_doc &&
-        (!s->active_doc->path || !s->active_doc->path[0])) {
-      /* Reuse the initial blank tab for the first file */
-      GtkTextBuffer *tb =
-          s->active_doc->buf ? GTK_TEXT_BUFFER(s->active_doc->buf) : NULL;
-      if (tb && !gtk_text_buffer_get_modified(tb)) {
-        d = s->active_doc;
-        /* Update tab label from "(untitled)" to the filename */
-        doc_update_tab_label(s, d);
-      }
-    }
+static void startup_restore_path(AppState *s, const char *fpath,
+                                 const char *contents, gsize len) {
 
-    if (!d) {
-      d = app_doc_new(s, fpath);
-      g_ptr_array_add(s->docs, d);
-      app_activate_doc(s, d);
-      app_add_doc_tab(s, d, base);
-    }
-
-    load_file_into_doc(s, d, fpath);
-    first = FALSE;
+  EditorDoc *d = NULL;
+  if (s->active_doc && (!s->active_doc->path || !s->active_doc->path[0])) {
+    GtkTextBuffer *tb = GTK_TEXT_BUFFER(s->active_doc->buf);
+    if (!gtk_text_buffer_get_modified(tb) &&
+        gtk_text_buffer_get_char_count(tb) == 0)
+      d = s->active_doc;
+  }
+  if (!d) {
+    gchar *base = g_filename_display_basename(fpath);
+    d = app_doc_new(s, fpath);
+    g_ptr_array_add(s->docs, d);
+    app_activate_doc(s, d);
+    app_add_doc_tab(s, d, base);
     g_free(base);
   }
-  g_strfreev(lines);
-  g_free(contents);
+  load_contents_into_doc(s, d, fpath, contents, len);
+}
+
+/* Keep ordinary actions disabled while the notebook is being restored so
+ * a shortcut or a mouse click cannot modify the initial blank document.
+ * Leave Quit and the window's close button available. */
+static void startup_suspend_actions(AppState *s) {
+  s->startup_actions = g_ptr_array_new_with_free_func(g_object_unref);
+  gchar **names = g_action_group_list_actions(G_ACTION_GROUP(s->app));
+  for (gchar **name = names; *name; ++name) {
+    if (!strcmp(*name, "quit")) continue;
+    GAction *action = g_action_map_lookup_action(G_ACTION_MAP(s->app), *name);
+    if (G_IS_SIMPLE_ACTION(action) && g_action_get_enabled(action)) {
+      g_ptr_array_add(s->startup_actions, g_object_ref(action));
+      g_simple_action_set_enabled(G_SIMPLE_ACTION(action), FALSE);
+    }
+  }
+  g_strfreev(names);
+  gtk_widget_set_sensitive(gtk_window_get_child(s->win), FALSE);
+  update_status_bar(s);
+}
+
+static void startup_cancel(AppState *s) {
+  if (s->startup_paths)
+    s->startup_aborted = TRUE;
+  /* Called on close/quit before destroying GTK widgets. The caller has
+   * already saved MRU records, but session_save skipped unfinished restore. */
+  if (s->startup_tick_id) {
+    gtk_widget_remove_tick_callback(GTK_WIDGET(s->win), s->startup_tick_id);
+    s->startup_tick_id = 0;
+  }
+  if (s->startup_restore_id) {
+    g_source_remove(s->startup_restore_id);
+    s->startup_restore_id = 0;
+  }
+  if (s->startup_io)
+    g_cancellable_cancel(s->startup_io);
+  g_clear_object(&s->startup_io);
+  g_clear_pointer(&s->startup_paths, g_ptr_array_unref);
+  g_clear_pointer(&s->startup_actions, g_ptr_array_unref);
+}
+
+static void startup_log(AppState *s, const char *phase) {
+  if (s->startup_timing)
+    g_printerr("6502caEd startup: %s %.1f ms\n", phase,
+               (g_get_monotonic_time() - s->startup_started_us) / 1000.0);
+}
+
+/* GTask owns the path and read result independently of the GTK widgets.
+ * Only the GTK thread commits a successfully read file to an editor buffer.
+ * At most one file is read at a time, preserving tab order and bounding the
+ * number of outstanding reads. Closing the app cancels the pending restore. */
+typedef struct {
+  gchar *contents;
+  gsize len;
+  gint64 elapsed_us;
+} StartupRead;
+
+static void startup_read_free(gpointer data) {
+  StartupRead *read = data;
+  if (!read) return;
+  g_free(read->contents);
+  g_free(read);
+}
+
+static void startup_read_worker(GTask *task, gpointer source,
+                                gpointer task_data, GCancellable *cancel) {
+  (void)source;
+  const char *path = task_data;
+  if (g_task_return_error_if_cancelled(task))
+    return;
+  gint64 began = g_get_monotonic_time();
+  GFile *file = g_file_new_for_path(path);
+  GError *error = NULL;
+  /* Preserve the regular-file-only policy, and reject files too large
+   * for GtkTextBuffer before asking GIO to allocate their contents. */
+  GFileInfo *info = g_file_query_info(file,
+      G_FILE_ATTRIBUTE_STANDARD_TYPE "," G_FILE_ATTRIBUTE_STANDARD_SIZE,
+      G_FILE_QUERY_INFO_NONE, cancel, &error);
+  if (!info) {
+    g_object_unref(file);
+    g_task_return_error(task, error);
+    return;
+  }
+  gboolean regular = g_file_info_get_file_type(info) == G_FILE_TYPE_REGULAR;
+  goffset size = g_file_info_get_size(info);
+  g_object_unref(info);
+  if (!regular || size > G_MAXINT) {
+    g_object_unref(file);
+    g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_INVALID_DATA,
+                            "Not a regular text file of supported size");
+    return;
+  }
+  StartupRead *read = g_new0(StartupRead, 1);
+  gboolean ok = g_file_load_contents(file, cancel, &read->contents,
+                                      &read->len, NULL, &error);
+  g_object_unref(file);
+  if (!ok) {
+    startup_read_free(read);
+    g_task_return_error(task, error);
+    return;
+  }
+  /* GtkTextBuffer takes a signed int length and requires valid UTF-8. */
+  if (read->len > G_MAXINT ||
+      !g_utf8_validate(read->contents, (gssize)read->len, NULL)) {
+    startup_read_free(read);
+    g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_INVALID_DATA,
+                            "File is too large for the editor or is not UTF-8 text");
+    return;
+  }
+  if (g_task_return_error_if_cancelled(task)) {
+    startup_read_free(read);
+    return;
+  }
+  read->elapsed_us = g_get_monotonic_time() - began;
+  g_task_return_pointer(task, read, startup_read_free);
+}
+
+static gboolean startup_restore_idle(gpointer user_data);
+
+static void startup_restore_finish(AppState *s) {
+  g_clear_object(&s->startup_io);
+  g_clear_pointer(&s->startup_paths, g_ptr_array_unref);
+  for (guint i = 0; i < s->startup_actions->len; ++i)
+    g_simple_action_set_enabled(g_ptr_array_index(s->startup_actions, i), TRUE);
+  g_clear_pointer(&s->startup_actions, g_ptr_array_unref);
+  tab_select(s, tab_current(s), gtk_notebook_get_current_page(s->notebook));
+  gtk_widget_set_sensitive(gtk_window_get_child(s->win), TRUE);
+  problems_refresh_now(s);
+  schedule_highlight(s);
+  update_status_bar(s);
+  gtk_widget_grab_focus(GTK_WIDGET(s->view));
+  if (s->startup_skipped) {
+    char msg[96];
+    g_snprintf(msg, sizeof(msg), "Session restored; %u file(s) unavailable or invalid.",
+               s->startup_skipped);
+    set_status(s, msg);
+  }
+  startup_log(s, "session restored");
+}
+
+static void startup_read_done(GObject *source, GAsyncResult *result,
+                              gpointer user_data) {
+  (void)source;
+  AppState *s = user_data;
+  GTask *task = G_TASK(result);
+  GError *error = NULL;
+  StartupRead *read = g_task_propagate_pointer(task, &error);
+  /* Close/quit clears startup_paths before widgets are destroyed. A delayed
+   * completion must never access a destroyed window or a freed path list. */
+  if (!s->startup_paths || s->startup_aborted) {
+    startup_read_free(read);
+    g_clear_error(&error);
+    return;
+  }
+  const char *path = g_task_get_task_data(task);
+  if (read) {
+    gint64 began = g_get_monotonic_time();
+    startup_restore_path(s, path, read->contents, read->len);
+    if (s->startup_timing)
+      g_printerr("6502caEd startup: tab %u/%u, %" G_GSIZE_FORMAT
+                 " bytes, file read %.1f ms, GUI load %.1f ms\n",
+                 s->startup_index + 1, s->startup_paths->len, read->len,
+                 read->elapsed_us / 1000.0,
+                 (g_get_monotonic_time() - began) / 1000.0);
+    startup_read_free(read);
+  } else {
+    ++s->startup_skipped;
+    g_printerr("6502caEd: session restore skipped %s: %s\n", path,
+              error ? error->message : "Read failed");
+  }
+  g_clear_error(&error);
+  ++s->startup_index;
+  update_status_bar(s);
+  /* Start the next background read now; no extra idle turn is needed.
+   * Its completion still runs at idle priority after pending input/paint. */
+  if (s->startup_index < s->startup_paths->len)
+    startup_restore_idle(s);
+  else
+    startup_restore_finish(s);
+}
+
+static gboolean startup_restore_idle(gpointer user_data) {
+  AppState *s = user_data;
+  s->startup_restore_id = 0;
+  if (!s->startup_paths || s->startup_aborted)
+    return G_SOURCE_REMOVE;
+  if (!s->startup_io)
+    s->startup_io = g_cancellable_new();
+  const char *path = g_ptr_array_index(s->startup_paths, s->startup_index);
+  GTask *task = g_task_new(NULL, s->startup_io, startup_read_done, s);
+  g_task_set_task_data(task, g_strdup(path), g_free);
+  g_task_set_priority(task, G_PRIORITY_DEFAULT_IDLE);
+  g_task_run_in_thread(task, startup_read_worker);
+  g_object_unref(task);
+  return G_SOURCE_REMOVE;
+}
+
+/* Tick callbacks run before paint. Queue low-priority work rather than
+ * restoring files here, allowing the first frame to be laid out/painted. */
+static gboolean startup_first_frame(GtkWidget *widget, GdkFrameClock *clock,
+                                     gpointer user_data) {
+  (void)widget;
+  (void)clock;
+  AppState *s = user_data;
+  s->startup_tick_id = 0;
+  startup_log(s, "first frame callback");
+  if (s->startup_paths)
+    s->startup_restore_id = g_idle_add_full(G_PRIORITY_LOW, startup_restore_idle,
+                                           s, NULL);
+  return G_SOURCE_REMOVE;
 }
 
 static void open_finish_cb(GObject *source, GAsyncResult *res,
@@ -6239,6 +6356,14 @@ static void dialog_add_default_keys(GtkWidget *dlg, int ok_resp,
 static void update_status_bar(AppState *s) {
   if (!s || !s->status)
     return;
+  if (s->startup_paths) {
+    char progress[128];
+    g_snprintf(progress, sizeof(progress), "Restoring previous session… (%u/%u)",
+               s->startup_index, s->startup_paths->len);
+    gtk_label_set_text(GTK_LABEL(s->status), progress);
+    g_clear_pointer(&s->status_last, g_free);
+    return;
+  }
 
   // Cursor
   int line = 1, col = 1;
@@ -6295,13 +6420,41 @@ static void update_status_bar(AppState *s) {
   }
 }
 
+/* Simulator windows are ordinary GTK windows, not necessarily members of
+ * GtkApplication's window list. Protect all volatile cards before app exit. */
+static gboolean prepare_simulator_exit(void) {
+#ifdef ED_BUILD_SIM
+  GListModel *windows=gtk_window_get_toplevels();
+  GPtrArray *snapshot=g_ptr_array_new_with_free_func(g_object_unref);
+  for(guint i=0;i<g_list_model_get_n_items(windows);i++)
+    g_ptr_array_add(snapshot,g_list_model_get_item(windows,i));
+  gboolean ok=TRUE;
+  for(guint i=0;i<snapshot->len;i++) {
+    GtkWindow *win=g_ptr_array_index(snapshot,i);
+    sim_win_t *sim=g_object_get_data(G_OBJECT(win),"sim-owner");
+    if(sim && !sim_win_prepare_close(sim)) {ok=FALSE;break;}
+  }
+  g_ptr_array_unref(snapshot);
+  return ok;
+#else
+  return TRUE;
+#endif
+}
+
 // Ensure periodic sources don't fire while the main window is being destroyed.
 static gboolean main_close_request_cb(GtkWindow *w, gpointer user_data) {
   (void)w;
   AppState *s = (AppState *)user_data;
   if (!s)
     return FALSE;
+  if (s->tab_close_batch) return TRUE;
+  if(!prepare_simulator_exit()) return TRUE;
 
+  if (s->hl_idle_id) {
+    if (g_main_context_find_source_by_id(NULL, s->hl_idle_id))
+      g_source_remove(s->hl_idle_id);
+    s->hl_idle_id = 0;
+  }
   if (s->status_poll_id) {
     g_source_remove(s->status_poll_id);
     s->status_poll_id = 0;
@@ -6321,10 +6474,14 @@ static gboolean main_close_request_cb(GtkWindow *w, gpointer user_data) {
     s->copy_toast_hide_id = 0;
   }
 
+  recent_context_dismiss(s);
+  tab_context_dismiss(s);
+  g_queue_clear_full(&s->closed_tabs, closed_tab_free);
   // Save preferences before window closes.
   gtk_prefs_save(s);
   session_save(s);
   recent_files_save(s);
+  startup_cancel(s);
   /* Save bookmarks for active document */
   if (s->notebook && s->docs) {
     int pg = gtk_notebook_get_current_page(s->notebook);
@@ -6353,33 +6510,29 @@ static void app_state_set_path(AppState *s, const char *path) {
 }
 
 static void doc_update_tab_label(AppState *s, EditorDoc *d) {
-  if (!s || !s->notebook || !d || !d->scroller)
-    return;
-
-  /* Tab labels are wrapped in a header box (label + close button). We stash the
-     GtkLabel on the scroller so we can update it reliably. */
-  GtkWidget *tab_lbl =
-      (GtkWidget *)g_object_get_data(G_OBJECT(d->scroller), "tab-label");
-  if (!tab_lbl) {
-    /* Fallback for older tabs: try the notebook tab label directly. */
-    tab_lbl = gtk_notebook_get_tab_label(s->notebook, d->scroller);
-  }
-  if (!tab_lbl || !GTK_IS_LABEL(tab_lbl))
-    return;
-
-  const char *base = d->path ? path_basename(d->path) : NULL;
-  char *base_utf8 =
-      base ? g_filename_to_utf8(base, -1, NULL, NULL, NULL) : NULL;
-
-  char title[1024];
-  if (base_utf8 && base_utf8[0]) {
-    snprintf(title, sizeof(title), "%s%s", base_utf8, d->dirty ? "*" : "");
-  } else {
-    snprintf(title, sizeof(title), "%s%s", "(untitled)", d->dirty ? "*" : "");
-  }
-
-  gtk_label_set_text(GTK_LABEL(tab_lbl), title);
-  g_free(base_utf8);
+  if (!s || !d || !d->scroller) return;
+  GtkWidget *lbl = g_object_get_data(G_OBJECT(d->scroller), "tab-label");
+  GtkWidget *dot = g_object_get_data(G_OBJECT(d->scroller), "tab-dirty");
+  GtkWidget *row = tab_row(d->scroller);
+  if (!lbl) return;
+  char *name = d->path && *d->path ? g_filename_display_basename(d->path) : g_strdup("(untitled)");
+  char *tip = d->path && *d->path ? g_filename_display_name(d->path) : g_strdup("(untitled)");
+  gtk_label_set_text(GTK_LABEL(lbl), name);
+  /* TarboEdit's compact minimum: the first four UTF-8 characters and
+     an ellipsis, measured using the label's actual font. */
+  char *prefix = g_utf8_substring(name, 0, MIN((glong)4, g_utf8_strlen(name, -1)));
+  char *sample = g_strconcat(prefix, "…", NULL);
+  PangoLayout *layout = gtk_widget_create_pango_layout(lbl, sample);
+  int width = 0;
+  pango_layout_get_pixel_size(layout, &width, NULL);
+  gtk_widget_set_size_request(lbl, width, -1);
+  g_object_unref(layout);
+  g_free(prefix);
+  g_free(sample);
+  if (dot) gtk_widget_set_visible(dot, d->dirty);
+  if (row) gtk_widget_set_tooltip_text(row, tip);
+  g_free(name);
+  g_free(tip);
 }
 static void set_title(AppState *s) {
   /* Paths are not guaranteed to be UTF-8. Use display-name conversion for UI.
@@ -6460,6 +6613,14 @@ static void apply_theme_css(AppState *s) {
   const char *css_dark =
       /* window + menubar + popovers */
       "window { background-color: #1e1e1e; color: #d4d4d4; }"
+      ".caed-tab-bar, .caed-tab-scroll, .caed-tab-scroll viewport { background: #1e1e1e; }"
+      ".caed-tab-strip { padding: 2px; }"
+      ".caed-tab-strip > flowboxchild { padding: 2px 5px; color: #d4d4d4; "
+      "border-bottom: 3px solid transparent; border-radius: 0; }"
+      ".caed-tab-strip > flowboxchild:hover { background: #393939; }"
+      ".caed-tab-strip > flowboxchild:selected { background: #303030; color: #d4d4d4; border-bottom-color: #6489bb; }"
+      "button.caed-tab-close { padding: 1px; min-width: 18px; min-height: 18px; }"
+
       "popovermenubar { background-color: #2a2a2a; color: #d4d4d4; }"
       "popovermenubar button { color: #d4d4d4; }"
       "popovermenubar button:hover { background-color: #3a3a3a; }"
@@ -6467,6 +6628,8 @@ static void apply_theme_css(AppState *s) {
       "popover.menu modelbutton { color: #d4d4d4; }"
       "popover.menu modelbutton:hover { background-color: #3a3a3a; }"
       "popover.menu modelbutton:selected { background-color: #3a3a3a; }"
+      ".recent-history-row { padding: 5px 9px; border-radius: 4px; }"
+      ".recent-history-row:hover, .recent-history-row:focus { background-color: #3a3a3a; }"
       /* Menu section separators: visible line, inset from edges */
       /* separator margin set by MENU_SEPARATOR_MARGIN */
       "popover.menu separator {"
@@ -6537,6 +6700,14 @@ static void apply_theme_css(AppState *s) {
   const char *css_light =
       /* window + menubar + popovers */
       "window { background-color: #f4f4f4; color: #222222; }"
+      ".caed-tab-bar, .caed-tab-scroll, .caed-tab-scroll viewport { background: #f4f4f4; }"
+      ".caed-tab-strip { padding: 2px; }"
+      ".caed-tab-strip > flowboxchild { padding: 2px 5px; color: #222222; "
+      "border-bottom: 3px solid transparent; border-radius: 0; }"
+      ".caed-tab-strip > flowboxchild:hover { background: #e4e4e4; }"
+      ".caed-tab-strip > flowboxchild:selected { background: #dedede; color: #222222; border-bottom-color: #6489bb; }"
+      "button.caed-tab-close { padding: 1px; min-width: 18px; min-height: 18px; }"
+
       "popovermenubar { background-color: #f4f4f4; color: #222222; }"
       "popovermenubar button { color: #222222; }"
       "popovermenubar button:hover { background-color: #e6e6e6; }"
@@ -6544,6 +6715,8 @@ static void apply_theme_css(AppState *s) {
       "popover.menu modelbutton { color: #222222; }"
       "popover.menu modelbutton:hover { background-color: #e6e6e6; }"
       "popover.menu modelbutton:selected { background-color: #e6e6e6; }"
+      ".recent-history-row { padding: 5px 9px; border-radius: 4px; }"
+      ".recent-history-row:hover, .recent-history-row:focus { background-color: #e6e6e6; }"
       /* Menu section separators */
       /* separator margin set by MENU_SEPARATOR_MARGIN */
       "popover.menu separator {"
@@ -6878,7 +7051,6 @@ static void load_file_into_doc(AppState *s, EditorDoc *d, const char *path) {
   if (!s || !d || !path)
     return;
 
-  GtkSourceBuffer *buf = d->buf;
   char *contents = NULL;
   gsize len = 0;
   GError *err = NULL;
@@ -6890,6 +7062,13 @@ static void load_file_into_doc(AppState *s, EditorDoc *d, const char *path) {
     return;
   }
 
+  load_contents_into_doc(s, d, path, contents, len);
+  g_free(contents);
+}
+
+static void load_contents_into_doc(AppState *s, EditorDoc *d, const char *path,
+                                   const char *contents, gsize len) {
+  GtkSourceBuffer *buf = d->buf;
   remember_source_folder(s, path);
 
   /* Update doc path (keep per-doc; AppState mirrors active doc). */
@@ -6897,8 +7076,11 @@ static void load_file_into_doc(AppState *s, EditorDoc *d, const char *path) {
   d->path = g_strdup(path);
   d->dirty = false;
 
+  if (s->startup_paths)
+    gtk_text_buffer_begin_irreversible_action(GTK_TEXT_BUFFER(buf));
   gtk_text_buffer_set_text(GTK_TEXT_BUFFER(buf), contents, (gint)len);
-  g_free(contents);
+  if (s->startup_paths)
+    gtk_text_buffer_end_irreversible_action(GTK_TEXT_BUFFER(buf));
 
   /* Clear modified state and any stale diagnostics/highlights. */
   gtk_text_buffer_set_modified(GTK_TEXT_BUFFER(buf), FALSE);
@@ -6970,68 +7152,60 @@ static gboolean save_buffer_to_file(AppState *s, const char *path,
 
 static void open_finish_cb(GObject *source, GAsyncResult *res,
                            gpointer user_data) {
-  (void)source;
-  AppState *s = (AppState *)user_data;
-  GError *err = NULL;
-  GFile *file = gtk_file_dialog_open_finish(GTK_FILE_DIALOG(source), res, &err);
-  if (!file) {
-    if (err) {
-      g_warning("open_finish: %s", err->message);
-      g_clear_error(&err);
+  AppState *s=user_data;
+  GError *err=NULL;
+  GListModel *files=gtk_file_dialog_open_multiple_finish(GTK_FILE_DIALOG(source),res,&err);
+  if(!files) {
+    if(err && !g_error_matches(err,GTK_DIALOG_ERROR,GTK_DIALOG_ERROR_DISMISSED) &&
+       !g_error_matches(err,G_IO_ERROR,G_IO_ERROR_CANCELLED)) show_error(s,err->message);
+    g_clear_error(&err);return;
+  }
+  GString *errors=g_string_new(NULL);
+  guint count=g_list_model_get_n_items(files),opened=0;
+  for(guint i=0;i<count;i++) {
+    GFile *file=g_list_model_get_item(files,i);
+    char *path=g_file_get_path(file),*name=g_file_get_basename(file);
+    g_object_unref(file);
+    if(!path) {
+      g_string_append_printf(errors,"%s: only local files can be opened.\n",name?name:"File");
+      g_free(name);continue;
     }
-    return;
-  }
-
-  /* Use UTF-8-safe display basename for UI */
-  char *base_utf8 = g_file_get_basename(file);
-  char *path = g_file_get_path(file);
-  g_object_unref(file);
-
-  if (!path) {
-    g_free(base_utf8);
-    return;
-  }
-
-  /* If the current tab is the initial empty/untitled document and it hasn't
-     been modified, reuse it instead of always creating a second tab.
-     This matches typical editor behaviour (start with one blank tab; opening
-     the first file replaces it). */
-  EditorDoc *d = NULL;
-  if (s->active_doc && (!s->active_doc->path || !s->active_doc->path[0])) {
-    GtkTextBuffer *tb =
-        s->active_doc->buf ? GTK_TEXT_BUFFER(s->active_doc->buf) : NULL;
-    const gboolean modified =
-        tb ? gtk_text_buffer_get_modified(tb) : s->active_doc->dirty;
-    if (!modified && !s->active_doc->dirty) {
-      d = s->active_doc;
+    char *full=g_canonicalize_filename(path,NULL);g_free(path);path=full;
+    int existing=app_notebook_page_for_path(s,path);
+    if(existing>=0) {
+      gtk_notebook_set_current_page(GTK_NOTEBOOK(s->notebook),existing);
+      remember_source_folder(s,path);recent_files_add(s,path);opened++;
+      g_free(name);g_free(path);continue;
     }
+    char *contents=NULL;gsize len=0;
+    if(!g_file_get_contents(path,&contents,&len,&err)) {
+      g_string_append_printf(errors,"%s: %s\n",name?name:path,err?err->message:"Cannot open file");
+      g_clear_error(&err);g_free(name);g_free(path);continue;
+    }
+    if(len>G_MAXINT || !g_utf8_validate(contents,(gssize)len,NULL)){
+      g_string_append_printf(errors,"%s: file is too large or not valid UTF-8 text.\n",name?name:path);
+      g_free(contents);g_free(name);g_free(path);continue;
+    }
+    EditorDoc *d=s->active_doc;
+    if(!d || (d->path&&*d->path) || d->dirty ||
+       gtk_text_buffer_get_modified(GTK_TEXT_BUFFER(d->buf)) ||
+       gtk_text_buffer_get_char_count(GTK_TEXT_BUFFER(d->buf))!=0) {
+      d=app_doc_new(s,path);
+      g_ptr_array_add(s->docs,d);
+      app_activate_doc(s,d);
+      app_add_doc_tab(s,d,name?name:path);
+    }
+    load_contents_into_doc(s,d,path,contents,len);
+    recent_files_add(s,path);
+    gtk_bookmarks_load(s,path);
+    opened++;
+    g_free(contents);g_free(name);g_free(path);
   }
-
-  if (!d) {
-    /* Open into a new tab/document.
-       IMPORTANT: give the doc its path up-front so that early tab-switch
-       signals (triggered by gtk_notebook_set_current_page) don't momentarily
-       label the new tab as "(untitled)" and/or desync tab titles from
-       documents. */
-    d = app_doc_new(s, path);
-    g_ptr_array_add(s->docs, d);
-
-    /* Make it the active document BEFORE we add/select the notebook page.
-       This avoids switch-page re-entrancy clobbering the wrong tab title. */
-    app_activate_doc(s, d);
-    app_add_doc_tab(s, d, base_utf8 ? base_utf8 : "(untitled)");
-  }
-
-  /* Load file text into the chosen document (new or reused). */
-  load_file_into_doc(s, d, path);
-
-  /* load_file_into_buffer() already updates d->path and titles */
-  recent_files_add(s, path);
+  g_object_unref(files);
   recent_menu_rebuild(s);
-  gtk_bookmarks_load(s, path);
-
-  g_free(base_utf8);
-  g_free(path);
+  if(errors->len)show_error(s,errors->str);
+  else if(opened>1){char *status=g_strdup_printf("Opened %u files.",opened);set_status(s,status);g_free(status);}
+  g_string_free(errors,TRUE);
 }
 
 static void save_finish_cb(GObject *source, GAsyncResult *res,
@@ -7068,24 +7242,10 @@ static void save_finish_cb(GObject *source, GAsyncResult *res,
       /* Update the tab label to show the new filename */
       if (s->active_doc)
         doc_update_tab_label(s, s->active_doc);
-      /* Complete a pending tab-close that was waiting for this save */
-      if (s->pending_close_page) {
-        GtkWidget *pg = s->pending_close_page;
-        EditorDoc *doc = s->pending_close_doc;
-        s->pending_close_page = NULL;
-        s->pending_close_doc = NULL;
-        if (gtk_notebook_get_n_pages(s->notebook) == 1)
-          last_tab_do_replace(s, pg, doc);
-        else
-          tab_do_close(s, pg, doc);
-      }
     } else if (err) {
       g_warning("save failed: %s", err->message);
       g_clear_error(&err);
       set_status(s, "Save failed.");
-      /* Clear pending close — save failed, leave the tab open */
-      s->pending_close_page = NULL;
-      s->pending_close_doc = NULL;
     }
     g_free(path);
   }
@@ -7115,6 +7275,9 @@ static gboolean highlight_idle_cb(gpointer user_data) {
       ad->hl_idle_id = 0;
   }
 
+  gboolean timed = s->startup_timing && s->startup_highlight_pending;
+  s->startup_highlight_pending = FALSE;
+  if (timed) startup_log(s, "first highlight started");
   GtkTextBuffer *tb = GTK_TEXT_BUFFER(s->buf);
   int lines = gtk_text_buffer_get_line_count(tb);
   // Rebuild label/macro definition index FIRST so highlight_line can
@@ -7135,17 +7298,20 @@ static gboolean highlight_idle_cb(gpointer user_data) {
     }
   }
 
+  if (timed) startup_log(s, "token highlighting finished");
   // Comments override other tags and support /* ... */ across lines.
   apply_comment_tags(s);
   apply_folds(s);
+  if (timed) startup_log(s, "comments and folds finished");
 
   apply_semantic_errors(s);
   apply_current_line_tag(s);
+  if (timed) startup_log(s, "first semantic check finished");
   return G_SOURCE_REMOVE;
 }
 
 static void schedule_highlight(AppState *s) {
-  if (!s)
+  if (!s || s->startup_paths)
     return;
   if (s->hl_idle_id) {
     GSource *src = g_main_context_find_source_by_id(NULL, s->hl_idle_id);
@@ -9874,6 +10040,15 @@ static void gtk_fold_toggle_line(AppState *s, int line_num) {
   apply_fold_tags(s);
 }
 
+static void apply_comment_span(void *context, size_t first, size_t end) {
+  AppState *s = context;
+  GtkTextBuffer *tb = GTK_TEXT_BUFFER(s->buf);
+  GtkTextIter a, b;
+  gtk_text_buffer_get_iter_at_offset(tb, &a, (gint)first);
+  gtk_text_buffer_get_iter_at_offset(tb, &b, (gint)end);
+  gtk_text_buffer_apply_tag(tb, s->tag_comment, &a, &b);
+}
+
 static void apply_comment_tags(AppState *s) {
   GtkTextBuffer *tb = GTK_TEXT_BUFFER(s->buf);
   GtkTextIter a, b;
@@ -9884,85 +10059,9 @@ static void apply_comment_tags(AppState *s) {
   if (!all)
     return;
 
-  /* Use g_utf8_pointer_to_offset to convert byte positions to character
-     (Unicode codepoint) offsets, which is what GTK text buffer iters use.
-     This fixes tag misalignment when non-ASCII UTF-8 characters are present. */
-  glong total_chars = (glong)g_utf8_strlen(all, -1);
-  const char *buf_start = all;
-
-  int in_str = 0;
-  int in_block = 0;
-  const char *block_start_ptr = NULL; /* byte pointer into all[] */
-
-  const char *p = all;
-  while (*p) {
-    char c = *p;
-    char n1 = *(p + 1);
-
-    if (!in_block) {
-      if (c == '"' && (p == all || *(p - 1) != '\\'))
-        in_str = !in_str;
-    }
-
-    if (in_str) {
-      p = g_utf8_next_char(p);
-      continue;
-    }
-
-    if (in_block) {
-      if (c == '*' && n1 == '/') {
-        /* end of block comment */
-        const char *end_ptr = p + 2;
-        GtkTextIter ia, ib;
-        glong off_a = g_utf8_pointer_to_offset(buf_start, block_start_ptr);
-        glong off_b = g_utf8_pointer_to_offset(buf_start, end_ptr);
-        gtk_text_buffer_get_iter_at_offset(tb, &ia, (gint)off_a);
-        gtk_text_buffer_get_iter_at_offset(tb, &ib, (gint)off_b);
-        gtk_text_buffer_apply_tag(tb, s->tag_comment, &ia, &ib);
-        in_block = 0;
-        block_start_ptr = NULL;
-        p += 2;
-      } else {
-        p = g_utf8_next_char(p);
-      }
-      continue;
-    }
-
-    /* line comment: ; or // */
-    if (c == ';' || (c == '/' && n1 == '/')) {
-      const char *start_ptr = p;
-      /* advance to end of line */
-      while (*p && *p != '\n')
-        p = g_utf8_next_char(p);
-      GtkTextIter ia, ib;
-      glong off_a = g_utf8_pointer_to_offset(buf_start, start_ptr);
-      glong off_b = g_utf8_pointer_to_offset(buf_start, p);
-      gtk_text_buffer_get_iter_at_offset(tb, &ia, (gint)off_a);
-      gtk_text_buffer_get_iter_at_offset(tb, &ib, (gint)off_b);
-      gtk_text_buffer_apply_tag(tb, s->tag_comment, &ia, &ib);
-      continue;
-    }
-
-    /* block comment start */
-    if (c == '/' && n1 == '*') {
-      in_block = 1;
-      block_start_ptr = p;
-      p += 2;
-      continue;
-    }
-
-    p = g_utf8_next_char(p);
-  }
-
-  /* unterminated block comment: tag to end */
-  if (in_block && block_start_ptr) {
-    GtkTextIter ia, ib;
-    glong off_a = g_utf8_pointer_to_offset(buf_start, block_start_ptr);
-    gtk_text_buffer_get_iter_at_offset(tb, &ia, (gint)off_a);
-    gtk_text_buffer_get_end_iter(tb, &ib);
-    gtk_text_buffer_apply_tag(tb, s->tag_comment, &ia, &ib);
-  }
-
+  /* UTF-8 offsets used to be recomputed from the beginning of the document
+   * for every comment: quadratic work on comment-heavy source files. */
+  comment_spans(all, apply_comment_span, s);
   g_free(all);
 }
 
@@ -10418,7 +10517,7 @@ static void apply_semantic_errors(AppState *s) {
                                         "diag-warning");
 
   // Get all text from the editor.
-  char *text = gtk_text_buffer_get_text(tbuf, &a, &b, FALSE);
+  char *text = gtk_text_buffer_get_text(tbuf, &a, &b, TRUE);
   if (!text)
     return;
 
@@ -10440,18 +10539,17 @@ static void apply_semantic_errors(AppState *s) {
   source_t src;
   src.text = text;
   src.len = strlen(text);
-  source_strip_comments_preserve_layout(&src);
-
   diags_t diags;
   diags_init(&diags);
-
-  defs_t defs;
-  defs_init(&defs);
-
+  const char *file = (s->path && s->path[0]) ? s->path : "(buffer)";
+  source_cpu_profile_t profile=source_cpu_profile_read(src.text,file,&diags);
+  source_strip_comments_preserve_layout(&src);
+  defs_t defs;defs_init(&defs);
+  if(profile.cpu)defs_set(&defs,"cpu",profile.cpu);
+  
   char hex_prefix = '\0';
   char bin_prefix = '\0';
 
-  const char *file = (s->path && s->path[0]) ? s->path : "(buffer)";
 
   // Derive the directory of the current file to use as the include search
   // path, so that .include "definitions.asm" resolves relative to the file.
@@ -10472,14 +10570,14 @@ static void apply_semantic_errors(AppState *s) {
   if (pp) {
     asm_settings_t st;
     memset(&st, 0, sizeof(st));
-    st.cpu = cpu_from_preproc_defs(&defs);
-    s->mem_cpu = st.cpu;
-    {
-      const char *_cv = defs_get((defs_t *)&defs, sv_from_cstr("cpu"));
-      s->mem_6502u = _cv && strcmp(_cv, "6502u") == 0;
-      st.allow_undoc = s->mem_6502u || s->allow_undoc;
+    const char *cv=defs_get(&defs,sv_from_cstr("cpu"));
+    int policy=1+source_cpu_profile_resolve(&profile,cv,file,s->allow_undoc,&st.cpu,&st.allow_undoc,&diags);
+    if(doc && !doc->mem_image) {
+      doc->mem_profile_undoc=policy;
+      doc->mem_cpu=st.cpu;
+      doc->mem_6502u=st.cpu==ASM_CPU_6502 && (policy?st.allow_undoc:cv&&!strcmp(cv,"6502u"));
     }
-
+    
     // Disable optional outputs for this background pass.
     st.out_path = NULL;
     st.list_stdout = false;
@@ -10491,22 +10589,10 @@ static void apply_semantic_errors(AppState *s) {
     st.overwrite_warn = false;
     st.overwrite_warn_limit = 0;
 
-    // Scratch output (65536 bytes) so we don't touch the on-disk outputs.
-    uint8_t *mem = (uint8_t *)g_malloc0(65536);
-    uint8_t *written = (uint8_t *)g_malloc0(65536);
-
-    uint16_t min_written = 0, max_written = 0;
-    uint16_t out_start = 0, out_end = 0;
-
-    (void)asm_assemble(file, pp, &st, NULL, NULL,  // start/end range (optional)
-                       mem, written,               // scratch output
-                       NULL,                       // written_explicit (not needed here)
-                       &min_written, &max_written, // memory span written
-                       &out_start, &out_end,       // file output span (unused)
-                       &diags);
-
-    g_free(mem);
-    g_free(written);
+    asm_image_t scratch={0};
+    if(!diags_has_errors(&diags))
+      (void)asm_assemble_image(file,pp,&st,NULL,NULL,&scratch,&diags);
+    asm_image_free(&scratch);
   }
 
   // Map diagnostics back to the editor buffer.
@@ -10534,51 +10620,33 @@ static void apply_semantic_errors(AppState *s) {
     if (!full_check && line0 == cursor_line)
       continue;
 
-    int col0 = (d->col > 0) ? ((int)d->col - 1) : 0;
-    int len = (int)d->len;
-
-    GtkTextIter ia, ib;
-    gtk_text_buffer_get_iter_at_line_offset(tbuf, &ia, line0, col0);
-
-    ib = ia;
-    if (len <= 0) {
-      /*
-        Some diagnostics don't provide a token length (len==0). Highlighting
-        to EOL can look like a big "bar" (especially when the region includes
-        lots of trailing space). Instead, highlight a best-effort token span:
-        advance until whitespace or a likely delimiter.
-      */
-      GtkTextIter t = ia;
-      while (!gtk_text_iter_ends_line(&t)) {
-        gunichar ch = gtk_text_iter_get_char(&t);
-
-        if (g_unichar_isspace(ch))
-          break;
-
-        /* common token delimiters in asm / expressions */
-        if (ch == ';' || ch == ',' || ch == '(' || ch == ')' || ch == '[' ||
-            ch == ']' || ch == '{' || ch == '}' || ch == ':' || ch == '"' ||
-            ch == '\'' || ch == '+' || ch == '-' || ch == '*' || ch == '/' ||
-            ch == '<' || ch == '>' || ch == '=' || ch == '!' || ch == '&' ||
-            ch == '|' || ch == '^')
-          break;
-
-        gtk_text_iter_forward_char(&t);
-      }
-
-      /* Ensure we highlight at least one character if we're sitting on a
-         non-whitespace glyph. */
-      if (gtk_text_iter_equal(&t, &ia) && !gtk_text_iter_ends_line(&t))
-        gtk_text_iter_forward_char(&t);
-
-      ib = t;
-    } else {
-      gtk_text_iter_forward_chars(&ib, len);
+    /* Core diagnostic columns and lengths are byte offsets. GTK's
+     * line_offset API counts Unicode characters, so use byte indices and
+     * clip the span to this line. At EOF or outside the line keep the
+     * gutter mark without colouring an unrelated character. */
+    GtkTextIter ia, ib, line_end;
+    gtk_text_buffer_get_iter_at_line(tbuf, &ia, line0);
+    line_end = ia;
+    if (!gtk_text_iter_ends_line(&line_end))
+      gtk_text_iter_forward_to_line_end(&line_end);
+    size_t bytes = (size_t)gtk_text_iter_get_line_index(&line_end);
+    size_t start = d->col ? (size_t)d->col - 1 : 0;
+    if (start < bytes) {
+      char *line_text = gtk_text_buffer_get_text(tbuf, &ia, &line_end, TRUE);
+      size_t length = d->len ? (size_t)d->len : 1;
+      size_t end = start + MIN(length, bytes - start);
+      /* If a source byte falls in a multi-byte UTF-8 character, include
+       * that character rather than passing GTK an invalid iterator index. */
+      while (start > 0 && (((unsigned char)line_text[start] & 0xc0) == 0x80))
+        --start;
+      while (end < bytes && (((unsigned char)line_text[end] & 0xc0) == 0x80))
+        ++end;
+      gtk_text_iter_set_line_index(&ia, (int)start);
+      ib = ia;
+      gtk_text_iter_set_line_index(&ib, (int)end);
+      gtk_text_buffer_apply_tag(tbuf, s->tag_error, &ia, &ib);
+      g_free(line_text);
     }
-
-    // Reuse the existing error tag for underline/marking.
-    // (If you later introduce a dedicated warning tag, swap it here.)
-    gtk_text_buffer_apply_tag(tbuf, s->tag_error, &ia, &ib);
     // Add a marker in the left gutter for this line
     {
       GtkTextIter il;
@@ -10625,7 +10693,7 @@ static void action_new(GSimpleAction *a, GVariant *p, gpointer user_data) {
   (void)a;
   (void)p;
   AppState *s = (AppState *)user_data;
-  if (!s || !s->notebook || !s->docs)
+  if (!s || !s->notebook || !s->docs || s->tab_close_batch)
     return;
 
   EditorDoc *d = app_doc_new(s, NULL);
@@ -10639,7 +10707,7 @@ static void action_open(GSimpleAction *a, GVariant *p, gpointer user_data) {
   (void)p;
   AppState *s = (AppState *)user_data;
   GtkFileDialog *dlg = gtk_file_dialog_new();
-  gtk_file_dialog_set_title(dlg, "Open Assembly File");
+  gtk_file_dialog_set_title(dlg, "Open Assembly Files");
   source_dialog_initial_folder(s, dlg);
   /* Filters: default to *.asm, but allow *.* */
   {
@@ -10658,7 +10726,8 @@ static void action_open(GSimpleAction *a, GVariant *p, gpointer user_data) {
     g_object_unref(f_asm);
     g_object_unref(f_all);
   }
-  gtk_file_dialog_open(dlg, s->win, NULL, open_finish_cb, s);
+  gtk_file_dialog_open_multiple(dlg, s->win, NULL, open_finish_cb, s);
+  g_object_unref(dlg);
 }
 
 static void action_save_as(GSimpleAction *a, GVariant *p, gpointer user_data) {
@@ -10749,9 +10818,14 @@ static void quit_discard_response(GtkDialog *dlg, int resp, gpointer ud) {
 }
 
 static void quit_do_quit(AppState *s) {
+  if(!prepare_simulator_exit()) return;
+  recent_context_dismiss(s);
+  tab_context_dismiss(s);
+  g_queue_clear_full(&s->closed_tabs, closed_tab_free);
   gtk_prefs_save(s);
   session_save(s);
   recent_files_save(s);
+  startup_cancel(s);
   if (s->notebook && s->docs) {
     int pg = gtk_notebook_get_current_page(s->notebook);
     if (pg >= 0 && (guint)pg < s->docs->len) {
@@ -10796,7 +10870,7 @@ static void quit_check_next(AppState *s, guint start_idx) {
 static void action_quit(GSimpleAction *a, GVariant *p, gpointer user_data) {
   (void)a; (void)p;
   AppState *s = (AppState *)user_data;
-  quit_check_next(s, 0);
+  if (!s->tab_close_batch) quit_check_next(s, 0);
 }
 
 /* Key handler for the About dialog: close on Escape. */
@@ -12727,7 +12801,8 @@ static const iref_mode_t iref_modes_asl[] = {
     {"Zero page", 2, "5", "$06", IREF_ALL},
     {"Zero page, X", 2, "6", "$16", IREF_ALL},
     {"Absolute", 3, "6", "$0E", IREF_ALL},
-    {"Absolute, X", 3, "7", "$1E", IREF_ALL},
+    {"Absolute, X", 3, "7", "$1E", IREF_6502 | IREF_65816},
+    {"Absolute, X", 3, "6+", "$1E", IREF_65C02},
     {NULL, 0, NULL, NULL, 0}};
 static const iref_mode_t iref_modes_bcc[] = {
     {"Relative", 2, "2++", "$90", IREF_ALL}, {NULL, 0, NULL, NULL, 0}};
@@ -12749,12 +12824,15 @@ static const iref_mode_t iref_modes_bne[] = {
 static const iref_mode_t iref_modes_bpl[] = {
     {"Relative", 2, "2++", "$10", IREF_ALL}, {NULL, 0, NULL, NULL, 0}};
 static const iref_mode_t iref_modes_bra[] = {
-    {"Relative", 2, "2++", "$80", IREF_65C02 | IREF_65816},
+    {"Relative", 2, "3+", "$80", IREF_65C02 | IREF_65816},
     {NULL, 0, NULL, NULL, 0}};
 static const iref_mode_t iref_modes_brl[] = {
     {"Long relative", 3, "4", "$82", IREF_65816}, {NULL, 0, NULL, NULL, 0}};
 static const iref_mode_t iref_modes_brk[] = {
-    {"Implied", 1, "7", "$00", IREF_ALL}, {NULL, 0, NULL, NULL, 0}};
+    {"Implied (explicit padding required)", 1, "7", "$00", IREF_6502 | IREF_65C02},
+    {"Implied (explicit padding required)", 1, "7/8", "$00", IREF_65816},
+    {"Immediate signature", 2, "7", "$00", IREF_6502 | IREF_65C02},
+    {"Immediate signature", 2, "7/8", "$00", IREF_65816}, {NULL, 0, NULL, NULL, 0}};
 static const iref_mode_t iref_modes_bvc[] = {
     {"Relative", 2, "2++", "$50", IREF_ALL}, {NULL, 0, NULL, NULL, 0}};
 static const iref_mode_t iref_modes_bvs[] = {
@@ -12835,11 +12913,12 @@ static const iref_mode_t iref_modes_iny[] = {
     {"Implied", 1, "2", "$C8", IREF_ALL}, {NULL, 0, NULL, NULL, 0}};
 static const iref_mode_t iref_modes_jml[] = {
     {"Absolute long", 4, "4", "$5C", IREF_65816},
-    {"[Absolute] indirect long", 3, "5", "$DC", IREF_65816},
+    {"[Absolute] indirect long", 3, "6", "$DC", IREF_65816},
     {NULL, 0, NULL, NULL, 0}};
 static const iref_mode_t iref_modes_jmp[] = {
     {"Absolute", 3, "3", "$4C", IREF_ALL},
-    {"Indirect", 3, "5", "$6C", IREF_ALL},
+    {"Indirect", 3, "5", "$6C", IREF_6502 | IREF_65816},
+    {"Indirect", 3, "6", "$6C", IREF_65C02},
     {"(Absolute, X) indirect", 3, "6", "$7C", IREF_65C02 | IREF_65816},
     {NULL, 0, NULL, NULL, 0}};
 static const iref_mode_t iref_modes_jsl[] = {
@@ -12882,16 +12961,23 @@ static const iref_mode_t iref_modes_lsr[] = {
     {"Zero page", 2, "5", "$46", IREF_ALL},
     {"Zero page, X", 2, "6", "$56", IREF_ALL},
     {"Absolute", 3, "6", "$4E", IREF_ALL},
-    {"Absolute, X", 3, "7", "$5E", IREF_ALL},
+    {"Absolute, X", 3, "7", "$5E", IREF_6502 | IREF_65816},
+    {"Absolute, X", 3, "6+", "$5E", IREF_65C02},
     {NULL, 0, NULL, NULL, 0}};
 static const iref_mode_t iref_modes_mvn[] = {
-    {"Block (src,dst banks)", 3, "~", "$54", IREF_65816},
+    {"Block (src,dst banks)", 3, "7/byte", "$54", IREF_65816},
     {NULL, 0, NULL, NULL, 0}};
 static const iref_mode_t iref_modes_mvp[] = {
-    {"Block (src,dst banks)", 3, "~", "$44", IREF_65816},
+    {"Block (src,dst banks)", 3, "7/byte", "$44", IREF_65816},
     {NULL, 0, NULL, NULL, 0}};
 static const iref_mode_t iref_modes_nop[] = {
-    {"Implied", 1, "2", "$EA", IREF_ALL}, {NULL, 0, NULL, NULL, 0}};
+    {"Implied", 1, "2", "$EA", IREF_ALL},
+    {"Reserved immediate", 2, "2", "$02", IREF_65C02},
+    {"Reserved zero page", 2, "3", "$44", IREF_65C02},
+    {"Reserved zero page, X", 2, "4", "$54", IREF_65C02},
+    {"Reserved absolute", 3, "8", "$5C", IREF_65C02},
+    {"Reserved absolute, X", 3, "4", "$DC", IREF_65C02},
+    {NULL, 0, NULL, NULL, 0}};
 static const iref_mode_t iref_modes_ora[] = {
     {"Immediate", 2, "2", "$09", IREF_ALL},
     {"Zero page", 2, "3", "$05", IREF_ALL},
@@ -12952,17 +13038,20 @@ static const iref_mode_t iref_modes_rol[] = {
     {"Zero page", 2, "5", "$26", IREF_ALL},
     {"Zero page, X", 2, "6", "$36", IREF_ALL},
     {"Absolute", 3, "6", "$2E", IREF_ALL},
-    {"Absolute, X", 3, "7", "$3E", IREF_ALL},
+    {"Absolute, X", 3, "7", "$3E", IREF_6502 | IREF_65816},
+    {"Absolute, X", 3, "6+", "$3E", IREF_65C02},
     {NULL, 0, NULL, NULL, 0}};
 static const iref_mode_t iref_modes_ror[] = {
     {"Accumulator", 1, "2", "$6A", IREF_ALL},
     {"Zero page", 2, "5", "$66", IREF_ALL},
     {"Zero page, X", 2, "6", "$76", IREF_ALL},
     {"Absolute", 3, "6", "$6E", IREF_ALL},
-    {"Absolute, X", 3, "7", "$7E", IREF_ALL},
+    {"Absolute, X", 3, "7", "$7E", IREF_6502 | IREF_65816},
+    {"Absolute, X", 3, "6+", "$7E", IREF_65C02},
     {NULL, 0, NULL, NULL, 0}};
 static const iref_mode_t iref_modes_rti[] = {
-    {"Implied", 1, "6", "$40", IREF_ALL}, {NULL, 0, NULL, NULL, 0}};
+    {"Implied", 1, "6", "$40", IREF_6502 | IREF_65C02},
+    {"Implied", 1, "6/7", "$40", IREF_65816}, {NULL, 0, NULL, NULL, 0}};
 static const iref_mode_t iref_modes_rtl[] = {
     {"Implied", 1, "6", "$6B", IREF_65816}, {NULL, 0, NULL, NULL, 0}};
 static const iref_mode_t iref_modes_rts[] = {
@@ -12995,7 +13084,7 @@ static const iref_mode_t iref_modes_sep[] = {
 static const iref_mode_t iref_modes_sta[] = {
     {"Zero page", 2, "3", "$85", IREF_ALL},
     {"Zero page, X", 2, "4", "$95", IREF_ALL},
-    {"Zero page indirect", 2, "6", "$92", IREF_65C02 | IREF_65816},
+    {"Zero page indirect", 2, "5", "$92", IREF_65C02 | IREF_65816},
     {"Absolute", 3, "4", "$8D", IREF_ALL},
     {"Absolute, X", 3, "5", "$9D", IREF_ALL},
     {"Absolute, Y", 3, "5", "$99", IREF_ALL},
@@ -13068,6 +13157,43 @@ static const iref_mode_t iref_modes_xce[] = {
     {"Implied", 1, "2", "$FB", IREF_65816}, {NULL, 0, NULL, NULL, 0}};
 
 /* ---- Undocumented/illegal 6502 mode tables ---- */
+static const iref_mode_t iref_modes_anc[] = {
+    {"Immediate", 2, "2", "$0B, 2B", IREF_6502},
+    {NULL, 0, NULL, NULL, 0}};
+static const iref_mode_t iref_modes_alr[] = {
+    {"Immediate", 2, "2", "$4B", IREF_6502},
+    {NULL, 0, NULL, NULL, 0}};
+static const iref_mode_t iref_modes_arr[] = {
+    {"Immediate", 2, "2", "$6B", IREF_6502},
+    {NULL, 0, NULL, NULL, 0}};
+static const iref_mode_t iref_modes_xaa[] = {
+    {"Immediate", 2, "2", "$8B", IREF_6502},
+    {NULL, 0, NULL, NULL, 0}};
+static const iref_mode_t iref_modes_axs[] = {
+    {"Immediate", 2, "2", "$CB", IREF_6502},
+    {NULL, 0, NULL, NULL, 0}};
+static const iref_mode_t iref_modes_ahx[] = {
+    {"(Indirect), Y", 2, "6", "$93", IREF_6502},
+    {"Absolute, Y", 3, "5", "$9F", IREF_6502},
+    {NULL, 0, NULL, NULL, 0}};
+static const iref_mode_t iref_modes_tas[] = {
+    {"Absolute, Y", 3, "5", "$9B", IREF_6502},
+    {NULL, 0, NULL, NULL, 0}};
+static const iref_mode_t iref_modes_shy[] = {
+    {"Absolute, X", 3, "5", "$9C", IREF_6502},
+    {NULL, 0, NULL, NULL, 0}};
+static const iref_mode_t iref_modes_shx[] = {
+    {"Absolute, Y", 3, "5", "$9E", IREF_6502},
+    {NULL, 0, NULL, NULL, 0}};
+static const iref_mode_t iref_modes_las[] = {
+    {"Absolute, Y", 3, "4+", "$BB", IREF_6502},
+    {NULL, 0, NULL, NULL, 0}};
+static const iref_mode_t iref_modes_usbc[] = {
+    {"Immediate", 2, "2", "$EB", IREF_6502},
+    {NULL, 0, NULL, NULL, 0}};
+static const iref_mode_t iref_modes_jam[] = {
+    {"Implied", 1, "2", "$02", IREF_6502},
+    {NULL, 0, NULL, NULL, 0}};
 static const iref_mode_t iref_modes_lax[] = {
     {"Immediate", 2, "2", "$AB", IREF_6502},
     {"Zero page", 2, "3", "$A7", IREF_6502},
@@ -13201,7 +13327,8 @@ static const iref_t g_iref[] = {
     {"BRK", "Force Interrupt", NULL,
      "Forces a software interrupt. The program counter and processor status "
      "are pushed to the stack, "
-     "and the IRQ interrupt vector at $FFFE/$FFFF is loaded into the PC.",
+     "and the IRQ/BRK vector at $FFFE/$FFFF (native 65816: $FFE6/$FFE7) is loaded into the PC. "
+     "BRK #$nn emits the signature byte; bare BRK emits only the opcode for compatibility. RTI resumes two bytes after BRK.",
      FL('n', 'n', '1', 'n', '1', 'n', 'n'), NULL, IREF_ALL, "Control",
      iref_modes_brk},
     {"BRL", "Branch Long", NULL,
@@ -13541,11 +13668,35 @@ static const iref_t g_iref[] = {
      iref_modes_xba},
     {"XCE", "Exchange Carry and Emulation", "C<->E",
      "Exchanges the carry flag with the emulation flag. CLC then XCE switches "
-     "to native 16-bit mode. "
+     "to native mode (REP selects 16-bit register widths). "
      "SEC then XCE returns to emulation (6502-compatible) mode. 65816 only.",
      FL('y', 'n', 'n', 'n', 'n', 'n', 'n'), "E (emulation) flag swapped with C",
      IREF_65816, "65816", iref_modes_xce},
     /* ---- Undocumented/illegal NMOS 6502 opcodes ---- */
+    {"ANC", "AND and copy sign to carry", "A=A&M; C=N", "Copies bit 7 of the AND result to carry. ANC2 selects the second encoding. Enable undocumented opcodes.",
+     FL('y', 'y', 'n', 'n', 'n', 'n', 'y'), NULL, IREF_6502 | IREF_UNDOC, "Undocumented", iref_modes_anc},
+    {"ALR", "AND then logical shift right", "A=(A&M)>>1", "Carry receives bit zero of the AND result. Enable undocumented opcodes.",
+     FL('y', 'y', 'n', 'n', 'n', 'n', 'y'), NULL, IREF_6502 | IREF_UNDOC, "Undocumented", iref_modes_alr},
+    {"ARR", "AND then rotate right", "A=ROR(A&M)", "Sets carry and overflow from the rotate result; decimal mode has special adjustments. Enable undocumented opcodes.",
+     FL('y', 'y', 'n', 'n', 'n', 'y', 'y'), NULL, IREF_6502 | IREF_UNDOC, "Undocumented", iref_modes_arr},
+    {"XAA", "Unstable AND transfer", "A=(A|$EE)&X&M", "Representative deterministic model; actual chips can differ. Enable undocumented opcodes.",
+     FL('n', 'y', 'n', 'n', 'n', 'n', 'y'), NULL, IREF_6502 | IREF_UNDOC, "Undocumented", iref_modes_xaa},
+    {"AXS", "AND then subtract", "X=(A&X)-M", "Subtracts without incoming carry or decimal adjustment; A is unchanged. Enable undocumented opcodes.",
+     FL('y', 'y', 'n', 'n', 'n', 'n', 'y'), NULL, IREF_6502 | IREF_UNDOC, "Undocumented", iref_modes_axs},
+    {"AHX", "Masked A and X store", "M=A&X&(high+1)", "Masked high-byte store; page crossing may alter the effective high address. Enable undocumented opcodes.",
+     FL('n', 'n', 'n', 'n', 'n', 'n', 'n'), NULL, IREF_6502 | IREF_UNDOC, "Undocumented", iref_modes_ahx},
+    {"TAS", "Transfer and masked store", "S=A&X; M=S&(high+1)", "Updates stack pointer, then performs masked high-byte store. Enable undocumented opcodes.",
+     FL('n', 'n', 'n', 'n', 'n', 'n', 'n'), NULL, IREF_6502 | IREF_UNDOC, "Undocumented", iref_modes_tas},
+    {"SHY", "Masked Y store", "M=Y&(high+1)", "Representative page-crossing high-byte corruption. Enable undocumented opcodes.",
+     FL('n', 'n', 'n', 'n', 'n', 'n', 'n'), NULL, IREF_6502 | IREF_UNDOC, "Undocumented", iref_modes_shy},
+    {"SHX", "Masked X store", "M=X&(high+1)", "Representative page-crossing high-byte corruption. Enable undocumented opcodes.",
+     FL('n', 'n', 'n', 'n', 'n', 'n', 'n'), NULL, IREF_6502 | IREF_UNDOC, "Undocumented", iref_modes_shx},
+    {"LAS", "Load A, X and stack", "A=X=S=M&S", "ANDs the memory byte with the stack pointer and loads the result into A, X and S. Enable undocumented opcodes.",
+     FL('n', 'y', 'n', 'n', 'n', 'n', 'y'), NULL, IREF_6502 | IREF_UNDOC, "Undocumented", iref_modes_las},
+    {"USBC", "Unofficial immediate SBC", "A=A-M-!C", "Alternate SBC encoding; disassembles as SBC. Enable undocumented opcodes.",
+     FL('y', 'y', 'n', 'n', 'n', 'y', 'y'), NULL, IREF_6502 | IREF_UNDOC, "Undocumented", iref_modes_usbc},
+    {"JAM", "Jam processor", "halt", "Stops the processor until reset. KIL is an assembler alias. Enable undocumented opcodes.",
+     FL('n', 'n', 'n', 'n', 'n', 'n', 'n'), NULL, IREF_6502 | IREF_UNDOC, "Undocumented", iref_modes_jam},
     {"LAX", "Load A and X (undocumented)", "A=X=M",
      "Simultaneously loads a value into both A and X. Behaviour on immediate "
      "mode is unstable on some chips. Enable with --undoc.",
@@ -13947,21 +14098,20 @@ static void iref_build_detail(IRefDlg *d, int idx) {
     }
 
     /* Cycles footnote */
-    GtkWidget *fn =
-        gtk_label_new("+ = add 1 cycle if page boundary crossed;  ++ = add 1 "
-                      "if branch taken, 2 if page crossed;  ~ = variable");
-    gtk_label_set_xalign(GTK_LABEL(fn), 0.0f);
-    gtk_label_set_wrap(GTK_LABEL(fn), TRUE);
-    gtk_widget_set_margin_top(fn, 4);
-    GtkWidget *fnl = gtk_label_new(NULL);
-    gtk_label_set_markup(
-        GTK_LABEL(fnl),
-        "<small><i>+ = add 1 if page crossed;  ++ = +1 if branch taken, +2 if "
-        "page crossed;  ~ = variable</i></small>");
+    GtkWidget *fnl = gtk_label_new(
+        "Base cycles: binary arithmetic, 8-bit registers and aligned direct page. "
+        "+ = add 1 for a page crossing; ++ = add 1 for a taken branch and "
+        "another for a taken page-crossing branch. On 65816, branch page penalties "
+        "apply only in emulation mode; marked indexed reads add 1 for a page "
+        "crossing OR a 16-bit index (not both).\n"
+        "65C02 decimal ADC/SBC: +1. 65816: add 1 for wide memory/immediate "
+        "operands or width-dependent stack accesses; memory RMW adds 2 instead. "
+        "Direct-page modes add 1 if D low byte is nonzero. Slash-separated BRK, "
+        "COP and RTI counts are emulation/native; ~ = variable.");
     gtk_label_set_xalign(GTK_LABEL(fnl), 0.0f);
     gtk_label_set_wrap(GTK_LABEL(fnl), TRUE);
+    gtk_widget_set_margin_top(fnl, 4);
     gtk_box_append(GTK_BOX(d->detail_box), fnl);
-    (void)fn;
   }
 }
 
@@ -15115,46 +15265,266 @@ static void action_profile_guide(GSimpleAction *a, GVariant *p, gpointer user_da
   gtk_window_present(GTK_WINDOW(d->dlg));
 }
 
+/* Offline hardware reference, using the same split-pane style and theme as
+ * the Instruction Reference and Source Profile Guide. */
+#include "hardware_reference_data.h"
+typedef struct {
+  GtkWidget *window, *search, *list, *detail, *detail_scroll, *results;
+  int current;
+} HardwareRefDlg;
+
+static int hardware_ref_index(GtkListBoxRow *row) {
+  return GPOINTER_TO_INT(g_object_get_data(G_OBJECT(row), "hardware-index")) - 1;
+}
+
+static gboolean hardware_ref_matches(int index, const char *query) {
+  if (index < 0 || index >= HARDWARE_REFERENCE_COUNT) return FALSE;
+  if (!query || !*query) return TRUE;
+  const hardware_reference_entry_t *item = &hardware_reference[index];
+  gchar *body = g_strjoin(" ", item->name, item->model, item->overview,
+                         item->implemented, item->variants ? item->variants : "",
+                         item->limitations, NULL);
+  gchar *folded = g_utf8_casefold(body, -1);
+  gchar *key = g_utf8_casefold(query, -1);
+  gchar **words = g_strsplit_set(key, " \t\r\n", -1);
+  gboolean match = TRUE;
+  for (int i = 0; words[i]; ++i)
+    if (*words[i] && !strstr(folded, words[i])) { match = FALSE; break; }
+  g_strfreev(words); g_free(key); g_free(folded); g_free(body);
+  return match;
+}
+
+static gboolean hardware_ref_filter(GtkListBoxRow *row, gpointer ud) {
+  HardwareRefDlg *d = ud;
+  return hardware_ref_matches(hardware_ref_index(row),
+                              gtk_editable_get_text(GTK_EDITABLE(d->search)));
+}
+
+static void hardware_ref_header(GtkListBoxRow *row, GtkListBoxRow *before,
+                                gpointer ud) {
+  (void)ud;
+  int index = hardware_ref_index(row);
+  int prev = before ? hardware_ref_index(before) : -1;
+  if (prev >= 0 && index >= 0 &&
+      hardware_reference[prev].group != hardware_reference[index].group &&
+      !(hardware_reference[prev].group==HW_NMOS && hardware_reference[index].group==HW_CMOS)) {
+    if (!gtk_list_box_row_get_header(row)) {
+      GtkWidget *divider = gtk_separator_new(GTK_ORIENTATION_HORIZONTAL);
+      gtk_widget_set_margin_top(divider, 7);
+      gtk_widget_set_margin_bottom(divider, 7);
+      gtk_list_box_row_set_header(row, divider);
+    }
+  } else gtk_list_box_row_set_header(row, NULL);
+}
+
+static void hardware_ref_section(HardwareRefDlg *d, const char *title,
+                                 const char *body) {
+  GtkWidget *heading = profile_guide_label(title);
+  gtk_widget_add_css_class(heading, "heading");
+  gtk_widget_set_margin_top(heading, 8);
+  gtk_box_append(GTK_BOX(d->detail), heading);
+  gtk_box_append(GTK_BOX(d->detail), profile_guide_label(body));
+}
+
+static void hardware_ref_detail(HardwareRefDlg *d, int index) {
+  GtkWidget *child;
+  while ((child = gtk_widget_get_first_child(d->detail)))
+    gtk_box_remove(GTK_BOX(d->detail), child);
+  d->current = index;
+  if (index < 0 || index >= HARDWARE_REFERENCE_COUNT) {
+    gtk_box_append(GTK_BOX(d->detail), profile_guide_label("No matching hardware. Try another search."));
+    return;
+  }
+  const hardware_reference_entry_t *item = &hardware_reference[index];
+  GtkWidget *title = profile_guide_label(item->name);
+  gtk_widget_add_css_class(title, "title-2");
+  gtk_box_append(GTK_BOX(d->detail), title);
+  GtkWidget *model = profile_guide_label(item->model);
+  gtk_widget_add_css_class(model, "heading");
+  gtk_box_append(GTK_BOX(d->detail), model);
+  gtk_box_append(GTK_BOX(d->detail), profile_guide_label(item->overview));
+  hardware_ref_section(d, "Implemented in 6502caEd", item->implemented);
+  if (item->variants && *item->variants)
+    hardware_ref_section(d, "CPU variants and compatibility", item->variants);
+  hardware_ref_section(d, "Not implemented / limitations", item->limitations);
+  for (int i = 0; i < HARDWARE_REFERENCE_LINK_COUNT; ++i) {
+    const hardware_reference_link_t *ref = &item->references[i];
+    if (!ref->url) continue;
+    GtkWidget *link = gtk_link_button_new_with_label(ref->url, ref->label);
+    gtk_widget_set_halign(link, GTK_ALIGN_START);
+    gtk_box_append(GTK_BOX(d->detail), link);
+  }
+  GtkAdjustment *adjustment = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(d->detail_scroll));
+  gtk_adjustment_set_value(adjustment, 0);
+}
+
+static void hardware_ref_selected(GtkListBox *list, GtkListBoxRow *row,
+                                  gpointer ud) {
+  (void)list;
+  if (row) hardware_ref_detail(ud, hardware_ref_index(row));
+}
+
+static void hardware_ref_search_changed(GtkSearchEntry *entry, gpointer ud) {
+  HardwareRefDlg *d = ud;
+  const char *query = gtk_editable_get_text(GTK_EDITABLE(entry));
+  int first = -1, count = 0;
+  for (int i = 0; i < HARDWARE_REFERENCE_COUNT; ++i)
+    if (hardware_ref_matches(i, query)) {
+      if (first < 0) first = i;
+      ++count;
+    }
+  gchar *status = g_strdup_printf("%d of %d entries", count, HARDWARE_REFERENCE_COUNT);
+  gtk_label_set_text(GTK_LABEL(d->results), status);
+  g_free(status);
+  gtk_list_box_invalidate_filter(GTK_LIST_BOX(d->list));
+  gtk_list_box_invalidate_headers(GTK_LIST_BOX(d->list));
+  if (hardware_ref_matches(d->current, query)) first = d->current;
+  if (first >= 0) {
+    GtkListBoxRow *row = gtk_list_box_get_row_at_index(GTK_LIST_BOX(d->list), first);
+    gtk_list_box_select_row(GTK_LIST_BOX(d->list), row);
+  } else gtk_list_box_unselect_all(GTK_LIST_BOX(d->list));
+  if (d->current != first || first < 0) hardware_ref_detail(d, first);
+}
+
+static gboolean hardware_ref_keys(GtkEventControllerKey *ctl, guint keyval,
+                                  guint keycode, GdkModifierType state, gpointer ud) {
+  HardwareRefDlg *d = ud;
+  if ((state & GDK_CONTROL_MASK) && (keyval == GDK_KEY_f || keyval == GDK_KEY_F)) {
+    gtk_widget_grab_focus(d->search);
+    return TRUE;
+  }
+  return refwnd_key_pressed_cb(ctl, keyval, keycode, state, NULL);
+}
+
+static void action_emulated_hardware(GSimpleAction *a, GVariant *p, gpointer ud) {
+  (void)a; (void)p;
+  AppState *s = ud;
+  HardwareRefDlg *d = g_new0(HardwareRefDlg, 1);
+  d->current = -1;
+  d->window = gtk_window_new();
+  gtk_window_set_title(GTK_WINDOW(d->window), "Emulated Hardware");
+  gtk_window_set_transient_for(GTK_WINDOW(d->window), GTK_WINDOW(s->win));
+  gtk_window_set_destroy_with_parent(GTK_WINDOW(d->window), TRUE);
+  gtk_window_set_default_size(GTK_WINDOW(d->window), 1050, 720);
+  apply_window_dark_hint(d->window, s->dark_mode);
+  g_object_set_data_full(G_OBJECT(d->window), "hardware-reference-dialog", d, g_free);
+
+  GtkWidget *paned = gtk_paned_new(GTK_ORIENTATION_HORIZONTAL);
+  gtk_paned_set_position(GTK_PANED(paned), 300);
+  gtk_window_set_child(GTK_WINDOW(d->window), paned);
+  GtkWidget *left = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
+  gtk_widget_set_margin_top(left, 8); gtk_widget_set_margin_bottom(left, 8);
+  gtk_widget_set_margin_start(left, 8); gtk_widget_set_margin_end(left, 8);
+  gtk_paned_set_start_child(GTK_PANED(paned), left);
+  gtk_paned_set_shrink_start_child(GTK_PANED(paned), FALSE);
+  d->search = gtk_search_entry_new();
+  gtk_search_entry_set_placeholder_text(GTK_SEARCH_ENTRY(d->search), "Search hardware...");
+  gtk_widget_set_tooltip_text(d->search, "Search names, features and limitations. Ctrl+F focuses search.");
+  gtk_box_append(GTK_BOX(left), d->search);
+  d->results = gtk_label_new("");
+  gtk_box_append(GTK_BOX(left), d->results);
+  GtkWidget *scroll = gtk_scrolled_window_new();
+  gtk_widget_set_vexpand(scroll, TRUE);
+  gtk_box_append(GTK_BOX(left), scroll);
+  d->list = gtk_list_box_new();
+  gtk_list_box_set_activate_on_single_click(GTK_LIST_BOX(d->list), TRUE);
+  gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), d->list);
+  for (int i = 0; i < HARDWARE_REFERENCE_COUNT; ++i) {
+    GtkWidget *row = gtk_list_box_row_new();
+    GtkWidget *label = profile_guide_label(hardware_reference[i].name);
+    gtk_label_set_selectable(GTK_LABEL(label), FALSE);
+    gtk_widget_set_margin_top(label, 7); gtk_widget_set_margin_bottom(label, 7);
+    gtk_widget_set_margin_start(label, 5); gtk_widget_set_margin_end(label, 5);
+    gtk_list_box_row_set_child(GTK_LIST_BOX_ROW(row), label);
+    g_object_set_data(G_OBJECT(row), "hardware-index", GINT_TO_POINTER(i+1));
+    gtk_list_box_append(GTK_LIST_BOX(d->list), row);
+  }
+
+  d->detail_scroll = gtk_scrolled_window_new();
+  gtk_paned_set_end_child(GTK_PANED(paned), d->detail_scroll);
+  gtk_paned_set_shrink_end_child(GTK_PANED(paned), FALSE);
+  d->detail = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
+  gtk_widget_set_margin_top(d->detail, 14); gtk_widget_set_margin_bottom(d->detail, 14);
+  gtk_widget_set_margin_start(d->detail, 14); gtk_widget_set_margin_end(d->detail, 14);
+  gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(d->detail_scroll), d->detail);
+  gtk_list_box_set_header_func(GTK_LIST_BOX(d->list), hardware_ref_header, d, NULL);
+  gtk_list_box_set_filter_func(GTK_LIST_BOX(d->list), hardware_ref_filter, d, NULL);
+  g_signal_connect(d->list, "row-selected", G_CALLBACK(hardware_ref_selected), d);
+  g_signal_connect(d->search, "search-changed", G_CALLBACK(hardware_ref_search_changed), d);
+  hardware_ref_search_changed(GTK_SEARCH_ENTRY(d->search), d);
+  GtkEventController *keys = gtk_event_controller_key_new();
+  gtk_event_controller_set_propagation_phase(keys, GTK_PHASE_CAPTURE);
+  g_signal_connect(keys, "key-pressed", G_CALLBACK(hardware_ref_keys), d);
+  gtk_widget_add_controller(d->window, keys);
+  gtk_window_present(GTK_WINDOW(d->window));
+}
+
+/* Installed help and notices must not depend on the working directory.
+ * Use the Windows UTF-16 executable path; GLib filenames on Windows are UTF-8. */
+static GPtrArray *distribution_roots(void) {
+  GPtrArray *roots = g_ptr_array_new_with_free_func(g_free);
+  const char *appdir = g_getenv("APPDIR");
+  if (appdir && *appdir)
+    g_ptr_array_add(roots, g_build_filename(appdir, "usr", "share", "6502caEd", NULL));
+#ifdef _WIN32
+  WCHAR module[32768];
+  DWORD n = GetModuleFileNameW(NULL, module, G_N_ELEMENTS(module));
+  if (n > 0 && n < G_N_ELEMENTS(module)) {
+    gchar *utf8 = g_utf16_to_utf8((const gunichar2 *)module, n, NULL, NULL, NULL);
+    if (utf8) {
+      g_ptr_array_add(roots, g_path_get_dirname(utf8));
+      g_free(utf8);
+    }
+  }
+#else
+  char exe[4096];
+  _gui_exe_dir(exe, sizeof(exe));
+  if (exe[0]) g_ptr_array_add(roots, g_strdup(exe));
+  g_ptr_array_add(roots, g_strdup("/usr/share/6502caEdGtk"));
+  g_ptr_array_add(roots, g_strdup("/usr/local/share/6502caEdGtk"));
+  g_ptr_array_add(roots, g_strdup("/usr/share/6502caEd"));
+  g_ptr_array_add(roots, g_strdup("/usr/local/share/6502caEd"));
+#endif
+  g_ptr_array_add(roots, g_strdup(ED_SOURCE_DIR));
+  return roots;
+}
+
+static gchar *find_distribution_file(const char *relative) {
+  GPtrArray *roots = distribution_roots();
+  gchar *result = NULL;
+  for (guint i = 0; i < roots->len; i++) {
+    gchar *path = g_build_filename((const char *)roots->pdata[i], relative, NULL);
+    if (g_file_test(path, G_FILE_TEST_IS_REGULAR)) {
+      result = path;
+      break;
+    }
+    g_free(path);
+  }
+  g_ptr_array_free(roots, TRUE);
+  return result;
+}
+
 static void action_help(GSimpleAction *a, GVariant *p, gpointer user_data) {
   (void)a;
   (void)p;
   AppState *s = (AppState *)user_data;
-
-  /* Find help.html — check AppImage, installed, then source dir */
-  gchar *path = NULL;
-  const char *appdir = g_getenv("APPDIR");
-  if (appdir) {
-    path = g_build_filename(appdir, "usr", "share", "6502caEd", "help",
-                            "help.html", NULL);
-    if (!g_file_test(path, G_FILE_TEST_EXISTS)) {
-      g_free(path);
-      path = NULL;
-    }
-  }
-  if (!path) {
-    path = g_strdup("/usr/share/6502caEd/help/help.html");
-    if (!g_file_test(path, G_FILE_TEST_EXISTS)) {
-      g_free(path);
-      path = NULL;
-    }
-  }
-  if (!path) {
-    path = g_build_filename(ED_SOURCE_DIR, "help", "help.html", NULL);
-    if (!g_file_test(path, G_FILE_TEST_EXISTS)) {
-      g_free(path);
-      path = NULL;
-    }
-  }
-
+  gchar *path = find_distribution_file("help/help.html");
   if (!path) {
     show_error(s, "Help file not found.\nExpected help/help.html in the "
                   "installation directory.");
     return;
   }
 
-  gchar *uri = g_strdup_printf("file://%s", path);
-  gtk_show_uri(s->win, uri, GDK_CURRENT_TIME);
+  gchar *absolute = g_canonicalize_filename(path, NULL);
+  GError *error = NULL;
+  gchar *uri = g_filename_to_uri(absolute, NULL, &error);
+  if (uri)
+    gtk_show_uri(s->win, uri, GDK_CURRENT_TIME);
+  else
+    show_error(s, error ? error->message : "Could not open the Help file.");
+  g_clear_error(&error);
   g_free(uri);
+  g_free(absolute);
   g_free(path);
 }
 
@@ -15202,30 +15572,6 @@ static void about_show_licence(GtkButton *button, gpointer parent) {
   show_legal_text(GTK_WINDOW(parent), "6502caEd — MIT Licence", ED_MIT_LICENSE_TEXT);
 }
 
-/* Read the first matching distribution file; never use an old user GPL notice. */
-static gchar *load_distribution_text(const char *name) {
-  char exe[4096];
-  _gui_exe_dir(exe, sizeof(exe));
-  const char *dirs[] = {exe, "/usr/share/6502caEd", "/usr/local/share/6502caEd",
-#ifdef ED_SOURCE_DIR
-                       ED_SOURCE_DIR,
-#endif
-                       NULL};
-  for (int i = 0; dirs[i]; ++i) {
-    if (!dirs[i][0]) continue;
-    gchar *path = g_build_filename(dirs[i], name, NULL);
-    gchar *text = NULL;
-    gboolean found = g_file_get_contents(path, &text, NULL, NULL);
-    g_free(path);
-    if (found) {
-      gchar *valid = g_utf8_make_valid(text, -1);
-      g_free(text);
-      return valid;
-    }
-  }
-  return NULL;
-}
-
 static gint legal_name_compare(gconstpointer a, gconstpointer b) {
   return g_strcmp0(*(const gchar *const *)a, *(const gchar *const *)b);
 }
@@ -15260,19 +15606,24 @@ static void append_packaged_notices(GString *text, const gchar *dir, int depth) 
 
 static void about_show_notices(GtkButton *button, gpointer parent) {
   (void)button;
-  gchar *summary = load_distribution_text("THIRD_PARTY_NOTICES.txt");
-  GString *text = g_string_new(summary ? summary :
+  gchar *notice = find_distribution_file("THIRD_PARTY_NOTICES.txt");
+  gchar *summary = NULL;
+  if (notice) g_file_get_contents(notice, &summary, NULL, NULL);
+  gchar *valid = summary ? g_utf8_make_valid(summary, -1) : NULL;
+  GString *text = g_string_new(valid ? valid :
       "6502caEd uses GTK, GtkSourceView and their dependencies.\n"
       "These components retain their own copyrights and licences.\n"
       "See the distribution's third-party notices and package documentation.\n");
+  g_free(valid);
   g_free(summary);
-  char exe[4096];
-  _gui_exe_dir(exe, sizeof(exe));
-  if (exe[0]) {
-    gchar *dir = g_build_filename(exe, "third-party-licenses", NULL);
+  if (notice) {
+    gchar *root = g_path_get_dirname(notice);
+    gchar *dir = g_build_filename(root, "third-party-licenses", NULL);
     append_packaged_notices(text, dir, 0);
     g_free(dir);
+    g_free(root);
   }
+  g_free(notice);
   show_legal_text(GTK_WINDOW(parent), "6502caEd — Third-party notices", text->str);
   g_string_free(text, TRUE);
 }
@@ -15523,6 +15874,33 @@ static void recheck_undoc_option(AppState *s) {
     s->undoc_recheck_pending = TRUE;
 
   schedule_highlight(s);
+}
+
+/* Personal hardware security toggle; persist immediately. A project prefs
+ * import never calls this action or updates the protected preference. */
+static void action_toggle_hardware_security(GSimpleAction *a, GVariant *p,
+                                             gpointer user_data) {
+  (void)p;
+  AppState *s = user_data;
+  gboolean next = !s->suppress_hardware_security_warnings;
+  GError *error = NULL;
+  if (!hardware_security_save(next, &error)) {
+    show_error(s, error ? error->message : "Unable to save hardware security preference.");
+    g_clear_error(&error);
+    return;
+  }
+  s->suppress_hardware_security_warnings = next;
+  g_simple_action_set_state(a, g_variant_new_boolean(next));
+#ifdef ED_BUILD_SIM
+  GListModel *windows = gtk_window_get_toplevels();
+  for (guint i=0; i<g_list_model_get_n_items(windows); ++i) {
+    GtkWindow *win = g_list_model_get_item(windows, i);
+    if (!win) continue;
+    sim_win_t *simwin = g_object_get_data(G_OBJECT(win), "sim-owner");
+    if (simwin) sim_win_set_hardware_security(simwin, next);
+    g_object_unref(win);
+  }
+#endif
 }
 
 // Toggle action: app.allow_undoc (stateful boolean)
@@ -16432,8 +16810,30 @@ static GMenuModel *build_menubar_model(AppState *s) {
     g_object_unref(doc);
     /* Recent files section — content built at runtime */
     s->recent_menu = g_menu_new();
-    g_menu_append(s->recent_menu, "(no recent files)", NULL);
+    GMenu *history = g_menu_new();
+    GMenuItem *items = g_menu_item_new(NULL, NULL);
+    g_menu_item_set_attribute(items, "custom", "s", "recent-history");
+    g_menu_append_item(history, items);
+    g_object_unref(items);
+    g_menu_append_section(s->recent_menu, NULL, G_MENU_MODEL(history));
+    g_object_unref(history);
+    GMenu *clear = g_menu_new();
+    g_menu_append(clear, "Clear history", "app.clear_recent");
+    g_menu_append_section(s->recent_menu, NULL, G_MENU_MODEL(clear));
+    g_object_unref(clear);
     g_menu_append_submenu(file, "Open Recent", G_MENU_MODEL(s->recent_menu));
+    GMenu *tabs = g_menu_new();
+    g_menu_append(tabs, "Close Current", "app.tab_close");
+    g_menu_append(tabs, "Close All to Left", "app.tab_close_left");
+    g_menu_append(tabs, "Close All to Right", "app.tab_close_right");
+    g_menu_append(tabs, "Close All but Current", "app.tab_close_others");
+    g_menu_append(tabs, "Close All", "app.tab_close_all");
+    GMenu *reopen = g_menu_new();
+    g_menu_append(reopen, "Reopen Closed Tab", "app.tab_reopen");
+    g_menu_append_section(tabs, NULL, G_MENU_MODEL(reopen));
+    g_object_unref(reopen);
+    g_menu_append_submenu(file, "Tabs", G_MENU_MODEL(tabs));
+    g_object_unref(tabs);
     /* File system */
     GMenu *fs = g_menu_new();
     g_menu_append(fs, "Show in File Manager", "app.show_in_files");
@@ -16623,6 +17023,13 @@ static GMenuModel *build_menubar_model(AppState *s) {
       g_object_unref(fold_sub);
     }
 
+    /* Hardware access permission policy: separate from project prefs. */
+    GMenu *p_security = g_menu_new();
+    g_menu_append(p_security, "Suppress hardware security warnings",
+                  "app.suppress_hardware_security_warnings");
+    g_menu_append_section(prefs, NULL, G_MENU_MODEL(p_security));
+    g_object_unref(p_security);
+
     /* Config */
     GMenu *p_config = g_menu_new();
     g_menu_append(p_config, "Config Files...", "app.config_files");
@@ -16639,6 +17046,7 @@ static GMenuModel *build_menubar_model(AppState *s) {
     g_menu_append(help, "Contents", "app.help");
     g_menu_append(help, "Source Profile Guide", "app.profileguide");
     g_menu_append(help, "Instruction Reference", "app.instref");
+    g_menu_append(help, "Emulated Hardware", "app.emulated_hardware");
     g_menu_append(help, "Directive Reference", "app.dref");
     g_menu_append(help, "About", "app.about");
     g_menu_append_submenu(menubar, "Help", G_MENU_MODEL(help));
@@ -16663,11 +17071,12 @@ typedef struct AssembleFlow {
   char *source_text; /* Unstripped source for the selected assembly profile. */
   asm_cpu_t cpu;
   gboolean source_6502u;
+  int profile_undoc; /* 0 inherit, 1 off, 2 on */
 
   // Assembler scratch output
-  uint8_t *mem;
-  uint8_t *written;
-  uint16_t min_written, max_written;
+  viewer_image_t *image;
+  uint32_t min_written, max_written;
+  gboolean assembled;
 
   // Diagnostics from this assemble
   diags_t diags;
@@ -16678,16 +17087,7 @@ typedef struct AssembleFlow {
 
   // chosen output path (for Save As...)
   char *out_bin_path;
-  /* Memory-map popup data (populated on successful assemble) */
-  uint8_t *written_snap;          /* 65536-byte snapshot of written[] */
-  uint8_t *written_explicit_snap; /* written[] minus .res fill bytes   */
-  uint32_t asm_bytes;    /* total bytes emitted */
-  int range_count;
-  struct {
-    uint16_t start;
-    uint16_t end;
-    uint32_t count;
-  } ranges[64];
+  memmap_stats_t map_stats; /* exact usage counts for this assembly */
 } AssembleFlow;
 
 static void assemble_flow_free(AssembleFlow *f) {
@@ -16696,20 +17096,13 @@ static void assemble_flow_free(AssembleFlow *f) {
   if (f->listing_text)
     g_free(f->listing_text);
   g_free(f->source_text);
-  if (f->mem)
-    g_free(f->mem);
-  if (f->written)
-    g_free(f->written);
+  viewer_image_unref(f->image);
   if (f->file)
     g_free(f->file);
   if (f->suggested_bin)
     g_free(f->suggested_bin);
   if (f->out_bin_path)
     g_free(f->out_bin_path);
-  if (f->written_snap)
-    g_free(f->written_snap);
-  if (f->written_explicit_snap)
-    g_free(f->written_explicit_snap);
   diags_free(&f->diags);
   g_free(f);
 }
@@ -16954,153 +17347,112 @@ static char *get_project_dir(AppState *s) {
     return NULL;
 }
 
-static void apply_embedded_profile_override(AppState *s, simcfg_t *cfg,
-                                             const char *source_override) {
-  const char *src_text = source_override ? g_strdup(source_override) : NULL;
-  size_t src_len = src_text ? strlen(src_text) : 0;
-  if (!source_override && s->buf) {
-    GtkTextBuffer *tb = GTK_TEXT_BUFFER(s->buf);
-    GtkTextIter start, end;
-    gtk_text_buffer_get_bounds(tb, &start, &end);
-    src_text = gtk_text_buffer_get_text(tb, &start, &end, FALSE);
-    src_len = src_text ? strlen(src_text) : 0;
-  }
-  if ((!src_text || src_len == 0) && s->path && s->path[0]) {
-    FILE *sf = fopen(s->path, "r");
-    if (sf) {
-      fseek(sf, 0, SEEK_END); long fsz = ftell(sf); rewind(sf);
-      if (fsz > 0) {
-        char *fbuf = g_malloc(fsz + 1);
-        if (fbuf) {
-          size_t rd = fread(fbuf, 1, fsz, sf);
-          fbuf[rd] = '\0';
-          if (src_text) g_free((gpointer)src_text);
-          src_text = fbuf; src_len = rd;
-        }
-      }
-      fclose(sf);
-    }
-  }
-  if (!src_text || src_len == 0) return;
-  const char *tag_open  = ";[profile]",  *tag_open2  = "; [profile]";
-  const char *tag_close = ";[/profile]", *tag_close2 = "; [/profile]";
-  const char *open_pos = strstr(src_text, tag_open);
-  if (!open_pos) open_pos = strstr(src_text, tag_open2);
-  const char *close_pos = NULL;
-  if (open_pos) {
-    close_pos = strstr(open_pos, tag_close);
-    if (!close_pos) close_pos = strstr(open_pos, tag_close2);
-  }
-  if (open_pos && close_pos && close_pos > open_pos) {
-    int tlen = (strncmp(open_pos, tag_open2, strlen(tag_open2)) == 0)
-               ? (int)strlen(tag_open2) : (int)strlen(tag_open);
-    const char *block = open_pos + tlen;
-    gchar *tmp=NULL;
-    int fd=g_file_open_tmp("6502caed_embedded.simprofile-XXXXXX",&tmp,NULL);
-    if(fd<0) { g_free((gpointer)src_text); return; }
-    g_close(fd,NULL);
-    if(strlen(tmp)>=sizeof(cfg->override_profile)) { remove(tmp); g_free(tmp); g_free((gpointer)src_text); return; }
-    simprofile_t base; simprofile_defaults(&base);
-    if (cfg->last_profile[0]) {
-      simprofile_load(&base, cfg->last_profile);
-    } else {
-      simprofile_t *found = simprofile_find_default(
-          cfg->project_dir[0] ? cfg->project_dir : NULL);
-      if (found) { base = *found; free(found); }
-    }
-    snprintf(base.filepath, sizeof(base.filepath), "%s", tmp);
-    FILE *f = simprofile_save_as(&base,tmp) ? fopen(tmp,"a") : NULL;
-    if (f) {
-      fprintf(f, "\n# embedded overrides\n[profile]\n");
-      gboolean in_sd = FALSE;
-      const char *p = block;
-      while (p < close_pos) {
-        const char *lend = strchr(p, '\n');
-        if (!lend || lend > close_pos) lend = close_pos;
-        const char *lp = p;
-        while (*lp == ' ' || *lp == '\t') lp++;
-        if (*lp == ';') {
-          lp++;
-          if (*lp == ' ') lp++;
-          int n = (int)(lend - lp); n = n < 511 ? n : 511;
-          if (n > 0) {
-            char line[512]; memcpy(line, lp, n); line[n] = '\0';
-            char *lt = line; while (*lt == ' ') lt++;
-            if (*lt == '[') in_sd = g_str_has_prefix(lt, "[sd]");
-            char *eq = strchr(lt, '=');
-            if (in_sd && eq) {
-              char *key = g_strndup(lt, eq-lt);
-              g_strstrip(key);
-              if (!strcmp(key,"image")) {
-                char *value = g_strstrip(eq+1);
-                if (*value) {
-                  char *source_dir = g_canonicalize_filename(
-                      cfg->project_dir[0] ? cfg->project_dir : ".", NULL);
-                  char *absolute = g_canonicalize_filename(value, source_dir);
-                  fprintf(f,"image = %s\n",absolute);
-                  g_free(source_dir); g_free(absolute); g_free(key);
-                  p = lend + 1; continue;
-                }
-              }
-              g_free(key);
-            }
-            if (*lt && *lt != '#' && *lt != '\r') fprintf(f, "%s\n", line);
-          }
-        }
-        p = lend + 1;
-      }
-      fclose(f);
-      snprintf(cfg->override_profile, sizeof(cfg->override_profile), "%s", tmp);
-    } else remove(tmp);
-    g_free(tmp);
-  }
-  g_free((gpointer)src_text);
+#ifdef ED_BUILD_SIM
+typedef struct { GString *text; unsigned first_line; } SourceProfileErrors;
+static void source_profile_error(void *ud,unsigned line,const char *source,const char *message) {
+  SourceProfileErrors *errors=ud;
+  if(errors->text->len<8192) g_string_append_printf(errors->text,"Line %u: %s\n%s\n",line?errors->first_line+line-1:errors->first_line,message,source);
 }
+
+static gboolean apply_embedded_profile_override(AppState *s, simcfg_t *cfg,
+                                             const char *source_override) {
+  gchar *src=source_override ? g_strdup(source_override):NULL;
+  if(!src && s->buf) {
+    GtkTextBuffer *tb=GTK_TEXT_BUFFER(s->buf);GtkTextIter start,end;
+    gtk_text_buffer_get_bounds(tb,&start,&end);
+    src=gtk_text_buffer_get_text(tb,&start,&end,FALSE);
+  }
+  if(!src && s->path && s->path[0]) g_file_get_contents(s->path,&src,NULL,NULL);
+  if(!src) return TRUE;
+  const char *open=NULL,*close=NULL;
+  unsigned first_line=0,line_no=0;
+  for(const char *line=src;*line;) {
+    const char *end=strchr(line,'\n');if(!end) end=line+strlen(line);
+    line_no++;
+    const char *p=line,*q=end;
+    if(line_no==1 && q-p>=3 && !memcmp(p,"\xef\xbb\xbf",3)) p+=3;
+    while(p<q && g_ascii_isspace(*p)) p++;
+    while(q>p && g_ascii_isspace(q[-1])) q--;
+    if(p<q && *p++==';') {
+      while(p<q && g_ascii_isspace(*p)) p++;
+      if(q-p==9 && !memcmp(p,"[profile]",9)) {
+        if(open) {show_error(s,"Multiple source profile blocks.");g_free(src);return FALSE;}
+        open=line;first_line=line_no;
+      } else if(q-p==10 && !memcmp(p,"[/profile]",10)) {
+        if(!open || close) {show_error(s,"Unexpected source profile closing marker.");g_free(src);return FALSE;}
+        close=*end?end+1:end;
+      }
+    }
+    line=*end?end+1:end;
+  }
+  if(!open) {g_free(src);return TRUE;}
+  if(!close) {show_error(s,"Source profile is missing its ;[/profile] marker.");g_free(src);return FALSE;}
+  if(close-open>256*1024) {show_error(s,"Source profile exceeds 256 KiB.");g_free(src);return FALSE;}
+  simprofile_t base, candidate;simprofile_defaults(&base);
+  if(cfg->last_profile[0]) {
+    if(!simprofile_load(&base,cfg->last_profile)) simprofile_defaults(&base);
+  } else {
+    simprofile_t *found=simprofile_find_default(cfg->project_dir[0]?cfg->project_dir:NULL);
+    if(found) {base=*found;free(found);}
+  }
+  base.allow_undoc=-1;
+  base.cpu_type=cfg->cpu_type==CPU_65816?PROFILE_CPU_65816:
+                cfg->cpu_type==CPU_65C02?PROFILE_CPU_65C02:
+                cfg->disasm_source_6502u?PROFILE_CPU_6502U:PROFILE_CPU_6502;
+  char *block=g_strndup(open,close-open);
+  char *joined=g_build_filename(cfg->project_dir[0]?cfg->project_dir:".","source.asm",NULL);
+  char *path=g_canonicalize_filename(joined,NULL);g_free(joined);
+  SourceProfileErrors errors={g_string_new(NULL),first_line};
+  simprofile_import_status_t status=simprofile_import_comments(&base,&candidate,block,path,source_profile_error,&errors);
+  g_free(path);g_free(block);g_free(src);
+  if(status!=PROFILE_IMPORT_OK) {
+    char *msg=g_strdup_printf("Invalid source profile:\n%s",errors.text->str);
+    show_error(s,msg);g_free(msg);g_string_free(errors.text,TRUE);return FALSE;
+  }
+  g_string_free(errors.text,TRUE);
+  gchar *tmp=NULL;int fd=g_file_open_tmp("6502caed_embedded.simprofile-XXXXXX",&tmp,NULL);
+  if(fd<0) {show_error(s,"Could not create source profile.");return FALSE;}
+  g_close(fd,NULL);
+  gboolean ok=strlen(tmp)<sizeof(cfg->override_profile) && simprofile_save_as(&candidate,tmp);
+  if(ok) g_strlcpy(cfg->override_profile,tmp,sizeof(cfg->override_profile));
+  else {remove(tmp);show_error(s,"Could not save validated source profile.");}
+  g_free(tmp);return ok;
+}
+#endif
 
 #ifdef ED_BUILD_SIM
 static void assemble_source_flow(AppState *s, gboolean emulate_after);
 
-static void launch_simulator(AppState *s, const char *source_file,
-                             const char *source_text) {
-  if (!s || !s->mem_valid || !s->mem_image || !s->mem_asm_valid) {
+static cpu_type_t assembled_cpu_type(asm_cpu_t cpu) {
+  return cpu==ASM_CPU_65816?CPU_65816:cpu==ASM_CPU_65C02?CPU_65C02:CPU_6502;
+}
+static void release_sim_assembly(gpointer owner) {viewer_image_unref(owner);}
+static void queue_sim_assembly(sim_win_t *w,const AssembleFlow *f) {
+  if(!w || !f || !f->image || !f->image->image.has_bytes) return;
+  sim_win_queue_assembly(w,&f->image->image,assembled_cpu_type(f->cpu),
+      f->source_6502u,viewer_image_ref(f->image),release_sim_assembly);
+}
+
+static void launch_simulator(AppState *s, const AssembleFlow *f) {
+  if (!s || !f || !f->image || !f->image->image.has_bytes) {
     if (s) show_error(s, "Assemble a source file containing code or data first.");
     return;
   }
+  const char *source_file=f->file, *source_text=f->source_text;
   simcfg_t cfg;
   simcfg_defaults(&cfg);
   char cfgpath[1024];
   snprintf(cfgpath, sizeof(cfgpath), "%s/sim.cfg", g_get_home_dir());
   simcfg_load(&cfg, cfgpath);
+  cfg.suppress_hardware_security_warnings = s->suppress_hardware_security_warnings;
 
   cfg.disasm_undoc = s->allow_undoc;
-  cfg.disasm_source_6502u = s->mem_6502u;
+  cfg.disasm_source_6502u = f->source_6502u;
 
-  /* Set CPU type from last assembly */
-  if (s->mem_cpu == ASM_CPU_65816)      cfg.cpu_type = CPU_65816;
-  else if (s->mem_cpu == ASM_CPU_65C02) cfg.cpu_type = CPU_65C02;
-  else                                   cfg.cpu_type = CPU_6502;
-
-  /* Never fall back to an old configured ROM after a write failure. */
-  gchar *tmp_path=NULL;
-  int fd=g_file_open_tmp("6502caed-rom-XXXXXX",&tmp_path,NULL);
-  FILE *tf=fd>=0 ? fdopen(fd,"wb") : NULL;
-  if(!tf && fd>=0) g_close(fd,NULL);
-  if (!tf) {
-    if(tmp_path) { remove(tmp_path); g_free(tmp_path); }
-    show_error(s, "Could not create the simulator ROM image.");
-    return;
-  }
-  size_t written = fwrite(s->mem_image, 1, 65536, tf);
-  int close_result = fclose(tf);
-  if (written != 65536 || close_result != 0 || strlen(tmp_path)>=sizeof(cfg.roms[0].path)) {
-    remove(tmp_path); g_free(tmp_path);
-    show_error(s, "Could not write the complete simulator ROM image.");
-    return;
-  }
-  snprintf(cfg.roms[0].path, sizeof(cfg.roms[0].path), "%s", tmp_path);
-  cfg.roms[0].bank = 0;
-  cfg.roms[0].load_addr = 0;
-  cfg.roms[0].enabled = TRUE;
+  cfg.cpu_type=assembled_cpu_type(f->cpu);
+  /* The assembled image replaces slot zero without creating a temporary
+     host ROM file or persisting a stale temporary path to sim.cfg. */
+  memset(&cfg.roms[0],0,sizeof cfg.roms[0]);
   /* Set project_dir in cfg so sim_win_create finds the right profile */
   {
     char *pdir = (source_file && source_file[0] && source_file[0] != '(')
@@ -17110,18 +17462,12 @@ static void launch_simulator(AppState *s, const char *source_file,
       g_free(pdir);
     }
   }
-  apply_embedded_profile_override(s, &cfg, source_text);
+  if(!apply_embedded_profile_override(s,&cfg,source_text)) return;
 
-  sim_win_t *simwin = sim_win_create(s->win, &cfg, s->dark_mode);
-  remove(tmp_path); g_free(tmp_path);
+  sim_win_t *simwin=sim_win_create(s->win,&cfg,s->dark_mode,&f->image->image);
   if(cfg.override_profile[0]) remove(cfg.override_profile);
-  if (simwin && s->mem_valid && s->mem_image) {
-    GBytes *snap = g_bytes_new(s->mem_image, 65536);
-    g_object_set_data_full(G_OBJECT(sim_win_get_window(simwin)),
-                           "mem_snapshot", snap,
-                           (GDestroyNotify)g_bytes_unref);
-    g_object_set_data(G_OBJECT(sim_win_get_window(simwin)), "mem_snapshot_6502u",
-                      GINT_TO_POINTER(s->mem_6502u));
+  if(simwin) {
+    queue_sim_assembly(simwin,f);
     sim_win_set_app_state(simwin, s);
     /* Track active sim window on app for snapshot updates */
     g_object_set_data(G_OBJECT(s->app), "active_sim_window",
@@ -17140,27 +17486,12 @@ static void action_simulator(GSimpleAction *a, GVariant *p, gpointer user_data) 
   /* Use exactly the same source selection and assembler as normal Assemble. */
   assemble_source_flow((AppState *)user_data, TRUE);
 }
-static void listing_emulate_clicked(GtkButton *b, gpointer user_data) {
+static void listing_emulate_clicked(GtkButton *b,gpointer user_data) {
   (void)b;
-  GtkWidget *win = GTK_WIDGET(user_data);
-  AppState *s = (AppState *)g_object_get_data(G_OBJECT(win), "app_state");
-  AssembleFlow *f = (AssembleFlow *)g_object_get_data(G_OBJECT(win), "assemble_flow");
-  /* The listing owns this successful assembly. Do not use a newer/older tab's
-   * cached image or profile when emulating from an existing listing. */
-  if (s && f && f->mem && f->min_written <= f->max_written) {
-    memcpy(s->mem_image, f->mem, 65536);
-    s->mem_valid = TRUE;
-    s->mem_dirty = FALSE;
-    s->mem_cpu = f->cpu;
-    s->mem_6502u = f->source_6502u;
-    s->mem_asm_start = f->min_written;
-    s->mem_asm_valid = TRUE;
-    launch_simulator(s, f->file, f->source_text);
-  }
-  if (f) {
-    g_object_set_data(G_OBJECT(win), "assemble_flow", NULL);
-    assemble_flow_free(f);
-  }
+  GtkWidget *win=GTK_WIDGET(user_data);
+  AppState *s=g_object_get_data(G_OBJECT(win),"app_state");
+  AssembleFlow *f=g_object_get_data(G_OBJECT(win),"assemble_flow");
+  if(s && f) launch_simulator(s,f);
   gtk_window_destroy(GTK_WINDOW(win));
 }
 #endif
@@ -17168,30 +17499,21 @@ static void listing_emulate_clicked(GtkButton *b, gpointer user_data) {
 // Forward-declared because the listing window can trigger it.
 static void assemble_offer_save_binary(AssembleFlow *f);
 
-static void listing_save_binary_clicked(GtkButton *b, gpointer user_data) {
+/* Binary save uses its own retained image, so the listing remains usable
+ * for Memory Map, repeated exports and Emulate. Closing either is safe. */
+static void listing_save_binary_clicked(GtkButton *b,gpointer user_data) {
   (void)b;
-  GtkWidget *win = GTK_WIDGET(user_data);
-  AssembleFlow *f =
-      (AssembleFlow *)g_object_get_data(G_OBJECT(win), "assemble_flow");
-  if (!f)
-    return;
-
-  // The save flow will free 'f' when it completes/cancels. Make sure
-  // the window doesn't also free it on close.
-  g_object_set_data(G_OBJECT(win), "assemble_flow", NULL);
+  GtkWidget *win=GTK_WIDGET(user_data);
+  AssembleFlow *original=g_object_get_data(G_OBJECT(win),"assemble_flow");
+  if(!original) return;
+  AssembleFlow *f=g_new0(AssembleFlow,1);
+  f->app=original->app;f->cpu=original->cpu;
+  f->image=viewer_image_ref(original->image);
+  f->file=g_strdup(original->file);f->suggested_bin=g_strdup(original->suggested_bin);
+  f->min_written=original->min_written;f->max_written=original->max_written;
   assemble_offer_save_binary(f);
 }
-
-static gboolean listing_close_request_cb(GtkWindow *win, gpointer user_data) {
-  (void)user_data;
-  AssembleFlow *f =
-      (AssembleFlow *)g_object_get_data(G_OBJECT(win), "assemble_flow");
-  if (f) {
-    g_object_set_data(G_OBJECT(win), "assemble_flow", NULL);
-    assemble_flow_free(f);
-  }
-  return FALSE; // allow the window to close
-}
+static void release_listing_flow(gpointer data) {assemble_flow_free(data);}
 
 static void listing_copy_clicked(GtkButton *b, gpointer user_data) {
   (void)b;
@@ -17205,279 +17527,359 @@ static void listing_copy_clicked(GtkButton *b, gpointer user_data) {
     gdk_clipboard_set_text(cb, t);
 }
 
-/* ─── Memory-map forward declaration ─────────────────────────────────────── */
-static void show_memmap_popup(GtkWindow *parent, AssembleFlow *flow,
-                              gboolean dark_mode); /* fwd */
-
-/* ─── listing_memmap_clicked callback ───────────────────────────────────── */
-static void listing_memmap_clicked(GtkButton *b, gpointer user_data) {
+/* Preserve map access even after the listing transfers its AssembleFlow
+ * to Save Binary. Both the button and any open map own image references. */
+typedef struct {
+  AppState *app;
+  viewer_image_t *image;
+  asm_cpu_t cpu;
+  gboolean source_6502u;
+  int profile_undoc;
+  char *name;
+  memmap_stats_t stats;
+} MemMapSource;
+static void memmap_source_free(gpointer data) {
+  MemMapSource *source=data;
+  viewer_image_unref(source->image);
+  g_free(source->name);
+  g_free(source);
+}
+static void show_memmap_popup(GtkWindow *parent,const MemMapSource *source,
+                              gboolean dark_mode);
+static void listing_memmap_clicked(GtkButton *b,gpointer user_data) {
   (void)user_data;
-  GtkWidget *btn = GTK_WIDGET(b);
-  AssembleFlow *flow =
-      (AssembleFlow *)g_object_get_data(G_OBJECT(btn), "assemble_flow");
-  AppState *s = (AppState *)g_object_get_data(G_OBJECT(btn), "app_state");
-  if (!flow || !s)
-    return;
-  show_memmap_popup(GTK_WINDOW(s->win), flow, s->dark_mode);
+  const MemMapSource *source=g_object_get_data(G_OBJECT(b),"map-source");
+  if(source && source->app)
+    show_memmap_popup(source->app->win,source,source->app->dark_mode);
 }
 
-/* ─── Heatmap drawing context ────────────────────────────────────────────── */
+/* Each map retains the immutable assembled image independently of the
+ * listing and source tab. No pending idle callback borrows a widget. */
 typedef struct {
-  uint8_t *written_snap; /* borrowed from AssembleFlow — not owned */
-  int range_count;
-  struct {
-    uint16_t start;
-    uint16_t end;
-    uint32_t count;
-  } ranges[64];
-  int scroll_to_page; /* high byte of first written address, -1 = none */
+  AppState *app;
+  viewer_image_t *image;
+  asm_cpu_t cpu;
+  gboolean source_6502u;
+  int profile_undoc;
+  char *name;
+  memmap_stats_t stats;
+  unsigned bank,offset;
+  gboolean updating,shown;
+  GtkWidget *overview,*detail,*bank_select,*bank_info,*selection,*entry;
+  GtkTextBuffer *range_buffer;
 } HeatmapCtx;
 
-/* ─── Cairo draw callback: 256x256 grid, one pixel per byte ─────────────── */
-/* Y-axis label strip: 40px wide, 1024px tall, draws &0000/&1000/.../&F000 */
-static void heatmap_yaxis_draw_cb(GtkDrawingArea *da, cairo_t *cr, int width,
-                                  int height, gpointer user_data) {
-  (void)da;
-  (void)user_data;
-  double ch = (double)height / 256.0; /* row height — matches heatmap */
-
-  /* Background matching heatmap */
-  cairo_set_source_rgb(cr, 0.10, 0.10, 0.12);
+static void heatmap_ctx_free(gpointer data) {
+  HeatmapCtx *ctx=data;
+  viewer_image_unref(ctx->image);
+  g_free(ctx->name);
+  g_free(ctx);
+}
+static void heatmap_colour(cairo_t *cr,unsigned kind) {
+  if(kind==1) cairo_set_source_rgb(cr,0.18,0.49,0.96);
+  else if(kind==2) cairo_set_source_rgb(cr,0.72,0.48,0.20);
+  else cairo_set_source_rgb(cr,0.14,0.15,0.18);
+}
+static void heatmap_background(cairo_t *cr) {
+  cairo_set_source_rgb(cr,0.10,0.10,0.12);
   cairo_paint(cr);
-
-  cairo_select_font_face(cr, "monospace", CAIRO_FONT_SLANT_NORMAL,
-                         CAIRO_FONT_WEIGHT_NORMAL);
-  cairo_set_font_size(cr, 9.0);
-
-  /* Label every 16 rows = &1000 boundary */
-  for (int pg = 0; pg < 256; pg += 16) {
-    char buf[8];
-    g_snprintf(buf, sizeof(buf), "&%02X00", pg);
-    double y = pg * ch;
-    /* Tick mark */
-    cairo_set_source_rgba(cr, 0.45, 0.55, 0.65, 1.0);
-    cairo_set_line_width(cr, 0.5);
-    cairo_move_to(cr, width - 4, y);
-    cairo_line_to(cr, width, y);
-    cairo_stroke(cr);
-    /* Label — place just below the tick, but clamp so &0000 stays visible */
-    cairo_set_source_rgba(cr, 0.65, 0.75, 0.85, 1.0);
-    double label_y = (pg == 0) ? y + 9.0 : y + 3.0;
-    cairo_move_to(cr, 1.0, label_y);
-    cairo_show_text(cr, buf);
+  cairo_select_font_face(cr,"monospace",CAIRO_FONT_SLANT_NORMAL,CAIRO_FONT_WEIGHT_NORMAL);
+}
+static void heatmap_overview_draw(GtkDrawingArea *area,cairo_t *cr,int width,int height,gpointer data) {
+  (void)area;
+  HeatmapCtx *ctx=data;
+  double cw=width/16.0,ch=height/16.0;
+  heatmap_background(cr);
+  cairo_set_font_size(cr,9);
+  for(unsigned b=0;b<ASM_BANK_COUNT;b++) {
+    const memmap_bank_stats_t *s=&ctx->stats.bank[b];
+    double x=(b%16)*cw,y=(b/16)*ch;
+    heatmap_colour(cr,s->explicit_count?1:s->written?2:0);
+    cairo_rectangle(cr,x+0.5,y+0.5,cw-1,ch-1);
+    cairo_fill(cr);
+    if(b==ctx->bank) {
+      cairo_set_source_rgb(cr,1,1,1);
+      cairo_set_line_width(cr,1.5);
+      cairo_rectangle(cr,x+1,y+1,cw-2,ch-2);
+      cairo_stroke(cr);
+    }
+    char label[4];
+    g_snprintf(label,sizeof label,"%02X",b);
+    cairo_text_extents_t ext;
+    cairo_text_extents(cr,label,&ext);
+    cairo_set_source_rgb(cr,0.94,0.95,0.98);
+    cairo_move_to(cr,x+(cw-ext.width)/2-ext.x_bearing,y+(ch-ext.height)/2-ext.y_bearing);
+    cairo_show_text(cr,label);
   }
 }
 
-static void heatmap_draw_cb(GtkDrawingArea *da, cairo_t *cr, int width,
-                            int height, gpointer user_data) {
-  (void)da;
-  HeatmapCtx *ctx = (HeatmapCtx *)user_data;
-  if (!ctx || !ctx->written_snap)
-    return;
-
-  /* 2px per byte cell: 256 cols x 256 rows = 512x512 natural size */
-  double cw = (double)width / 256.0;
-  double ch = (double)height / 256.0;
-
-  /* Dark background */
-  cairo_set_source_rgb(cr, 0.10, 0.10, 0.12);
-  cairo_paint(cr);
-
-  /* Subtle grid lines every 16 rows (&1000 boundaries) */
-  cairo_set_source_rgba(cr, 0.22, 0.22, 0.26, 1.0);
-  cairo_set_line_width(cr, 0.5);
-  for (int pg = 16; pg < 256; pg += 16) {
-    cairo_move_to(cr, 0, pg * ch);
-    cairo_line_to(cr, 256.0 * cw, pg * ch);
+#define MAP_LEFT 76.0
+#define MAP_TOP 20.0
+static void heatmap_detail_draw(GtkDrawingArea *area,cairo_t *cr,int width,int height,gpointer data) {
+  (void)area;
+  HeatmapCtx *ctx=data;
+  heatmap_background(cr);
+  double w=width-MAP_LEFT,h=height-MAP_TOP;
+  if(w<=0 || h<=0) return;
+  double cw=w/256.0,ch=h/256.0;
+  const asm_bank_t *bank=ctx->image->image.banks[ctx->bank];
+  heatmap_colour(cr,0);
+  cairo_rectangle(cr,MAP_LEFT,MAP_TOP,w,h);
+  cairo_fill(cr);
+  /* Coalesce adjacent bytes of one kind within each page to reduce draws. */
+  if(bank) for(unsigned row=0;row<256;row++) {
+    for(unsigned col=0;col<256;) {
+      unsigned kind=memmap_byte_kind(bank,row*256+col);
+      unsigned end=col+1;
+      while(end<256 && memmap_byte_kind(bank,row*256+end)==kind) end++;
+      if(kind) {
+        heatmap_colour(cr,kind);
+        cairo_rectangle(cr,MAP_LEFT+col*cw,MAP_TOP+row*ch,(end-col)*cw,ch);
+        cairo_fill(cr);
+      }
+      col=end;
+    }
+  }
+  cairo_set_source_rgba(cr,0.75,0.80,0.88,0.26);
+  cairo_set_line_width(cr,0.6);
+  for(unsigned i=16;i<256;i+=16) {
+    cairo_move_to(cr,MAP_LEFT+i*cw,MAP_TOP);
+    cairo_line_to(cr,MAP_LEFT+i*cw,height);
+    cairo_move_to(cr,MAP_LEFT,MAP_TOP+i*ch);
+    cairo_line_to(cr,width,MAP_TOP+i*ch);
   }
   cairo_stroke(cr);
-
-  /* Blue cell for every written byte */
-  for (int row = 0; row < 256; row++) {
-    for (int col = 0; col < 256; col++) {
-      if (!ctx->written_snap[row * 256 + col])
-        continue;
-      cairo_set_source_rgb(cr, 0.10, 0.45, 0.95);
-      cairo_rectangle(cr, col * cw, row * ch, cw, ch);
-      cairo_fill(cr);
-    }
+  cairo_set_font_size(cr,10);
+  cairo_set_source_rgb(cr,0.78,0.82,0.88);
+  for(unsigned pg=0;pg<256;pg+=16) {
+    char text[12];
+    g_snprintf(text,sizeof text,"&%0*X",(int)viewer_address_digits(ctx->cpu),
+               (unsigned)memmap_address(ctx->bank,pg*256));
+    cairo_move_to(cr,3,MAP_TOP+pg*ch+9);
+    cairo_show_text(cr,text);
   }
-
-  /* Range outlines */
-  cairo_set_source_rgba(cr, 0.75, 0.90, 1.0, 0.8);
-  cairo_set_line_width(cr, 1.5);
-  for (int i = 0; i < ctx->range_count; i++) {
-    int rs = ctx->ranges[i].start, re = ctx->ranges[i].end;
-    double x1 = (rs % 256) * cw, y1 = (rs / 256) * ch;
-    double x2 = (re % 256) * cw + cw, y2 = (re / 256) * ch + ch;
-    if (rs / 256 == re / 256) {
-      cairo_rectangle(cr, x1, y1, x2 - x1, ch);
-      cairo_stroke(cr);
-    } else {
-      cairo_move_to(cr, x1, y1);
-      cairo_line_to(cr, 256.0 * cw, y1);
-      cairo_move_to(cr, x1, y1 + ch);
-      cairo_line_to(cr, 256.0 * cw, y1 + ch);
-      cairo_move_to(cr, 0, y2 - ch);
-      cairo_line_to(cr, x2, y2 - ch);
-      cairo_move_to(cr, 0, y2);
-      cairo_line_to(cr, x2, y2);
-      cairo_stroke(cr);
-    }
+  for(unsigned col=0;col<256;col+=64) {
+    char text[4];
+    g_snprintf(text,sizeof text,"%02X",col);
+    cairo_move_to(cr,MAP_LEFT+col*cw,14);
+    cairo_show_text(cr,text);
   }
+  /* A visible marker even when cells are only one or two pixels wide. */
+  double x=MAP_LEFT+(ctx->offset%256)*cw,y=MAP_TOP+(ctx->offset/256)*ch;
+  cairo_set_source_rgb(cr,1,1,1);
+  cairo_set_line_width(cr,1);
+  cairo_rectangle(cr,x,y,cw,ch);
+  cairo_stroke(cr);
+  cairo_move_to(cr,x-5,y+ch/2);cairo_line_to(cr,x-1,y+ch/2);
+  cairo_move_to(cr,x+cw+1,y+ch/2);cairo_line_to(cr,x+cw+5,y+ch/2);
+  cairo_stroke(cr);
 }
 
-/* ─── Memory-map popup window ────────────────────────────────────────────── */
-/* Idle callback: runs after the first frame, sets scroll position.
- * user_data is the GtkScrolledWindow for the heatmap. */
-static gboolean heatmap_scroll_idle(gpointer user_data) {
-  GtkWidget *da_sc = GTK_WIDGET(user_data);
-  gint target_page =
-      GPOINTER_TO_INT(g_object_get_data(G_OBJECT(da_sc), "scroll_to_page"));
-  if (target_page < 0)
-    return G_SOURCE_REMOVE;
-  GtkAdjustment *vadj =
-      gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(da_sc));
-  if (!vadj)
-    return G_SOURCE_REMOVE;
-  double upper = gtk_adjustment_get_upper(vadj);
-  if (upper <= 1.0)
-    return G_SOURCE_CONTINUE; /* not ready yet, retry */
-  /* 1024px / 256 pages = 4px per page; show target with 8-page top margin */
-  double page_h = upper / 256.0;
-  double target = (target_page - 8) * page_h;
-  if (target < 0.0)
-    target = 0.0;
-  if (target > upper - gtk_adjustment_get_page_size(vadj))
-    target = upper - gtk_adjustment_get_page_size(vadj);
-  gtk_adjustment_set_value(vadj, target);
-  return G_SOURCE_REMOVE; /* run once */
+static void heatmap_update_ranges(HeatmapCtx *ctx) {
+  const memmap_bank_stats_t *b=&ctx->stats.bank[ctx->bank];
+  char text[256];
+  g_snprintf(text,sizeof text,"Bank %02X: %u / 65536 bytes (%.2f%%)\n%u explicit, %u reserve/other, %u ranges",
+      ctx->bank,b->written,100.0*b->written/65536.0,b->explicit_count,
+      b->written-b->explicit_count,b->ranges);
+  gtk_label_set_text(GTK_LABEL(ctx->bank_info),text);
+  memmap_range_t ranges[MEMMAP_RANGE_LIMIT];
+  memmap_scan_bank(ctx->image->image.banks[ctx->bank],ctx->bank,ranges,MEMMAP_RANGE_LIMIT);
+  unsigned n=b->ranges<MEMMAP_RANGE_LIMIT?b->ranges:MEMMAP_RANGE_LIMIT;
+  GString *rs=g_string_new("Start       End         Bytes\n");
+  int digits=(int)viewer_address_digits(ctx->cpu);
+  for(unsigned i=0;i<n;i++)
+    g_string_append_printf(rs,"&%0*X     &%0*X     %u\n",digits,(unsigned)ranges[i].start,
+        digits,(unsigned)ranges[i].end,(unsigned)(ranges[i].end-ranges[i].start+1u));
+  if(!n) g_string_append(rs,"No assembled bytes in this bank.\n");
+  if(n<b->ranges) g_string_append_printf(rs,"Showing first %u of %u ranges. Counts include all ranges.\n",n,b->ranges);
+  gtk_text_buffer_set_text(ctx->range_buffer,rs->str,-1);
+  g_string_free(rs,TRUE);
 }
-
-static void show_memmap_popup(GtkWindow *parent, AssembleFlow *flow,
-                              gboolean dark_mode) {
-  if (!flow || !flow->written_snap)
+static void heatmap_select(HeatmapCtx *ctx,unsigned bank,unsigned off) {
+  if(bank>=ctx->stats.bank_count || off>=ASM_BANK_SIZE) return;
+  gboolean changed=!ctx->shown || ctx->bank!=bank;
+  ctx->bank=bank;ctx->offset=off;ctx->shown=TRUE;
+  if(changed) {
+    ctx->updating=TRUE;
+    if(ctx->bank_select) gtk_drop_down_set_selected(GTK_DROP_DOWN(ctx->bank_select),bank);
+    ctx->updating=FALSE;
+    heatmap_update_ranges(ctx);
+    if(ctx->overview) gtk_widget_queue_draw(ctx->overview);
+  }
+  char addr[12],desc[128];
+  g_snprintf(addr,sizeof addr,"%0*X",(int)viewer_address_digits(ctx->cpu),
+      (unsigned)memmap_address(bank,off));
+  const asm_bank_t *b=ctx->image->image.banks[bank];
+  unsigned kind=memmap_byte_kind(b,off);
+  g_snprintf(desc,sizeof desc,"&%s: %02X — %s",addr,b?b->data[off]:0,
+      kind==1?"explicit code/data":kind==2?"reserve/other":"unwritten");
+  gtk_label_set_text(GTK_LABEL(ctx->selection),desc);
+  gtk_editable_set_text(GTK_EDITABLE(ctx->entry),addr);
+  gtk_widget_remove_css_class(ctx->entry,"error");
+  gtk_widget_queue_draw(ctx->detail);
+}
+static void heatmap_choose_bank(HeatmapCtx *ctx,unsigned bank) {
+  if(bank>=ctx->stats.bank_count) return;
+  const memmap_bank_stats_t *b=&ctx->stats.bank[bank];
+  heatmap_select(ctx,bank,b->written?b->first:0);
+}
+static void heatmap_bank_changed(GObject *obj,GParamSpec *pspec,gpointer data) {
+  (void)pspec;
+  HeatmapCtx *ctx=data;
+  if(!ctx->updating) heatmap_choose_bank(ctx,gtk_drop_down_get_selected(GTK_DROP_DOWN(obj)));
+}
+static void heatmap_overview_pressed(GtkGestureClick *g,int n,double x,double y,gpointer data) {
+  (void)n;
+  HeatmapCtx *ctx=data;
+  GtkWidget *w=gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(g));
+  unsigned bank;
+  if(memmap_grid_hit(x,y,gtk_widget_get_width(w),gtk_widget_get_height(w),16,&bank))
+    heatmap_choose_bank(ctx,bank);
+}
+static void heatmap_detail_pressed(GtkGestureClick *g,int n,double x,double y,gpointer data) {
+  (void)n;
+  HeatmapCtx *ctx=data;
+  GtkWidget *w=gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(g));
+  unsigned off;
+  if(memmap_grid_hit(x-MAP_LEFT,y-MAP_TOP,gtk_widget_get_width(w)-MAP_LEFT,
+                   gtk_widget_get_height(w)-MAP_TOP,256,&off))
+    heatmap_select(ctx,ctx->bank,off);
+}
+static void heatmap_address_enter(GtkEntry *entry,gpointer data) {
+  HeatmapCtx *ctx=data;
+  uint32_t addr;
+  if(!viewer_parse_address(gtk_editable_get_text(GTK_EDITABLE(entry)),ctx->cpu,&addr)) {
+    gtk_widget_add_css_class(GTK_WIDGET(entry),"error");
+    gtk_label_set_text(GTK_LABEL(ctx->selection),"Invalid hexadecimal address.");
     return;
-
-  GtkWidget *win = gtk_window_new();
-  gtk_window_set_transient_for(GTK_WINDOW(win), parent);
-  gtk_window_set_modal(GTK_WINDOW(win), FALSE);
-  gtk_window_set_title(GTK_WINDOW(win), "Memory Map");
-  gtk_window_set_default_size(GTK_WINDOW(win), 560, 480);
-  apply_window_dark_hint(win, dark_mode);
-
-  /* Borrow written_explicit_snap (instructions + data, no .res fills) for the
-     heatmap — falls back to written_snap if explicit tracking wasn't available */
-  HeatmapCtx *ctx = g_new0(HeatmapCtx, 1);
-  ctx->written_snap = flow->written_explicit_snap
-                          ? flow->written_explicit_snap
-                          : flow->written_snap;
-  ctx->range_count = flow->range_count < 64 ? flow->range_count : 64;
-  /* First written page for auto-scroll */
-  ctx->scroll_to_page =
-      (flow->range_count > 0) ? (flow->ranges[0].start >> 8) : -1;
-  for (int i = 0; i < ctx->range_count; i++) {
-    ctx->ranges[i].start = flow->ranges[i].start;
-    ctx->ranges[i].end = flow->ranges[i].end;
-    ctx->ranges[i].count = flow->ranges[i].count;
   }
-  g_object_set_data_full(G_OBJECT(win), "heatmap_ctx", ctx, g_free);
-
-  GtkWidget *vbox = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
-  gtk_widget_set_margin_top(vbox, 8);
-  gtk_widget_set_margin_bottom(vbox, 8);
-  gtk_widget_set_margin_start(vbox, 8);
-  gtk_widget_set_margin_end(vbox, 8);
-
-  /* Legend label */
-  GtkWidget *lbl =
-      gtk_label_new("64KB address space.  Each row = one page (256 bytes)."
-                    "  Blue = bytes written by assembler.");
-  gtk_label_set_xalign(GTK_LABEL(lbl), 0.0f);
-  gtk_label_set_wrap(GTK_LABEL(lbl), TRUE);
-
-  /* Y-axis label strip (40px wide x 1024px tall) */
-  GtkWidget *yaxis = gtk_drawing_area_new();
-  gtk_drawing_area_set_content_width(GTK_DRAWING_AREA(yaxis), 40);
-  gtk_drawing_area_set_content_height(GTK_DRAWING_AREA(yaxis), 1024);
-  gtk_widget_set_hexpand(yaxis, FALSE);
-  gtk_widget_set_vexpand(yaxis, FALSE);
-  gtk_drawing_area_set_draw_func(GTK_DRAWING_AREA(yaxis), heatmap_yaxis_draw_cb,
-                                 NULL, NULL);
-
-  /* Heatmap drawing area: 4px per byte = 1024x1024 */
-  GtkWidget *da = gtk_drawing_area_new();
-  gtk_drawing_area_set_content_width(GTK_DRAWING_AREA(da), 1024);
-  gtk_drawing_area_set_content_height(GTK_DRAWING_AREA(da), 1024);
-  gtk_widget_set_hexpand(da, TRUE);
-  gtk_widget_set_vexpand(da, FALSE);
-  gtk_drawing_area_set_draw_func(GTK_DRAWING_AREA(da), heatmap_draw_cb, ctx,
-                                 NULL);
-
-  /* Side-by-side: Y-axis strip + heatmap, both scroll together */
-  GtkWidget *hmap_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
-  gtk_box_append(GTK_BOX(hmap_row), yaxis);
-  gtk_box_append(GTK_BOX(hmap_row), da);
-
-  /* Wrap in a scrolled window with fixed height */
-  GtkWidget *da_sc = gtk_scrolled_window_new();
-  gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(da_sc), GTK_POLICY_NEVER,
-                                 GTK_POLICY_AUTOMATIC);
-  gtk_widget_set_size_request(da_sc, -1, 220);
-  gtk_widget_set_hexpand(da_sc, TRUE);
-  gtk_widget_set_vexpand(da_sc, FALSE);
-  gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(da_sc), hmap_row);
-  /* Store scroll target on the widget and schedule an idle-time scroll */
-  g_object_set_data(G_OBJECT(da_sc), "scroll_to_page",
-                    GINT_TO_POINTER(ctx->scroll_to_page));
-  g_idle_add(heatmap_scroll_idle, da_sc);
-
-  /* Scrollable range table */
-  GtkWidget *sc = gtk_scrolled_window_new();
-  gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(sc), GTK_POLICY_NEVER,
-                                 GTK_POLICY_AUTOMATIC);
-  gtk_widget_set_size_request(sc, -1, 140);
-  gtk_widget_set_vexpand(sc, TRUE);
-
-  GtkWidget *rtv = gtk_text_view_new();
-  gtk_text_view_set_editable(GTK_TEXT_VIEW(rtv), FALSE);
-  gtk_text_view_set_monospace(GTK_TEXT_VIEW(rtv), TRUE);
-  gtk_widget_set_hexpand(rtv, TRUE);
-
-  GtkTextBuffer *rtb = gtk_text_view_get_buffer(GTK_TEXT_VIEW(rtv));
-  GString *rs = g_string_new(NULL);
-  g_string_append_printf(rs, "  %-16s  %-16s  %s\n", "Start", "End", "Bytes");
-  g_string_append(rs, "  ----------------------------------------\n");
-  uint32_t total = 0;
-  for (int i = 0; i < flow->range_count; i++) {
-    g_string_append_printf(
-        rs, "  &%04X            &%04X            %u byte%s\n",
-        flow->ranges[i].start, flow->ranges[i].end, flow->ranges[i].count,
-        flow->ranges[i].count == 1 ? "" : "s");
-    total += flow->ranges[i].count;
+  heatmap_select(ctx,addr>>16,addr&0xffffu);
+}
+static void heatmap_open_viewer(GtkButton *button,gpointer data) {
+  (void)button;
+  HeatmapCtx *ctx=data;
+  uint32_t addr;
+  if(!viewer_parse_address(gtk_editable_get_text(GTK_EDITABLE(ctx->entry)),ctx->cpu,&addr)) {
+    heatmap_address_enter(GTK_ENTRY(ctx->entry),ctx);
+    return;
   }
-  g_string_append(rs, "  ----------------------------------------\n");
-  g_string_append_printf(
-      rs, "  Total                             %u byte%s in %d range%s\n",
-      total, total == 1 ? "" : "s", flow->range_count,
-      flow->range_count == 1 ? "" : "s");
-  gtk_text_buffer_set_text(rtb, rs->str, -1);
-  g_string_free(rs, TRUE);
-  gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(sc), rtv);
+  heatmap_select(ctx,addr>>16,addr&0xffffu);
+  mem_view_open_image(ctx->app,NULL,ctx->image,ctx->cpu,ctx->source_6502u,
+      ctx->profile_undoc,addr,ctx->name);
+}
 
-  /* Close button */
-  GtkWidget *btn_close = gtk_button_new_with_label("Close");
-  g_signal_connect_swapped(btn_close, "clicked", G_CALLBACK(gtk_window_destroy),
-                           win);
-  GtkWidget *btn_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
-  gtk_widget_set_halign(btn_row, GTK_ALIGN_END);
-  gtk_box_append(GTK_BOX(btn_row), btn_close);
+static void show_memmap_popup(GtkWindow *parent,const MemMapSource *source,
+                              gboolean dark_mode) {
+  if(!source || !source->image || !source->stats.written) return;
+  HeatmapCtx *ctx=g_new0(HeatmapCtx,1);
+  ctx->app=source->app;ctx->image=viewer_image_ref(source->image);
+  ctx->cpu=source->cpu;ctx->source_6502u=source->source_6502u;
+  ctx->profile_undoc=source->profile_undoc;
+  ctx->name=g_strdup(source->name);
+  ctx->stats=source->stats;
+  GtkWidget *win=gtk_window_new();
+  gtk_window_set_transient_for(GTK_WINDOW(win),parent);
+  gtk_window_set_destroy_with_parent(GTK_WINDOW(win),TRUE);
+  char *base=g_path_get_basename(ctx->name);
+  char *title=g_strdup_printf("Memory Map — %s (assembled snapshot)",base);
+  gtk_window_set_title(GTK_WINDOW(win),title);
+  g_free(title);g_free(base);
+  gtk_window_set_default_size(GTK_WINDOW(win),ctx->cpu==ASM_CPU_65816?1000:690,740);
+  apply_window_dark_hint(win,dark_mode);
+  if(ctx->app->app) gtk_application_add_window(ctx->app->app,GTK_WINDOW(win));
+  g_object_set_data_full(G_OBJECT(win),"heatmap_ctx",ctx,heatmap_ctx_free);
 
-  gtk_box_append(GTK_BOX(vbox), lbl);
-  gtk_box_append(GTK_BOX(vbox), da_sc);
-  gtk_box_append(GTK_BOX(vbox), sc);
-  gtk_box_append(GTK_BOX(vbox), btn_row);
-  gtk_window_set_child(GTK_WINDOW(win), vbox);
+  GtkWidget *root=gtk_box_new(GTK_ORIENTATION_VERTICAL,8);
+  gtk_widget_set_margin_start(root,8);gtk_widget_set_margin_end(root,8);
+  gtk_widget_set_margin_top(root,8);gtk_widget_set_margin_bottom(root,8);
+  char text[256];
+  g_snprintf(text,sizeof text,"%u / %u bytes (%.2f%%) · %u/%u occupied banks · %u physical ranges\n%u explicit · %u reserve/other",
+      ctx->stats.written,ctx->stats.bank_count*ASM_BANK_SIZE,
+      100.0*ctx->stats.written/(ctx->stats.bank_count*ASM_BANK_SIZE),
+      ctx->stats.occupied,ctx->stats.bank_count,ctx->stats.ranges,
+      ctx->stats.explicit_count,ctx->stats.written-ctx->stats.explicit_count);
+  GtkWidget *summary=gtk_label_new(text);
+  gtk_label_set_xalign(GTK_LABEL(summary),0);
+  gtk_label_set_wrap(GTK_LABEL(summary),TRUE);
+  gtk_box_append(GTK_BOX(root),summary);
+  GtkWidget *legend=gtk_label_new("Blue: explicit code/data   •   Amber: reserve/other   •   Dark: unwritten");
+  gtk_label_set_xalign(GTK_LABEL(legend),0);gtk_label_set_wrap(GTK_LABEL(legend),TRUE);
+  gtk_box_append(GTK_BOX(root),legend);
+
+  GtkWidget *body=gtk_box_new(GTK_ORIENTATION_HORIZONTAL,12);
+  gtk_widget_set_vexpand(body,TRUE);
+  if(ctx->cpu==ASM_CPU_65816) {
+    GtkWidget *side=gtk_box_new(GTK_ORIENTATION_VERTICAL,6);
+    gtk_box_append(GTK_BOX(side),gtk_label_new("Banks 00–FF (select a bank)"));
+    ctx->overview=gtk_drawing_area_new();
+    gtk_drawing_area_set_content_width(GTK_DRAWING_AREA(ctx->overview),320);
+    gtk_drawing_area_set_content_height(GTK_DRAWING_AREA(ctx->overview),320);
+    gtk_drawing_area_set_draw_func(GTK_DRAWING_AREA(ctx->overview),heatmap_overview_draw,ctx,NULL);
+    GtkGesture *g=gtk_gesture_click_new();
+    gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(g),1);
+    g_signal_connect(g,"pressed",G_CALLBACK(heatmap_overview_pressed),ctx);
+    gtk_widget_add_controller(ctx->overview,GTK_EVENT_CONTROLLER(g));
+    gtk_box_append(GTK_BOX(side),ctx->overview);
+    GtkStringList *banks=gtk_string_list_new(NULL);
+    for(unsigned b=0;b<ASM_BANK_COUNT;b++) {
+      char label[64];
+      g_snprintf(label,sizeof label,"%02X — %u bytes",b,ctx->stats.bank[b].written);
+      gtk_string_list_append(banks,label);
+    }
+    ctx->bank_select=gtk_drop_down_new(G_LIST_MODEL(banks),NULL);
+    gtk_box_append(GTK_BOX(side),ctx->bank_select);
+    g_signal_connect(ctx->bank_select,"notify::selected",G_CALLBACK(heatmap_bank_changed),ctx);
+    gtk_box_append(GTK_BOX(body),side);
+  }
+  GtkWidget *right=gtk_box_new(GTK_ORIENTATION_VERTICAL,6);
+  gtk_widget_set_hexpand(right,TRUE);gtk_widget_set_vexpand(right,TRUE);
+  ctx->bank_info=gtk_label_new("");
+  gtk_label_set_xalign(GTK_LABEL(ctx->bank_info),0);
+  gtk_label_set_wrap(GTK_LABEL(ctx->bank_info),TRUE);
+  gtk_box_append(GTK_BOX(right),ctx->bank_info);
+  ctx->detail=gtk_drawing_area_new();
+  gtk_drawing_area_set_content_width(GTK_DRAWING_AREA(ctx->detail),530);
+  gtk_drawing_area_set_content_height(GTK_DRAWING_AREA(ctx->detail),360);
+  gtk_widget_set_hexpand(ctx->detail,TRUE);gtk_widget_set_vexpand(ctx->detail,TRUE);
+  gtk_drawing_area_set_draw_func(GTK_DRAWING_AREA(ctx->detail),heatmap_detail_draw,ctx,NULL);
+  GtkGesture *g=gtk_gesture_click_new();
+  gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(g),1);
+  g_signal_connect(g,"pressed",G_CALLBACK(heatmap_detail_pressed),ctx);
+  gtk_widget_add_controller(ctx->detail,GTK_EVENT_CONTROLLER(g));
+  gtk_box_append(GTK_BOX(right),ctx->detail);
+  ctx->selection=gtk_label_new("");
+  gtk_label_set_xalign(GTK_LABEL(ctx->selection),0);
+  gtk_box_append(GTK_BOX(right),ctx->selection);
+  GtkWidget *row=gtk_box_new(GTK_ORIENTATION_HORIZONTAL,8);
+  gtk_box_append(GTK_BOX(row),gtk_label_new("Address (hex)"));
+  ctx->entry=gtk_entry_new();
+  gtk_widget_set_tooltip_text(ctx->entry,"Enter a physical hexadecimal address and press Enter");
+  g_signal_connect(ctx->entry,"activate",G_CALLBACK(heatmap_address_enter),ctx);
+  gtk_box_append(GTK_BOX(row),ctx->entry);
+  GtkWidget *open=gtk_button_new_with_label("Open in Memory Viewer");
+  gtk_widget_set_tooltip_text(open,"Inspect this assembled snapshot without modifying the source tab");
+  g_signal_connect(open,"clicked",G_CALLBACK(heatmap_open_viewer),ctx);
+  gtk_box_append(GTK_BOX(row),open);
+  gtk_box_append(GTK_BOX(right),row);
+
+  GtkWidget *sc=gtk_scrolled_window_new();
+  gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(sc),GTK_POLICY_AUTOMATIC,GTK_POLICY_AUTOMATIC);
+  gtk_widget_set_size_request(sc,-1,105);
+  GtkWidget *tv=gtk_text_view_new();
+  gtk_text_view_set_editable(GTK_TEXT_VIEW(tv),FALSE);
+  gtk_text_view_set_monospace(GTK_TEXT_VIEW(tv),TRUE);
+  gtk_text_view_set_cursor_visible(GTK_TEXT_VIEW(tv),FALSE);
+  ctx->range_buffer=gtk_text_view_get_buffer(GTK_TEXT_VIEW(tv));
+  gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(sc),tv);
+  gtk_box_append(GTK_BOX(right),sc);
+  gtk_box_append(GTK_BOX(body),right);
+  gtk_box_append(GTK_BOX(root),body);
+  GtkWidget *close=gtk_button_new_with_label("Close");
+  gtk_widget_set_halign(close,GTK_ALIGN_END);
+  g_signal_connect_swapped(close,"clicked",G_CALLBACK(gtk_window_destroy),win);
+  gtk_box_append(GTK_BOX(root),close);
+  gtk_window_set_child(GTK_WINDOW(win),root);
+  heatmap_choose_bank(ctx,ctx->image->image.min_written>>16);
   gtk_window_present(GTK_WINDOW(win));
 }
 
@@ -17495,10 +17897,8 @@ static void show_listing_window(AppState *s, const char *title,
 
   // Optionally stash the assembled memory context so the listing window can
   // launch the Save Binary flow on demand.
-  g_object_set_data(G_OBJECT(win), "assemble_flow", flow);
-  g_object_set_data(G_OBJECT(win), "app_state", s);
-  g_signal_connect(win, "close-request", G_CALLBACK(listing_close_request_cb),
-                   NULL);
+  g_object_set_data_full(G_OBJECT(win),"assemble_flow",flow,release_listing_flow);
+  g_object_set_data(G_OBJECT(win),"app_state",s);
 
   // Close on Escape.
   GtkEventController *keys = gtk_event_controller_key_new();
@@ -17540,10 +17940,15 @@ static void show_listing_window(AppState *s, const char *title,
     btn_save = gtk_button_new_with_label("Save Binary");
     g_signal_connect(btn_save, "clicked",
                      G_CALLBACK(listing_save_binary_clicked), win);
-    if (flow->written_snap && flow->range_count > 0) {
+    if (flow->image && flow->map_stats.written) {
       btn_memmap = gtk_button_new_with_label("Memory Map");
-      g_object_set_data(G_OBJECT(btn_memmap), "assemble_flow", flow);
-      g_object_set_data(G_OBJECT(btn_memmap), "app_state", s);
+      MemMapSource *source=g_new0(MemMapSource,1);
+      source->app=s;source->image=viewer_image_ref(flow->image);
+      source->cpu=flow->cpu;source->source_6502u=flow->source_6502u;
+      source->profile_undoc=flow->profile_undoc;
+      source->name=g_strdup(flow->file?flow->file:"Assembly");
+      source->stats=flow->map_stats;
+      g_object_set_data_full(G_OBJECT(btn_memmap),"map-source",source,memmap_source_free);
       g_signal_connect(btn_memmap, "clicked",
                        G_CALLBACK(listing_memmap_clicked), win);
     }
@@ -17565,6 +17970,7 @@ static void show_listing_window(AppState *s, const char *title,
     GtkWidget *btn_emu = gtk_button_new_with_label("▶  Emulate");
     g_signal_connect(btn_emu, "clicked",
                      G_CALLBACK(listing_emulate_clicked), win);
+    gtk_widget_set_sensitive(btn_emu,flow->image && flow->image->image.has_bytes);
     gtk_box_append(GTK_BOX(buttons), btn_emu);
   }
 #endif
@@ -17682,31 +18088,14 @@ typedef struct {
   const char *file;
   const char *text;
   asm_settings_t *st;
-  uint8_t *mem;
-  uint8_t *written;
-  uint8_t *written_explicit; /* only set for non-.res emissions (memory map) */
-  gboolean clear_mem;
-  uint16_t *min_written;
-  uint16_t *max_written;
-  uint16_t *out_start;
-  uint16_t *out_end;
+  asm_image_t *image;
   diags_t *diags;
+  gboolean ok;
 } AssembleCaptureCtx;
 
-/* Assembly thread function: runs the assembler pipeline and stores the result.
- */
 static void assemble_capture_fn(void *ud) {
-  AssembleCaptureCtx *c = (AssembleCaptureCtx *)ud;
-  if (!c)
-    return;
-  if (c->clear_mem && c->mem && c->written) {
-    memset(c->mem, 0, 65536);
-    memset(c->written, 0, 65536);
-  }
-  (void)asm_assemble(c->file, c->text, c->st, NULL, NULL, c->mem, c->written,
-                     c->written_explicit,
-                     c->min_written, c->max_written, c->out_start, c->out_end,
-                     c->diags);
+  AssembleCaptureCtx *c=ud;
+  if(c) c->ok=asm_assemble_image(c->file,c->text,c->st,NULL,NULL,c->image,c->diags);
 }
 
 static char *make_suggested_bin_path(const char *src_path,
@@ -17728,30 +18117,25 @@ static char *make_suggested_bin_path(const char *src_path,
   return out;
 }
 
-/* Write mem[start..end_inclusive] to path.
- * ret: TRUE on success, FALSE with *err set on failure */
-static gboolean write_bin_range(const char *path, const uint8_t *mem,
-                                uint16_t start, uint16_t end_inclusive,
-                                GError **err) {
-  if (!path || !mem)
-    return FALSE;
-  FILE *f = fopen(path, "wb");
-  if (!f) {
-    if (err)
-      *err = g_error_new(g_quark_from_static_string("6502caed"), 1,
-                         "Failed to open output file");
+/* Write a physical inclusive range without flattening the image. */
+static gboolean write_bin_range(const AssembleFlow *flow,uint32_t start,uint32_t end,GError **err) {
+  if(!flow || !flow->image || !flow->out_bin_path || start>end || end>viewer_limit(flow->cpu)) return FALSE;
+  /* The retained image protects the source and every include/import. */
+  const char *path=flow->out_bin_path;
+  if(asm_paths_same_file(flow->file,path) ||
+      asm_image_output_conflicts(&flow->image->image,path)) {
+    if(err) *err=g_error_new_literal(g_quark_from_static_string("6502caed"),1,"Output path refers to an assembly input");
     return FALSE;
   }
-  size_t count = (size_t)((uint32_t)end_inclusive - (uint32_t)start + 1u);
-  if (fwrite(mem + start, 1, count, f) != count) {
-    fclose(f);
-    if (err)
-      *err = g_error_new(g_quark_from_static_string("6502caed"), 2,
-                         "Failed to write output file");
+  FILE *fp=g_fopen(path,"wb");
+  if(!fp) {
+    if(err) *err=g_error_new_literal(g_quark_from_static_string("6502caed"),1,"Failed to open output file");
     return FALSE;
   }
-  fclose(f);
-  return TRUE;
+  gboolean ok=asm_image_write_binary(fp,&flow->image->image,start,end);
+  if(fclose(fp)!=0) ok=FALSE;
+  if(!ok && err) *err=g_error_new_literal(g_quark_from_static_string("6502caed"),2,"Failed to write complete binary; output may be incomplete");
+  return ok;
 }
 
 /* Show a modal error dialog with msg. */
@@ -17778,7 +18162,8 @@ typedef enum {
   BIN_RANGE_ASSEMBLED = 1001,
   BIN_RANGE_SPECIFIED = 1002,
   BIN_RANGE_FULL = 1003,
-  BIN_RANGE_16K = 1004
+  BIN_RANGE_16K = 1004,
+  BIN_RANGE_BANK0 = 1005
 } BinRangeChoice;
 
 static void specified_range_response(GtkDialog *dlg, int resp, gpointer ud);
@@ -17798,29 +18183,29 @@ static void range_choice_response(GtkDialog *dlg, int resp, gpointer ud) {
     return;
   }
 
-  uint16_t start = 0, end = 0xFFFF;
+  uint32_t start=0,end=viewer_limit(f->cpu);
 
   if (resp == BIN_RANGE_FULL) {
     start = 0;
-    end = 0xFFFF;
+    end = viewer_limit(f->cpu);
+  } else if (resp == BIN_RANGE_BANK0) {
+    start=0; end=0xffffu;
   } else if (resp == BIN_RANGE_16K) {
     /* 16KB from assembly start address */
     start = f->min_written;
-    end = (uint16_t)(start + 0x3FFF);
-    /* clamp to address space */
-    if (end < start)
-      end = 0xFFFF;
+    end=start+0x3fffu;
+    if(end>viewer_limit(f->cpu)) end=viewer_limit(f->cpu);
   } else if (resp == BIN_RANGE_ASSEMBLED) {
     start = f->min_written;
     end = f->max_written;
-    if (end < start) {
+    if (!f->image->image.has_bytes) {
       start = 0;
       end = 0;
     }
   } else if (resp == BIN_RANGE_SPECIFIED) {
     start = f->min_written;
     end = f->max_written;
-    if (end < start) {
+    if (!f->image->image.has_bytes) {
       start = 0;
       end = 0;
     }
@@ -17842,15 +18227,12 @@ static void range_choice_response(GtkDialog *dlg, int resp, gpointer ud) {
     GtkWidget *e1 = gtk_entry_new();
     GtkWidget *e2 = gtk_entry_new();
 
-    gtk_entry_set_max_length(GTK_ENTRY(e1), 4);
-    gtk_entry_set_max_length(GTK_ENTRY(e2), 4);
 
-    g_signal_connect(e1, "changed", G_CALLBACK(sanitize_hex_entry), NULL);
-    g_signal_connect(e2, "changed", G_CALLBACK(sanitize_hex_entry), NULL);
+
 
     char buf1[8], buf2[8];
-    g_snprintf(buf1, sizeof(buf1), "%04X", start);
-    g_snprintf(buf2, sizeof(buf2), "%04X", end);
+    g_snprintf(buf1, sizeof(buf1), "%0*X", (int)viewer_address_digits(f->cpu),(unsigned)start);
+    g_snprintf(buf2, sizeof(buf2), "%0*X", (int)viewer_address_digits(f->cpu),(unsigned)end);
 
     gtk_editable_set_text(GTK_EDITABLE(e1), buf1);
     gtk_editable_set_text(GTK_EDITABLE(e2), buf2);
@@ -17874,7 +18256,7 @@ static void range_choice_response(GtkDialog *dlg, int resp, gpointer ud) {
   }
 
   GError *err = NULL;
-  if (!write_bin_range(f->out_bin_path, f->mem, start, end, &err)) {
+  if (!write_bin_range(f,start,end,&err)) {
     const char *em =
         (err && err->message) ? err->message : "Failed to write binary";
     show_error(f->app, em);
@@ -17885,70 +18267,11 @@ static void range_choice_response(GtkDialog *dlg, int resp, gpointer ud) {
   }
 
   char msg[256];
-  g_snprintf(msg, sizeof(msg), "Wrote %s (%04X..%04X)", f->out_bin_path, start,
-             end);
+  g_snprintf(msg, sizeof(msg), "Wrote %s (%0*X..%0*X)", f->out_bin_path,(int)viewer_address_digits(f->cpu),(unsigned)start,(int)viewer_address_digits(f->cpu),(unsigned)end);
   show_info(f->app, msg);
   assemble_flow_free(f);
 }
 
-// static void specified_range_response(GtkDialog *dlg, int resp, gpointer ud) {
-//   AssembleFlow *f = (AssembleFlow *)ud;
-//   GtkWidget *e1 = (GtkWidget *)g_object_get_data(G_OBJECT(dlg), "e1");
-//   GtkWidget *e2 = (GtkWidget *)g_object_get_data(G_OBJECT(dlg), "e2");
-
-//   if (resp == GTK_RESPONSE_CANCEL || resp == GTK_RESPONSE_DELETE_EVENT) {
-//     gtk_window_destroy(GTK_WINDOW(dlg));
-//     assemble_flow_free(f);
-//     return;
-//   }
-
-//   const char *t1 = gtk_editable_get_text(GTK_EDITABLE(e1));
-//   const char *t2 = gtk_editable_get_text(GTK_EDITABLE(e2));
-
-//   uint16_t start = 0, end = 0;
-
-//   if (!parse_u16_hexish(t1, &start)) {
-//     show_error(f->app,
-//                "Invalid START address. Must be hex and between 0000 and
-//                FFFF");
-//     gtk_window_destroy(GTK_WINDOW(dlg));
-//     assemble_flow_free(f);
-//     return;
-//   }
-//   if (!parse_u16_hexish(t2, &end)) {
-//     show_error(f->app,
-//                "Invalid END address. Must be hex and between 0000 and FFFF");
-//     gtk_window_destroy(GTK_WINDOW(dlg));
-//     assemble_flow_free(f);
-//     return;
-//   }
-//   if (end < start) {
-//     show_error(f->app, "Invalid range. END  address is before START");
-//     gtk_window_destroy(GTK_WINDOW(dlg));
-//     assemble_flow_free(f);
-//     return;
-//   }
-
-//   gtk_window_destroy(GTK_WINDOW(dlg));
-
-//   GError *err = NULL;
-//   if (!write_bin_range(f->out_bin_path, f->mem, start, end, &err)) {
-//     const char *em =
-//         (err && err->message) ? err->message : "Failed to write binary";
-//     show_error(f->app, em);
-//     if (err)
-//       g_error_free(err);
-//     assemble_flow_free(f);
-//     return;
-//   }
-
-//   char msg[256];
-//   g_snprintf(msg, sizeof(msg), "Wrote %s (%04X..%04X)", f->out_bin_path,
-//   start,
-//              end);
-//   show_info(f->app, msg);
-//   assemble_flow_free(f);
-// }
 
 static void specified_range_response(GtkDialog *dlg, int resp, gpointer ud) {
   AssembleFlow *f = (AssembleFlow *)ud;
@@ -17964,20 +18287,20 @@ static void specified_range_response(GtkDialog *dlg, int resp, gpointer ud) {
   const char *t1 = gtk_editable_get_text(GTK_EDITABLE(e1));
   const char *t2 = gtk_editable_get_text(GTK_EDITABLE(e2));
 
-  uint16_t start = 0, end = 0;
+  uint32_t start=0,end=0;
 
   /* START parse */
-  if (!parse_u16_hexish(t1, &start)) {
+  if (!viewer_parse_address(t1,f->cpu,&start)) {
     show_error(f->app,
-               "Invalid START address.\nUse 1–4 hex digits (0000–FFFF).");
+               f->cpu==ASM_CPU_65816?"Invalid START address (000000–FFFFFF).":"Invalid START address (0000–FFFF).");
     gtk_window_destroy(GTK_WINDOW(dlg));
     assemble_flow_free(f);
     return;
   }
 
   /* END parse */
-  if (!parse_u16_hexish(t2, &end)) {
-    show_error(f->app, "Invalid END address.\nUse 1–4 hex digits (0000–FFFF).");
+  if (!viewer_parse_address(t2,f->cpu,&end)) {
+    show_error(f->app, f->cpu==ASM_CPU_65816?"Invalid END address (000000–FFFFFF).":"Invalid END address (0000–FFFF).");
     gtk_window_destroy(GTK_WINDOW(dlg));
     assemble_flow_free(f);
     return;
@@ -17994,7 +18317,7 @@ static void specified_range_response(GtkDialog *dlg, int resp, gpointer ud) {
   gtk_window_destroy(GTK_WINDOW(dlg));
 
   GError *err = NULL;
-  if (!write_bin_range(f->out_bin_path, f->mem, start, end, &err)) {
+  if (!write_bin_range(f,start,end,&err)) {
     const char *em =
         (err && err->message) ? err->message : "Failed to write binary";
     show_error(f->app, em);
@@ -18005,8 +18328,7 @@ static void specified_range_response(GtkDialog *dlg, int resp, gpointer ud) {
   }
 
   char msg[256];
-  g_snprintf(msg, sizeof(msg), "Wrote %s (%04X..%04X)", f->out_bin_path, start,
-             end);
+  g_snprintf(msg, sizeof(msg), "Wrote %s (%0*X..%0*X)", f->out_bin_path,(int)viewer_address_digits(f->cpu),(unsigned)start,(int)viewer_address_digits(f->cpu),(unsigned)end);
   show_info(f->app, msg);
 
   assemble_flow_free(f);
@@ -18020,17 +18342,19 @@ static void range_prompt_and_save(AssembleFlow *f) {
   gtk_window_set_transient_for(GTK_WINDOW(q), f->app->win);
   gtk_window_set_modal(GTK_WINDOW(q), TRUE);
   gtk_dialog_add_button(GTK_DIALOG(q), "Cancel", GTK_RESPONSE_CANCEL);
-  gtk_dialog_add_button(GTK_DIALOG(q), "Assembled range", BIN_RANGE_ASSEMBLED);
+  if(f->image->image.has_bytes) gtk_dialog_add_button(GTK_DIALOG(q), "Assembled range", BIN_RANGE_ASSEMBLED);
   gtk_dialog_add_button(GTK_DIALOG(q), "Specify range...", BIN_RANGE_SPECIFIED);
-  gtk_dialog_add_button(GTK_DIALOG(q), "Entire 64KB", BIN_RANGE_FULL);
+  gtk_dialog_add_button(GTK_DIALOG(q), f->cpu==ASM_CPU_65816?"Entire 16 MiB":"Entire 64KB", BIN_RANGE_FULL);
+  if(f->cpu==ASM_CPU_65816) gtk_dialog_add_button(GTK_DIALOG(q), "64KB (bank 00 only)", BIN_RANGE_BANK0);
   /* 16KB from assembly start — only shown when range is known */
-  if (f->max_written >= f->min_written) {
+  if (f->image->image.has_bytes) {
     char lbl16[32];
-    g_snprintf(lbl16, sizeof(lbl16), "16KB from &%04X", f->min_written);
+    g_snprintf(lbl16, sizeof(lbl16), "16KB from &%0*X",(int)viewer_address_digits(f->cpu),(unsigned)f->min_written);
     gtk_dialog_add_button(GTK_DIALOG(q), lbl16, BIN_RANGE_16K);
   }
-  dialog_add_default_keys(q, BIN_RANGE_ASSEMBLED, GTK_RESPONSE_CANCEL);
-  gtk_dialog_set_default_response(GTK_DIALOG(q), BIN_RANGE_ASSEMBLED);
+  int def=f->image->image.has_bytes?BIN_RANGE_ASSEMBLED:BIN_RANGE_SPECIFIED;
+  dialog_add_default_keys(q,def,GTK_RESPONSE_CANCEL);
+  gtk_dialog_set_default_response(GTK_DIALOG(q),def);
   g_signal_connect(q, "response", G_CALLBACK(range_choice_response), f);
   gtk_window_present(GTK_WINDOW(q));
 }
@@ -18165,7 +18489,7 @@ static void action_check(GSimpleAction *action, GVariant *param,
   }
 
   runner_result_t rr = {0};
-  runner_opts_t ropts = {.allow_undoc = s->allow_undoc ? true : false};
+  runner_opts_t ropts = {.allow_undoc = s->allow_undoc ? true : false,.banked_check=true};
   run_check_ex(file, &rr, &ropts);
 
   /* Convert runner results into core diags_t for the Problems panel.
@@ -18189,8 +18513,13 @@ static void action_check(GSimpleAction *action, GVariant *param,
 }
 
 static void assemble_source_flow(AppState *s, gboolean emulate_after) {
-  if (!s || !s->buf)
+  if (!s || !s->buf) return;
+  EditorDoc *owner=app_get_active_doc(s);
+  if(!owner) return;
+  if(owner->mem_view) {
+    show_error(s,"Close this tab's Memory Viewer before assembling again.");
     return;
+  }
 
   /* ---- Multi-tab: offer "Assemble Project" vs "Assemble This Tab" ---- */
   const char *asm_file = (s->path && s->path[0]) ? s->path : NULL;
@@ -18283,6 +18612,7 @@ static void assemble_source_flow(AppState *s, gboolean emulate_after) {
 
   /* -------------------------------------------------------------------- */
 
+  if(app_get_active_doc(s)!=owner || owner->mem_view) {g_free(project_text);g_free(project_file);return;}
   /* Determine what file and text to assemble. */
   const char *file = project_file ? project_file
                    : (asm_file    ? asm_file : "(buffer)");
@@ -18309,12 +18639,14 @@ static void assemble_source_flow(AppState *s, gboolean emulate_after) {
   src.len = strlen(text);
   AssembleFlow *f = (AssembleFlow *)g_malloc0(sizeof(AssembleFlow));
   f->source_text = g_strdup(text);
-  source_strip_comments_preserve_layout(&src);
   f->app = s;
   diags_init(&f->diags);
+  source_cpu_profile_t profile=source_cpu_profile_read(src.text,file,&f->diags);
+  source_strip_comments_preserve_layout(&src);
 
   defs_t defs;
   defs_init(&defs);
+  if(profile.cpu)defs_set(&defs,"cpu",profile.cpu);
 
   char hex_prefix = '\0';
   char bin_prefix = '\0';
@@ -18338,14 +18670,11 @@ static void assemble_source_flow(AppState *s, gboolean emulate_after) {
 
   asm_settings_t st;
   memset(&st, 0, sizeof(st));
-  st.cpu = cpu_from_preproc_defs(&defs);
-  f->cpu = st.cpu;
-  {
-    const char *_cv = defs_get((defs_t *)&defs, sv_from_cstr("cpu"));
-    f->source_6502u = _cv && strcmp(_cv, "6502u") == 0;
-    st.allow_undoc = f->source_6502u || s->allow_undoc;
-  }
-
+  const char *cv=defs_get(&defs,sv_from_cstr("cpu"));
+  f->profile_undoc=1+source_cpu_profile_resolve(&profile,cv,file,s->allow_undoc,&st.cpu,&st.allow_undoc,&f->diags);
+  f->cpu=st.cpu;
+  f->source_6502u=st.cpu==ASM_CPU_6502 && (f->profile_undoc?st.allow_undoc:cv&&!strcmp(cv,"6502u"));
+  
   // Match CLI defaults for the BBC-style stdout trace.
   // If left zeroed, several fields default to "off" and the output becomes
   // confusing (e.g. missing addr/bytes columns).
@@ -18369,32 +18698,18 @@ static void assemble_source_flow(AppState *s, gboolean emulate_after) {
   st.sym_stdout = false;
   st.sym_path = NULL;
 
-  f->mem = (uint8_t *)g_malloc0(65536);
-  f->written = (uint8_t *)g_malloc0(65536);
-  uint8_t *written_explicit_buf = (uint8_t *)g_malloc0(65536);
-  f->min_written = 0xFFFF; /* sentinel: emit_u8 only updates when addr < minw */
-  f->max_written = 0;
-  uint16_t out_start = 0, out_end = 0;
-
-  // Capture stdout produced by asm_assemble (the BBC-style trace).
-  char *lst = NULL;
-  if (pp) {
-    AssembleCaptureCtx c;
-    memset(&c, 0, sizeof(c));
-    c.file = file;
-    c.text = pp;
-    c.st = &st;
-    c.mem = f->mem;
-    c.written = f->written;
-    c.written_explicit = written_explicit_buf;
-    c.clear_mem = f->app ? f->app->asm_clear_mem : TRUE;
-    c.min_written = &f->min_written;
-    c.max_written = &f->max_written;
-    c.out_start = &out_start;
-    c.out_end = &out_end;
-    c.diags = &f->diags;
-    lst = capture_stdout_run(assemble_capture_fn, &c);
+  f->image=viewer_image_new();
+  char *lst=NULL;
+  if(!f->image) diag_addf(&f->diags,DIAG_ERROR,file,1,1,1,"out of memory creating assembly image");
+  if (pp && f->image && !diags_has_errors(&f->diags)) {
+    AssembleCaptureCtx c={.file=file,.text=pp,.st=&st,.image=&f->image->image,.diags=&f->diags};
+    lst=capture_stdout_run(assemble_capture_fn,&c);
+    f->assembled=c.ok;
+    if(!c.ok && !diags_has_errors(&f->diags))
+      diag_addf(&f->diags,DIAG_ERROR,file,1,1,1,"assembly failed");
   }
+  if(!f->assembled && !diags_has_errors(&f->diags))
+    diag_addf(&f->diags,DIAG_ERROR,file,1,1,1,"assembly did not complete");
 
   char *dmsg = format_diags(&f->diags);
 
@@ -18421,75 +18736,40 @@ static void assemble_source_flow(AppState *s, gboolean emulate_after) {
   /* Update the bottom Problems panel from this assemble's diagnostics. */
   problems_set_from_diags(s, &f->diags);
 
-  if (!has_err && f->mem) {
-    memcpy(s->mem_image, f->mem, 65536);
-    s->mem_valid = TRUE;
-    s->mem_dirty = FALSE;
-    s->mem_cpu = f->cpu;
-    s->mem_6502u = f->source_6502u;
-    s->mem_asm_valid = FALSE;
-    if (f->min_written <= f->max_written) {
-      s->mem_asm_start = f->min_written;
-      s->mem_asm_valid = TRUE;
+  uint32_t _nbytes=0,all_ranges=0;
+  if(!has_err && f->image) {
+    const asm_image_t *im=&f->image->image;
+    viewer_image_unref(owner->mem_image);
+    owner->mem_image=viewer_image_ref(f->image);
+    owner->mem_cpu=f->cpu;
+    owner->mem_6502u=f->source_6502u;
+    owner->mem_profile_undoc=f->profile_undoc;
+    if(!owner->mem_last_addr_valid || owner->mem_last_addr>viewer_limit(f->cpu)) {
+      owner->mem_last_addr=im->has_bytes?im->min_written:0;
+      owner->mem_last_addr_valid=TRUE;
     }
+    f->min_written=im->has_bytes?im->min_written:0;
+    f->max_written=im->has_bytes?im->max_written:0;
+    memmap_analyse(f->image,f->cpu,&f->map_stats);
+    _nbytes=f->map_stats.written;
+    all_ranges=f->map_stats.ranges;
 #ifdef ED_BUILD_SIM
-    /* Update snapshot on any open simulator window so Reload ROM
-     * picks up the freshly assembled binary */
-    {
-      GtkWindow *simwin_gtk = (GtkWindow *)g_object_get_data(
-          G_OBJECT(s->app), "active_sim_window");
-      if (simwin_gtk && GTK_IS_WINDOW(simwin_gtk)) {
-        GBytes *snap = g_bytes_new(s->mem_image, 65536);
-        g_object_set_data_full(G_OBJECT(simwin_gtk), "mem_snapshot",
-                               snap, (GDestroyNotify)g_bytes_unref);
-        g_object_set_data(G_OBJECT(simwin_gtk), "mem_snapshot_6502u",
-                          GINT_TO_POINTER(s->mem_6502u));
-      }
+    /* A successful assembly replaces only the pending immutable reload
+       snapshot. The running emulator is unchanged until explicit Reload. */
+    GtkWindow *simwin_gtk=g_object_get_data(G_OBJECT(s->app),"active_sim_window");
+    if(simwin_gtk && GTK_IS_WINDOW(simwin_gtk) && im->has_bytes) {
+      sim_win_t *target=g_object_get_data(G_OBJECT(simwin_gtk),"sim-owner");
+      queue_sim_assembly(target,f);
     }
 #endif
   }
-
-  /* Count bytes emitted and compute contiguous ranges for memory-map popup */
-  uint32_t _nbytes = 0;
-  f->range_count = 0;
-  if (!has_err && f->written) {
-    int _in = 0;
-    for (int _i = 0; _i <= 65535; _i++) {
-      if (f->written[_i]) {
-        _nbytes++;
-        if (!_in && f->range_count < 64) {
-          f->ranges[f->range_count].start = (uint16_t)_i;
-          f->ranges[f->range_count].count = 0;
-          _in = 1;
-        }
-        if (f->range_count < 64)
-          f->ranges[f->range_count].count++;
-      } else if (_in) {
-        f->ranges[f->range_count].end = (uint16_t)(_i - 1);
-        f->range_count++;
-        _in = 0;
-      }
-    }
-    if (_in && f->range_count < 64) {
-      f->ranges[f->range_count].end = 0xFFFF;
-      f->range_count++;
-    }
-    f->asm_bytes = _nbytes;
-    f->written_snap = (uint8_t *)g_malloc(65536);
-    if (f->written_snap)
-      memcpy(f->written_snap, f->written, 65536);
-    f->written_explicit_snap = (uint8_t *)g_malloc(65536);
-    if (f->written_explicit_snap)
-      memcpy(f->written_explicit_snap, written_explicit_buf, 65536);
-  }
-  g_free(written_explicit_buf);
   char _wtbuf[80];
   if (has_err) {
     g_snprintf(_wtbuf, sizeof(_wtbuf), "Assemble (with errors)");
   } else {
     g_snprintf(_wtbuf, sizeof(_wtbuf),
-               "Assemble OK \xe2\x80\x94 %u bytes in %d range%s", _nbytes,
-               f->range_count, f->range_count == 1 ? "" : "s");
+               "Assemble OK \xe2\x80\x94 %u bytes in %u range%s", _nbytes,
+               all_ranges, all_ranges == 1 ? "" : "s");
   }
   const char *wtitle = _wtbuf;
   if (has_err) {
@@ -18503,7 +18783,7 @@ static void assemble_source_flow(AppState *s, gboolean emulate_after) {
     if (_nbytes == 0) {
       show_error(s, "The source assembled without emitting any code or data.");
     } else {
-      launch_simulator(s, f->file, f->source_text);
+      launch_simulator(s,f);
     }
     assemble_flow_free(f);
     return;
@@ -18512,8 +18792,11 @@ static void assemble_source_flow(AppState *s, gboolean emulate_after) {
   (void)emulate_after;
 #endif
 
-  // On success, keep the assembled memory context alive until the user either
-  // clicks "Save Binary" (which launches the save flow) or closes the window.
+  // On success, the listing retains its own assembly snapshot until closed.
+  if(viewer_image_banked(f->image)) {
+    char *note=g_strconcat(f->listing_text,"\nBanked assembly: Memory Viewer, Memory Map, Save Binary and Emulate support all assembled banks.\n",NULL);
+    g_free(f->listing_text);f->listing_text=note;
+  }
   show_listing_window(s, wtitle, f->listing_text, f);
 }
 
@@ -21163,12 +21446,21 @@ static void install_actions_and_shortcuts(AppState *s) {
     g_action_map_add_action(G_ACTION_MAP(s->app), G_ACTION(ra));
     g_object_unref(ra);
   }
+  add_action(s->app, "clear_recent", G_CALLBACK(action_clear_recent), s);
+  add_action(s->app, "show_recent_history", G_CALLBACK(action_show_recent_history), s);
+  {
+    GSimpleAction *ra = g_simple_action_new("clear_recent_item", G_VARIANT_TYPE_STRING);
+    g_signal_connect(ra, "activate", G_CALLBACK(action_clear_recent_item), s);
+    g_action_map_add_action(G_ACTION_MAP(s->app), G_ACTION(ra));
+    g_object_unref(ra);
+  }
   add_action(s->app, "new", G_CALLBACK(action_new), s);
   add_action(s->app, "save", G_CALLBACK(action_save), s);
   add_action(s->app, "save_as", G_CALLBACK(action_save_as), s);
   add_action(s->app, "help", G_CALLBACK(action_help), s);
   add_action(s->app, "profileguide", G_CALLBACK(action_profile_guide), s);
   add_action(s->app, "instref", G_CALLBACK(action_instruction_ref), s);
+  add_action(s->app, "emulated_hardware", G_CALLBACK(action_emulated_hardware), s);
   add_action(s->app, "dref", G_CALLBACK(action_directive_ref), s);
   add_action(s->app, "about", G_CALLBACK(action_about), s);
   add_action(s->app, "config_files", G_CALLBACK(action_config_files), s);
@@ -21227,6 +21519,17 @@ static void install_actions_and_shortcuts(AppState *s) {
   add_action(s->app, "comment_align_col", G_CALLBACK(action_comment_align_col),
              s);
   add_action(s->app, "quit", G_CALLBACK(action_quit), s);
+  add_action(s->app, "tab_close", G_CALLBACK(action_tab_close), s);
+  add_action(s->app, "tab_close_left", G_CALLBACK(action_tab_close), s);
+  add_action(s->app, "tab_close_right", G_CALLBACK(action_tab_close), s);
+  add_action(s->app, "tab_close_others", G_CALLBACK(action_tab_close), s);
+  add_action(s->app, "tab_close_all", G_CALLBACK(action_tab_close), s);
+  add_action(s->app, "tab_reopen", G_CALLBACK(action_tab_reopen), s);
+  tab_actions_update(s, gtk_notebook_get_current_page(s->notebook));
+  gtk_application_set_accels_for_action(s->app, "app.tab_close",
+                                        (const char *[]){"<Primary>w", NULL});
+  gtk_application_set_accels_for_action(s->app, "app.tab_reopen",
+                                        (const char *[]){"<Primary><Shift>t", NULL});
 #ifdef ED_BUILD_SIM
   add_action(s->app, "simulator", G_CALLBACK(action_simulator), s);
 #endif
@@ -21275,6 +21578,17 @@ static void install_actions_and_shortcuts(AppState *s) {
     GSimpleAction *a = g_simple_action_new_stateful(
         "asm_clear_mem", NULL, g_variant_new_boolean(s->asm_clear_mem));
     g_signal_connect(a, "activate", G_CALLBACK(action_toggle_asm_clear_mem), s);
+    g_action_map_add_action(G_ACTION_MAP(s->app), G_ACTION(a));
+    g_object_unref(a);
+  }
+
+  /* Personal hardware security policy: default FALSE, no project override. */
+  s->suppress_hardware_security_warnings = hardware_security_load();
+  {
+    GSimpleAction *a = g_simple_action_new_stateful(
+        "suppress_hardware_security_warnings", NULL,
+        g_variant_new_boolean(s->suppress_hardware_security_warnings));
+    g_signal_connect(a, "activate", G_CALLBACK(action_toggle_hardware_security), s);
     g_action_map_add_action(G_ACTION_MAP(s->app), G_ACTION(a));
     g_object_unref(a);
   }
@@ -21669,21 +21983,24 @@ static void on_activate(GtkApplication *app, gpointer user_data) {
   s->app = app;
 
   gtk_source_init();
+  startup_log(s, "GTK source initialised");
 
-  // Load colour overrides (if present) before any buffers/tags are created.
-  colors_set_defaults(s);
-  colors_load_from_exe_dir(s);
-
-  // Load persisted preferences (project / exe / user config dir — first wins).
+  /* Load preferences first, then the correct colour palette just once.
+   * Apply CSS before realising the document widgets. */
   gtk_prefs_defaults(s);
   gtk_prefs_load(s);
-  gtk_prefs_defaults(s); /* fill any still-missing after load */
-  apply_font_css(s);     /* apply loaded/default font */
+  gtk_prefs_defaults(s);
+  startup_load_session(s);
+  startup_log(s, "preferences and session list loaded");
 
-  /* Reload colours now that dark_mode is known from prefs, so the correct
-   * [dark] or [light] section is applied. */
   colors_set_defaults(s);
   colors_load_from_exe_dir(s);
+  GtkSettings *settings = gtk_settings_get_default();
+  if (settings)
+    g_object_set(settings, "gtk-application-prefer-dark-theme", s->dark_mode, NULL);
+  apply_theme_css(s);
+  apply_font_css(s);
+  startup_log(s, "theme ready");
 
   s->win = GTK_WINDOW(gtk_application_window_new(app));
   gtk_window_set_default_size(s->win, s->win_width > 0 ? s->win_width : 1100,
@@ -21698,27 +22015,14 @@ static void on_activate(GtkApplication *app, gpointer user_data) {
   gtk_header_bar_set_title_widget(s->hdr, GTK_WIDGET(s->title));
   gtk_window_set_titlebar(s->win, GTK_WIDGET(s->hdr));
 
-  /* Tabbed editor */
+  /* Tabbed editor: notebook retains page ownership; a wrapping FlowBox
+     handles tab presentation and drag reordering. */
   s->notebook = GTK_NOTEBOOK(gtk_notebook_new());
-  gtk_notebook_set_scrollable(s->notebook, TRUE);
-
-  /* Stash AppState on the notebook so tab callbacks (close/+) can find it. */
+  gtk_notebook_set_show_tabs(s->notebook, FALSE);
+  gtk_notebook_set_show_border(s->notebook, FALSE);
   g_object_set_data(G_OBJECT(s->notebook), "app-state", s);
-
-  /* Far-right '+' action button (stays at the end even if tabs are reordered).
-   */
-  GtkWidget *plus = gtk_button_new_with_label("+");
-  gtk_widget_add_css_class(plus, "flat");
-  gtk_widget_set_tooltip_text(plus, "New Tab");
-  g_signal_connect(plus, "clicked", G_CALLBACK(tab_plus_clicked), s);
-  gtk_notebook_set_action_widget(s->notebook, plus, GTK_PACK_END);
-
-  g_signal_connect(s->notebook, "page-added",
-                   G_CALLBACK(on_notebook_pages_changed), s);
-  g_signal_connect(s->notebook, "page-removed",
-                   G_CALLBACK(on_notebook_pages_changed), s);
-  g_signal_connect(s->notebook, "page-reordered",
-                   G_CALLBACK(on_notebook_pages_changed), s);
+  GtkWidget *tab_bar = tab_strip_new(s);
+  g_signal_connect_after(s->notebook, "page-reordered", G_CALLBACK(tab_reordered), s);
 
   s->docs = g_ptr_array_new_with_free_func((GDestroyNotify)app_doc_destroy);
   /* First doc */
@@ -21729,28 +22033,16 @@ static void on_activate(GtkApplication *app, gpointer user_data) {
   /* Activate first doc so existing code paths use s->buf/s->view etc */
   s->active_doc = NULL;
   app_activate_doc(s, d0);
+  startup_log(s, "initial editor ready");
 
-  g_signal_connect(s->notebook, "switch-page",
-                   G_CALLBACK(on_notebook_switch_page), s);
-  g_signal_connect(s->notebook, "page-added",
-                   G_CALLBACK(on_notebook_pages_changed), s);
-  g_signal_connect(s->notebook, "page-removed",
-                   G_CALLBACK(on_notebook_pages_changed), s);
-  g_signal_connect(s->notebook, "page-reordered",
-                   G_CALLBACK(on_notebook_pages_changed), s);
+  g_signal_connect_after(s->notebook, "switch-page",
+                         G_CALLBACK(on_notebook_switch_page), s);
 
-  gtk_source_view_set_show_line_numbers(s->view,
-                                        FALSE); /* FoldLineNums handles this */
-  gtk_source_view_set_highlight_current_line(s->view, FALSE);
-  gtk_text_view_set_monospace(GTK_TEXT_VIEW(s->view), TRUE);
-  // Ensure an insertion cursor is visible (some CSS/themes can make the
-  // default caret effectively invisible).
-  gtk_text_view_set_cursor_visible(GTK_TEXT_VIEW(s->view), TRUE);
-
-  /* Apply editor prefs loaded from file. */
-  apply_editor_prefs(s);
-
-  GtkWidget *scroller = GTK_WIDGET(s->notebook);
+  GtkWidget *scroller = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+  gtk_box_append(GTK_BOX(scroller), tab_bar);
+  gtk_widget_set_hexpand(GTK_WIDGET(s->notebook), TRUE);
+  gtk_widget_set_vexpand(GTK_WIDGET(s->notebook), TRUE);
+  gtk_box_append(GTK_BOX(scroller), GTK_WIDGET(s->notebook));
   gtk_widget_set_vexpand(scroller, TRUE);
   gtk_widget_set_hexpand(scroller, TRUE);
 
@@ -21768,8 +22060,14 @@ static void on_activate(GtkApplication *app, gpointer user_data) {
 
   GMenuModel *model = build_menubar_model(s);
   GtkWidget *menubar = gtk_popover_menu_bar_new_from_model(model);
+  s->recent_rows = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+  g_object_ref_sink(s->recent_rows);
+  if (!gtk_popover_menu_bar_add_child(GTK_POPOVER_MENU_BAR(menubar),
+                                      s->recent_rows, "recent-history") &&
+      !recent_attach_rows(menubar, s->recent_rows))
+    recent_install_fallback(s, model);
+  g_object_unref(s->recent_rows); /* submenu or fallback dialog owns the rows */
   g_object_unref(model);
-
   GtkWidget *vbox = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
   gtk_box_append(GTK_BOX(vbox), menubar);
 
@@ -21861,42 +22159,45 @@ static void on_activate(GtkApplication *app, gpointer user_data) {
   // shown.
   gtk_widget_grab_focus(GTK_WIDGET(s->view));
 
-  g_signal_connect(s->buf, "notify::modified", G_CALLBACK(on_modified_changed),
-                   s);
-  g_signal_connect(s->buf, "changed", G_CALLBACK(on_buffer_changed), s);
   g_signal_connect(s->buf, "insert-text", G_CALLBACK(on_buf_insert_text), s);
   g_signal_connect(s->buf, "delete-range", G_CALLBACK(on_buf_delete_range), s);
 
   g_signal_connect(s->buf, "notify::cursor-position",
                    G_CALLBACK(on_cursor_moved), s);
 
-  /* dark_mode was loaded from prefs above (defaults to TRUE if key absent). */
-  s->css = NULL;
-
   install_actions_and_shortcuts(s);
-  apply_theme(s); // apply CSS + prefer-dark-theme
-  set_title(s);
-  schedule_highlight(s);
-
-  gtk_window_present(s->win);
-  gtk_widget_grab_focus(GTK_WIDGET(s->view));
-
-  /* Reopen files from last session — after window is fully presented
-     so all signals and widgets are initialised. */
-  session_load(s);
-  recent_files_load(s);
   recent_menu_rebuild(s);
+  startup_log(s, "menus and actions ready");
+  apply_window_dark_hint(GTK_WIDGET(s->win), s->dark_mode);
+  apply_current_line_tag(s);
+  set_title(s);
+
+  if (s->startup_paths)
+    startup_suspend_actions(s);
+  else
+    schedule_highlight(s);
+
+  if (s->startup_paths || s->startup_timing)
+    s->startup_tick_id = gtk_widget_add_tick_callback(GTK_WIDGET(s->win),
+                                         startup_first_frame, s, NULL);
+
+  startup_log(s, "window ready to present");
+  gtk_window_present(s->win);
+  if (!s->startup_paths)
+    gtk_widget_grab_focus(GTK_WIDGET(s->view));
 }
 
 int main(int argc, char **argv) {
   AppState st = (AppState){0};
+  st.startup_started_us = g_get_monotonic_time();
+  st.startup_timing = g_strcmp0(g_getenv("CAED_STARTUP_TIMING"), "1") == 0;
+  st.startup_highlight_pending = st.startup_timing;
 
   st.problems_enabled = TRUE;
   st.problems_user_hidden = FALSE;
 
   diags_init(&st.sem_diags);
   diags_init(&st.asm_diags);
-  st.mem_image = g_malloc0(65536);
 
   GtkApplication *app = gtk_application_new(NULL, G_APPLICATION_DEFAULT_FLAGS);
   if (!app) {
@@ -21907,6 +22208,9 @@ int main(int argc, char **argv) {
   g_signal_connect(app, "activate", G_CALLBACK(on_activate), &st);
   int rc = g_application_run(G_APPLICATION(app), argc, argv);
 
+  recent_history_clear(st.recent_files, RECENT_FILES_MAX, g_free);
+  g_queue_clear_full(&st.closed_tabs, closed_tab_free);
+  g_clear_object(&st.recent_menu);
   g_clear_object(&st.last_source_folder);
   if (st.path)
     g_free(st.path);
@@ -21919,8 +22223,6 @@ int main(int argc, char **argv) {
   fold_map_free(&st.fold_map);
   diags_free(&st.sem_diags);
   diags_free(&st.asm_diags);
-  if (st.mem_image)
-    g_free(st.mem_image);
   g_object_unref(app);
 
   gtk_source_finalize();

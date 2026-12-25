@@ -9,9 +9,9 @@
 /* sd.c — SD card SPI mode 0 emulation
  *
  * Implements the SD SPI command set sufficient for FAT filesystem access:
- *   CMD0, CMD8, CMD9, CMD10, CMD12, CMD16, CMD17, CMD18,
+ *   CMD0, CMD1, CMD6, CMD8, CMD9, CMD10, CMD12, CMD13, CMD16, CMD17, CMD18,
  *   CMD24, CMD25, CMD32/33/38, CMD55, CMD58, CMD59,
- *   ACMD13, ACMD22, ACMD23, ACMD41, ACMD51
+ *   ACMD13, ACMD22, ACMD23, ACMD41, ACMD42, ACMD51
  *
  * Timing (strict mode):
  *   Command responses retain their byte-based delay.
@@ -24,7 +24,12 @@ static uint64_t timing_cycles(const sd_t *sd, uint32_t us);
 #include <stdlib.h>
 #include <stdio.h>
 #include <sys/stat.h>
-#ifndef _WIN32
+#include <stdatomic.h>
+#ifdef _WIN32
+#include <windows.h>
+#include <winioctl.h>
+#include <io.h>
+#else
 #include <fcntl.h>
 #include <unistd.h>
 #endif
@@ -61,6 +66,168 @@ static bool image_seek(FILE *fp, uint64_t offset) {
 #endif
 }
 
+/* Preserve full image offsets on 32-bit Windows hosts too. */
+static int64_t image_tell(FILE *fp) {
+#ifdef _WIN32
+    return _ftelli64(fp);
+#else
+    return (int64_t)ftello(fp);
+#endif
+}
+static int64_t image_size(FILE *fp) {
+#ifdef _WIN32
+    if (_fseeki64(fp,0,SEEK_END)!=0) return -1;
+#else
+    if (fseeko(fp,0,SEEK_END)!=0) return -1;
+#endif
+    return image_tell(fp);
+}
+
+/* Copy the already-open stream, not its pathname. Do not publish a successful
+ * copy of a shortened or extended image. Restore the caller's stream position. */
+static bool copy_image_stream(FILE *in, uint64_t bytes, const char *dest) {
+    if (!in || !dest || !*dest || bytes>INT64_MAX) return false;
+    if (fflush(in)!=0) return false;
+    int64_t pos=image_tell(in);
+    if (pos<0) return false;
+    int64_t size=image_size(in);
+    if (size<0 || (uint64_t)size!=bytes || !image_seek(in,0)) {
+        (void)image_seek(in,(uint64_t)pos);
+        return false;
+    }
+    FILE *out=fopen(dest,"wbx");
+    bool created=out!=NULL;
+    bool ok=created;
+    if (created) {
+        unsigned char buf[65536];
+        for (uint64_t remain=bytes; remain && ok;) {
+            size_t n=remain>sizeof(buf)?sizeof(buf):(size_t)remain;
+            ok=fread(buf,1,n,in)==n && fwrite(buf,1,n,out)==n;
+            remain-=n;
+        }
+        if (ok) ok=fgetc(in)==EOF && !ferror(in);
+        if (fclose(out)!=0) ok=false;
+    }
+    clearerr(in);
+    if (!image_seek(in,(uint64_t)pos)) ok=false;
+    if (created && !ok) remove(dest);
+    return ok;
+}
+
+
+/* On Windows a seek beyond EOF is not sufficient to guarantee a sparse
+ * file. Require NTFS/ReFS sparse support for very large formatted images,
+ * rather than filling the host disk synchronously. */
+static bool image_extend_zero(FILE *fp, uint64_t size) {
+#ifdef _WIN32
+    DWORD returned;
+    HANDLE handle=(HANDLE)_get_osfhandle(_fileno(fp));
+    bool sparse=handle!=INVALID_HANDLE_VALUE &&
+        DeviceIoControl(handle,FSCTL_SET_SPARSE,NULL,0,NULL,0,&returned,NULL);
+    if (!sparse && size>SD_SDHC_MAX_BYTES) return false;
+#endif
+    return size && image_seek(fp,size-1) && fputc(0,fp)!=EOF;
+}
+
+/* No file or pathname is used for a RAM image. All transfers remain
+ * range checked, including erase and partial SDSC blocks. */
+static bool card_read(sd_t *sd,uint64_t offset,void *buf,size_t n) {
+    if (!sd_inserted(sd) || offset>sd->capacity || n>sd->capacity-offset) return false;
+    if (sd->ram) { memcpy(buf,sd->ram+(size_t)offset,n); return true; }
+    return image_seek(sd->fp,offset) && fread(buf,1,n,sd->fp)==n;
+}
+static bool card_write(sd_t *sd,uint64_t offset,const void *buf,size_t n) {
+    if (!sd_inserted(sd) || sd->read_only || offset>sd->capacity || n>sd->capacity-offset) return false;
+    if (sd->ram) { memcpy(sd->ram+(size_t)offset,buf,n); return true; }
+    return image_seek(sd->fp,offset) && fwrite(buf,1,n,sd->fp)==n;
+}
+static bool card_flush(sd_t *sd) { return sd->ram || (sd->fp && fflush(sd->fp)==0); }
+
+static _Atomic uint64_t ram_reserved;
+#ifdef __linux__
+/* Read cgroup limits at the process's group and its ancestors. Standard
+ * cgroup mount paths only; never accept a source-controlled pathname. */
+static void ram_cgroup_limit(uint64_t *available,const char *root,const char *group,
+                             const char *max_name,const char *cur_name) {
+    if(!group || group[0]!='/' || strstr(group,"..")) return;
+    char path[1024], limit_path[1100], current_path[1100];
+    int n=snprintf(path,sizeof path,"%s%s",root,group);
+    if(n<0 || (size_t)n>=sizeof path) return;
+    size_t root_len=strlen(root);
+    for(;;) {
+        snprintf(limit_path,sizeof limit_path,"%s/%s",path,max_name);
+        snprintf(current_path,sizeof current_path,"%s/%s",path,cur_name);
+        FILE *max=fopen(limit_path,"r"), *cur=fopen(current_path,"r");
+        unsigned long long limit=0, used=0;
+        if(max && cur && fscanf(max,"%llu",&limit)==1 && fscanf(cur,"%llu",&used)==1) {
+            uint64_t remaining=used<limit?limit-used:0;
+            if(remaining<*available) *available=remaining;
+        }
+        if(max) fclose(max);
+        if(cur) fclose(cur);
+        if(strlen(path)<=root_len) break;
+        char *slash=strrchr(path,'/');
+        if(!slash || (size_t)(slash-path)<root_len) break;
+        *slash=0;
+    }
+}
+#endif
+static uint64_t ram_available(void) {
+#ifdef _WIN32
+    MEMORYSTATUSEX info={0}; info.dwLength=sizeof info;
+    return GlobalMemoryStatusEx(&info) ? (info.ullAvailPhys<info.ullAvailPageFile?info.ullAvailPhys:info.ullAvailPageFile) : 0;
+#elif defined(__linux__)
+    FILE *f=fopen("/proc/meminfo","r");
+    char line[256]; unsigned long long kb=0; uint64_t available=0;
+    if(f) { while(fgets(line,sizeof line,f)) {
+        if(sscanf(line,"MemAvailable: %llu kB",&kb)==1 && kb<=UINT64_MAX/1024) {
+            available=(uint64_t)kb*1024; break;
+        }
+    } fclose(f); }
+    ram_cgroup_limit(&available,"/sys/fs/cgroup","/","memory.max","memory.current");
+    ram_cgroup_limit(&available,"/sys/fs/cgroup/memory","/","memory.limit_in_bytes","memory.usage_in_bytes");
+    f=fopen("/proc/self/cgroup","r");
+    if(f) {
+        char group[1024];
+        while(fgets(group,sizeof group,f)) {
+            char *first=strchr(group,':'), *second=first?strchr(first+1,':'):NULL;
+            if(!second) continue;
+            *second=0; char *name=first+1,*dir=second+1;
+            dir[strcspn(dir,"\r\n")]=0;
+            if(!*name) ram_cgroup_limit(&available,"/sys/fs/cgroup",dir,"memory.max","memory.current");
+            else if(!strcmp(name,"memory")) ram_cgroup_limit(&available,"/sys/fs/cgroup/memory",dir,"memory.limit_in_bytes","memory.usage_in_bytes");
+        }
+        fclose(f);
+    }
+    return available;
+#elif defined(_SC_AVPHYS_PAGES)
+    long pages=sysconf(_SC_AVPHYS_PAGES),size=sysconf(_SC_PAGESIZE);
+    return pages>0 && size>0 && (uint64_t)pages<=UINT64_MAX/(uint64_t)size ?
+        (uint64_t)pages*(uint64_t)size : 0;
+#else
+    return 0; /* fail closed if memory availability cannot be determined */
+#endif
+}
+bool sd_ram_memory_available(uint64_t bytes) {
+    uint64_t available=ram_available(), reserved=atomic_load(&ram_reserved);
+    return bytes && bytes<=SD_RAM_MAX_BYTES && bytes<=SIZE_MAX &&
+        reserved<=SD_RAM_TOTAL_BYTES && bytes<=SD_RAM_TOTAL_BYTES-reserved &&
+        available>=128ULL*1024*1024 && bytes<=available/4 &&
+        bytes<=available-128ULL*1024*1024;
+}
+static uint8_t *ram_allocate(uint64_t bytes) {
+    if (!sd_ram_memory_available(bytes)) return NULL;
+    uint64_t reserved=atomic_load(&ram_reserved);
+    do {
+        if (reserved>SD_RAM_TOTAL_BYTES || bytes>SD_RAM_TOTAL_BYTES-reserved) return NULL;
+    } while(!atomic_compare_exchange_weak(&ram_reserved,&reserved,reserved+bytes));
+    uint8_t *ram=calloc(1,(size_t)bytes);
+    if(!ram) atomic_fetch_sub(&ram_reserved,bytes);
+    return ram;
+}
+static void ram_release(uint8_t *ram,uint64_t bytes) {
+    if(ram) { free(ram); atomic_fetch_sub(&ram_reserved,bytes); }
+}
 
 static uint32_t transfer_len(const sd_t *sd) {
     return sd->is_sdhc ? SD_BLOCK_SIZE : sd->block_len;
@@ -68,7 +235,7 @@ static uint32_t transfer_len(const sd_t *sd) {
 
 static bool transfer_fits(const sd_t *sd, uint64_t addr) {
     uint32_t len = transfer_len(sd);
-    return sd->fp && len > 0 && len <= SD_BLOCK_SIZE &&
+    return sd_inserted(sd) && len > 0 && len <= SD_BLOCK_SIZE &&
            addr <= sd->capacity && len <= sd->capacity - addr;
 }
 
@@ -129,8 +296,8 @@ static void build_csd(sd_t *sd) {
         c[0]  = 0x40;           /* CSD_STRUCTURE=1 */
         c[1]  = 0x0E;           /* TAAC */
         c[2]  = 0x00;           /* NSAC */
-        c[3]  = 0x32;           /* TRAN_SPEED 25MHz */
-        c[4]  = 0x13;           /* CCC high */
+        c[3]  = sd->high_speed ? 0x5a : 0x32;           /* TRAN_SPEED: default / high speed */
+        c[4]  = 0x53;           /* CCC high */
         c[5]  = 0x59;           /* CCC low, READ_BL_LEN=9 (512) */
         c[6]  = 0x00;
         c[7]  = (uint8_t)((c_size >> 16) & 0x3F);
@@ -157,8 +324,8 @@ static void build_csd(sd_t *sd) {
         c[0]  = 0x00;           /* CSD_STRUCTURE=0 */
         c[1]  = 0x26;           /* TAAC */
         c[2]  = 0x00;           /* NSAC */
-        c[3]  = 0x32;           /* TRAN_SPEED */
-        c[4]  = 0x13;
+        c[3]  = sd->high_speed ? 0x5a : 0x32;           /* TRAN_SPEED */
+        c[4]  = 0x53;
         c[5]  = 0x50 | read_bl_len;
         c[6]  = 0xE0 | (uint8_t)((c_size >> 10) & 0x03);
         c[7]  = (uint8_t)((c_size >> 2) & 0xFF);
@@ -235,11 +402,71 @@ static void resp_data(sd_t *sd, uint8_t r1, const uint8_t *data, int len) {
     resp_push(sd,  crc       & 0xFF);
 }
 
+/* SCR and SD Status are deliberately conservative: no security/UHS/CMD23
+ * capabilities or guaranteed speed class are advertised by this SPI model. */
+static void build_scr(const sd_t *sd, uint8_t scr[8]) {
+    memset(scr, 0, 8);
+    scr[0] = 0x02; /* SCR structure 0, SD spec 2.0 */
+    scr[1] = 0x81; /* erased data reads as 1; one-bit interface */
+    if (sd->is_sdxc) scr[2] = 0x80; /* SD_SPEC3 */
+}
+
+static void build_sd_status(const sd_t *sd, uint8_t status[64]) {
+    memset(status, 0, 64);
+    /* DAT_BUS_WIDTH=0; normal rewritable card even if temporarily protected.
+     * Report a representative allocation unit, not a certified speed grade. */
+    unsigned au = sd->is_sdxc ? 12 : sd->capacity > (512ULL << 20) ? 9 :
+                  sd->capacity > (256ULL << 20) ? 8 :
+                  sd->capacity > (64ULL << 20) ? 7 :
+                  sd->capacity >= (16ULL << 20) ? 4 : 1;
+    status[10] = (uint8_t)(au << 4);
+    /* ERASE_SIZE/TIMEOUT=0: timing is simulator-configurable, undefined in
+     * the register. Do not claim TRIM/DISCARD or other unsupported features. */
+}
+
+/* CMD6: check (mode 0) or switch (mode 1). Only group 1 high-speed
+ * and default functions in groups 2..6 are supported. */
+static void switch_function(sd_t *sd, uint32_t arg) {
+    uint8_t status[64] = {0};
+    bool change = (arg >> 31) != 0, invalid = false;
+    unsigned requested[6], result[6];
+    if (arg & 0x7f000000u) {
+        resp_r1(sd, SD_R1_PARAM_ERR);
+        sd->state = SD_STATE_RESPONSE;
+        return;
+    }
+    for (unsigned i = 0; i < 6; ++i) {
+        requested[i] = (arg >> (4*i)) & 15;
+        if (requested[i] != 15 && requested[i] > (i == 0 ? 1u : 0u))
+            invalid = true;
+        unsigned offset = 12 - i*2;
+        status[offset] = 0x80; /* function 15 = no influence */
+        status[offset+1] = i == 0 ? 3 : 1; /* default and HS / default only */
+    }
+    for (unsigned i = 0; i < 6; ++i) {
+        unsigned current = i == 0 && sd->high_speed ? 1 : 0;
+        if (requested[i] != 15 && requested[i] > (i == 0 ? 1u : 0u))
+            result[i] = 15;
+        else if (requested[i] == 15 || (change && invalid))
+            result[i] = current;
+        else
+            result[i] = requested[i];
+        status[16-i/2] |= (uint8_t)(result[i] << ((i & 1)*4));
+    }
+    /* Synthetic maximum current of 100 mA; zero denotes invalid request. */
+    status[1] = invalid ? 0 : 100;
+    status[17] = 0; /* version 0: no asynchronous busy functions */
+    if (change && !invalid && requested[0] != 15) {
+        sd->speed_pending = true;
+        sd->pending_high_speed = requested[0] == 1;
+    }
+    resp_data(sd, SD_R1_READY, status, sizeof status);
+    sd->state = SD_STATE_RESPONSE;
+}
+
 static bool read_block(sd_t *sd) {
     uint32_t len = transfer_len(sd);
-    if (!transfer_fits(sd, sd->byte_addr) || !image_seek(sd->fp, sd->byte_addr))
-        return false;
-    if (fread(sd->block_buf, 1, len, sd->fp) != len) return false;
+    if (!transfer_fits(sd, sd->byte_addr) || !card_read(sd,sd->byte_addr,sd->block_buf,len)) return false;
     uint16_t crc = crc16(sd->block_buf, (int)len);
     sd->block_buf[len] = (uint8_t)(crc >> 8);
     sd->block_buf[len + 1] = (uint8_t)crc;
@@ -260,7 +487,7 @@ static void execute_cmd(sd_t *sd) {
     uint8_t cmd  = sd->cmd_buf[0] & 0x3F;
 
     uint32_t arg = cmd_arg(sd->cmd_buf);
-    bool is_acmd = sd->app_cmd;
+    bool is_acmd = sd->app_cmd && cmd != 0;
     sd->app_cmd = false;
 
     if ((sd->crc_enabled || cmd == 0 || cmd == 8) &&
@@ -274,7 +501,7 @@ static void execute_cmd(sd_t *sd) {
     if (is_acmd) {
         if (cmd == 41) {
             /* High-capacity cards require the host's HCS capability bit. */
-            sd->initialised = !sd->is_sdhc || (arg & 0x40000000UL) != 0;
+            sd->initialised = sd->initialised || !sd->is_sdhc || (arg & 0x40000000UL) != 0;
             resp_r1(sd, sd->initialised ? SD_R1_READY : SD_R1_IDLE);
             sd->state = SD_STATE_RESPONSE;
             return;
@@ -285,17 +512,23 @@ static void execute_cmd(sd_t *sd) {
             return;
         }
         if (cmd == 23) { /* SET_WR_BLK_ERASE_COUNT: pre-erase hint */
-            resp_r1(sd, SD_R1_READY);
+            resp_r1(sd, arg & 0xff800000u ? SD_R1_PARAM_ERR : SD_R1_READY);
+        } else if (cmd == 42) { /* SET_CLR_CARD_DETECT; signal is not on SPI bus */
+            if (arg > 1) resp_r1(sd, SD_R1_PARAM_ERR);
+            else {
+                sd->card_detect_pullup = arg != 0;
+                resp_r1(sd, SD_R1_READY);
+            }
         } else if (cmd == 22) { /* SEND_NUM_WR_BLOCKS */
             uint32_t count = sd->written_blocks;
             uint8_t data[4] = {(uint8_t)(count >> 24), (uint8_t)(count >> 16),
                                (uint8_t)(count >> 8), (uint8_t)count};
             resp_data(sd, SD_R1_READY, data, 4);
         } else if (cmd == 51) { /* SEND_SCR: SD 2.00, one-bit SPI interface */
-            uint8_t scr[8] = {0x02, 0x81, 0, 0, 0, 0, 0, 0};
+            uint8_t scr[8]; build_scr(sd, scr);
             resp_data(sd, SD_R1_READY, scr, 8);
         } else if (cmd == 13) { /* SD_STATUS: R2 then 64-byte status data */
-            uint8_t data[64] = {0};
+            uint8_t data[64]; build_sd_status(sd, data);
             resp_clear(sd);resp_push(sd, 0xFF);resp_push(sd, 0);resp_push(sd, 0);
             resp_push(sd, SD_TOKEN_START);
             for (int i = 0; i < 64; ++i) resp_push(sd, data[i]);
@@ -317,6 +550,9 @@ static void execute_cmd(sd_t *sd) {
     switch (cmd) {
     case 0:  /* CMD0 GO_IDLE_STATE */
         sd->initialised = false;
+        sd->card_detect_pullup = true;
+        sd->high_speed = sd->speed_pending = false;
+        build_csd(sd);
         sd->block_len = SD_BLOCK_SIZE;
         sd->crc_enabled = false;
         sd->status = 0;
@@ -334,8 +570,9 @@ static void execute_cmd(sd_t *sd) {
         break;
 
     case 1: /* Legacy SEND_OP_COND: supported for the SDSC model only. */
-        sd->initialised = !sd->is_sdhc;
-        resp_r1(sd, sd->is_sdhc ? (SD_R1_IDLE | SD_R1_ILLEGAL_CMD) : SD_R1_READY);
+        if (!sd->is_sdhc) sd->initialised = true;
+        resp_r1(sd, (sd->initialised ? SD_R1_READY : SD_R1_IDLE) |
+                     (sd->is_sdhc ? SD_R1_ILLEGAL_CMD : 0));
         sd->state = SD_STATE_RESPONSE;
         break;
 
@@ -355,9 +592,13 @@ static void execute_cmd(sd_t *sd) {
         sd->state = SD_STATE_RESPONSE;
         break;
 
+    case 6: /* SWITCH_FUNC (64-byte status block) */
+        switch_function(sd, arg);
+        break;
+
     case 8:  /* CMD8 SEND_IF_COND */
-        /* Check voltage range: arg should be 0x000001AA */
-        if ((arg & 0xFFF) == 0x1AA) {
+        /* VHS=1 (2.7..3.6V); echo any 8-bit check pattern. */
+        if ((arg & 0xffffff00u) == 0x00000100u) {
             resp_r7(sd, sd->initialised ? SD_R1_READY : SD_R1_IDLE, arg & 0xFFF);
         } else {
             resp_r1(sd, SD_R1_ILLEGAL_CMD);
@@ -465,7 +706,9 @@ static void execute_cmd(sd_t *sd) {
     }
 
     case 38: { /* ERASE */
-        if (sd->read_only) {
+        if (arg != 0) { /* No discard/secure erase command variants. */
+            resp_r1(sd, SD_R1_PARAM_ERR);
+        } else if (sd->read_only) {
             sd->status |= 0x20;
             resp_r1(sd, SD_R1_PARAM_ERR);
         } else if (!sd->erase_start_valid || !sd->erase_end_valid || sd->erase_end < sd->erase_start) {
@@ -525,7 +768,7 @@ void sd_set_timing(sd_t *sd, const sd_timing_t *timing) {
     if (sd->timing.read_us > 1000000) sd->timing.read_us = 1000000;
     if (sd->timing.write_us > 1000000) sd->timing.write_us = 1000000;
     if (sd->timing.erase_us > 10000000) sd->timing.erase_us = 10000000;
-    if (sd->timing.max_spi_hz > 25000000) sd->timing.max_spi_hz = 25000000;
+    if (sd->timing.max_spi_hz > SD_SPI_HIGH_HZ) sd->timing.max_spi_hz = SD_SPI_HIGH_HZ;
 }
 
 void sd_init(sd_t *sd, uint64_t cpu_hz, bool strict) {
@@ -537,6 +780,7 @@ void sd_init(sd_t *sd, uint64_t cpu_hz, bool strict) {
     sd->miso_bit  = 7;
     sd->state = SD_STATE_IDLE;
     sd->block_len = SD_BLOCK_SIZE;
+    sd->card_detect_pullup = true;
     sd->cs_last  = true;    /* CS starts high (deselected) */
     sd->sck_last = false;
     sd->resp_pos = sd->resp_len = 0;
@@ -549,9 +793,11 @@ void sd_reset(sd_t *sd) {
     bool strict = sd->strict;
     uint64_t hz = sd->cpu_hz;
     bool read_only = sd->read_only;
+    uint8_t *ram = sd->ram;
     FILE *fp = sd->fp;
     uint64_t cap = sd->capacity;
     bool sdhc = sd->is_sdhc;
+    bool sdxc = sd->is_sdxc;
     int card_mode = sd->card_mode;
     uint32_t block_len = SD_BLOCK_SIZE;
     char path[512];
@@ -568,19 +814,51 @@ void sd_reset(sd_t *sd) {
     sd->cpu_hz = hz;
     sd->read_only = read_only;
     sd->fp = fp;
+    sd->ram = ram;
     sd->capacity = cap;
     sd->is_sdhc = sdhc;
+    sd->is_sdxc = sdxc;
     sd->card_mode = card_mode;
     sd->block_len = block_len;
     memcpy(sd->image_path, path, 512);
     memcpy(sd->csd, csd, 16);
     memcpy(sd->cid, cid, 16);
+    if (sd_inserted(sd)) build_csd(sd); /* reset returns to default speed */
     sd->miso_byte     = 0xFF;
     sd->miso_bit      = 7;
     sd->state         = SD_STATE_IDLE;
     sd->block_len     = block_len;
     sd->cs_last       = true;
     sd->powerup_clocks = 0;   /* must see 74+ clocks before CMD0 */
+    sd->card_detect_pullup = true;
+}
+
+bool sd_card_size_supported(uint64_t bytes, int mode) {
+    if (mode < SD_CARD_AUTO || mode > SD_CARD_SDXC ||
+        bytes < 2048 || bytes % SD_BLOCK_SIZE) return false;
+    if (mode == SD_CARD_SDXC && bytes <= SD_SDHC_MAX_BYTES) return false;
+    /* Keep existing forced SDHC images compatible: large ones are labelled
+     * SDXC but retain exactly the same block-addressed protocol. */
+    bool block = mode == SD_CARD_SDHC || mode == SD_CARD_SDXC ||
+                 (mode == SD_CARD_AUTO && bytes > SD_SDSC_MAX_BYTES);
+    if (block) return bytes % (512ULL * 1024) == 0 && bytes <= SD_SDXC_MAX_BYTES;
+    if (bytes > SD_SDSC_MAX_BYTES) return false;
+    uint64_t unit = 1ULL << ((bytes > (1ULL << 30) ? 10 : 9) + 2);
+    unsigned mult = 0;
+    while (bytes / unit > 4096 && mult < 7) { ++mult; unit <<= 1; }
+    return bytes % unit == 0 && bytes / unit <= 4096;
+}
+
+const char *sd_card_type_name(const sd_t *sd) {
+    return sd->is_sdxc ? "SDXC" : sd->is_sdhc ? "SDHC" : "SDSC";
+}
+
+uint32_t sd_spi_limit_hz(const sd_t *sd) {
+    uint32_t limit = sd->timing.max_spi_hz;
+    if (!limit) return 0; /* preserve explicit disabled clock checking */
+    uint32_t card_limit = !sd->initialised ? 400000u :
+                         sd->high_speed ? SD_SPI_HIGH_HZ : SD_SPI_DEFAULT_HZ;
+    return limit < card_limit ? limit : card_limit;
 }
 
 bool sd_open(sd_t *sd, const char *path) {
@@ -597,34 +875,17 @@ bool sd_open(sd_t *sd, const char *path) {
     if (fseeko(f, 0, SEEK_END) != 0) { fclose(f); return false; }
     int64_t sz = (int64_t)ftello(f);
 #endif
-    if (sz < 2048 || sz % SD_BLOCK_SIZE != 0) { fclose(f); return false; }
-    bool high_capacity = sd->card_mode == 2 ||
-        (sd->card_mode == 0 && (uint64_t)sz > (2ULL << 30));
-    if (high_capacity) {
-        if ((uint64_t)sz % (512ULL * 1024) || (uint64_t)sz > (2ULL << 40)) {
-            fclose(f); return false;
-        }
-    } else {
-        if ((uint64_t)sz > (2ULL << 30)) { fclose(f); return false; }
-        unsigned read_bits = (uint64_t)sz > (1ULL << 30) ? 10 : 9;
-        uint64_t unit = 1ULL << (read_bits + 2);
-        unsigned mult = 0;
-        while ((uint64_t)sz / unit > 4096 && mult < 7) { ++mult; unit <<= 1; }
-        if ((uint64_t)sz % unit || (uint64_t)sz / unit > 4096) {
-            fclose(f); return false;
-        }
+    if (sz < 0 || !sd_card_size_supported((uint64_t)sz, sd->card_mode)) {
+        fclose(f); return false;
     }
     rewind(f);
     sd_close(sd);
     sd->fp = f;
     sd->capacity = (uint64_t)sz;
-    if (sd->card_mode == 1)
-        sd->is_sdhc = false;
-    else if (sd->card_mode == 2)
-        sd->is_sdhc = true;
-    else
-        sd->is_sdhc = (sd->capacity > 2ULL * 1024 * 1024 * 1024);
-    strncpy(sd->image_path, saved_path, sizeof(sd->image_path) - 1);
+    sd->is_sdhc = sd->card_mode == SD_CARD_SDHC || sd->card_mode == SD_CARD_SDXC ||
+                  (sd->card_mode == SD_CARD_AUTO && sd->capacity > SD_SDSC_MAX_BYTES);
+    sd->is_sdxc = sd->is_sdhc && sd->capacity > SD_SDHC_MAX_BYTES;
+    memcpy(sd->image_path, saved_path, strlen(saved_path) + 1);
 
     sd->image_path[sizeof(sd->image_path) - 1] = 0;
     build_csd(sd);
@@ -633,10 +894,58 @@ bool sd_open(sd_t *sd, const char *path) {
     return true;
 }
 
+/* A mode change reopens the file but must not change the mounted image. */
+static bool same_image_file(FILE *a, FILE *b) {
+#ifdef _WIN32
+    BY_HANDLE_FILE_INFORMATION x,y;
+    HANDLE ha=(HANDLE)_get_osfhandle(_fileno(a));
+    HANDLE hb=(HANDLE)_get_osfhandle(_fileno(b));
+    return ha!=INVALID_HANDLE_VALUE && hb!=INVALID_HANDLE_VALUE &&
+        GetFileInformationByHandle(ha,&x) && GetFileInformationByHandle(hb,&y) &&
+        x.dwVolumeSerialNumber==y.dwVolumeSerialNumber &&
+        x.nFileIndexHigh==y.nFileIndexHigh && x.nFileIndexLow==y.nFileIndexLow;
+#else
+    struct stat x,y;
+    return fstat(fileno(a),&x)==0 && fstat(fileno(b),&y)==0 &&
+        x.st_dev==y.st_dev && x.st_ino==y.st_ino;
+#endif
+}
+
+bool sd_set_read_only(sd_t *sd, bool read_only) {
+    if (sd->read_only == read_only) return true;
+    if (sd->ram) {
+        if (sd->erase_remaining) return false;
+        sd->read_only=read_only; sd_reset(sd); return true;
+    }
+    if (!sd->fp) {
+        sd->read_only = read_only;
+        return true;
+    }
+
+    /* Do not discard data still being erased or a buffered host write. */
+    if (sd->erase_remaining || (!sd->read_only && fflush(sd->fp) != 0))
+        return false;
+    FILE *next=open_image_file(sd->image_path,read_only);
+    if (!next) return false;
+    int64_t size=image_size(next);
+    if (!same_image_file(sd->fp,next) || size<0 ||
+        (uint64_t)size!=sd->capacity || !image_seek(next,0)) {
+        fclose(next);
+        return false;
+    }
+    fclose(sd->fp);
+    sd->fp=next;
+    sd->read_only=read_only;
+    sd_reset(sd);
+    return true;
+}
+
 void sd_close(sd_t *sd) {
     if (sd->fp) { fclose(sd->fp); sd->fp = NULL; }
+    ram_release(sd->ram,sd->capacity); sd->ram=NULL;
     sd->image_path[0] = '\0';
     sd->capacity = 0;
+    sd->is_sdhc = sd->is_sdxc = false;
     sd_reset(sd);
 }
 
@@ -664,17 +973,10 @@ bool sd_create(const char *path, uint64_t size_bytes) {
 bool sd_duplicate_image(const char *src, const char *dest) {
     if (!src || !dest) return false;
     FILE *in=open_image_file(src,true);
-    if (!regular_file(in)) { if(in) fclose(in); return false; }
-    FILE *out=fopen(dest,"wbx");
-    if (!out) { fclose(in); return false; }
-    unsigned char buf[65536]; size_t n; bool ok=true;
-    while ((n=fread(buf,1,sizeof buf,in))>0) {
-        if (fwrite(buf,1,n,out)!=n) { ok=false; break; }
-    }
-    if (ferror(in)) ok=false;
-    if (fclose(in)!=0) ok=false;
-    if (fclose(out)!=0) ok=false;
-    if (!ok) remove(dest);
+    if (!in) return false;
+    int64_t size=image_size(in);
+    bool ok=size>=0 && copy_image_stream(in,(uint64_t)size,dest);
+    if (fclose(in)!=0 && ok) { remove(dest); ok=false; }
     return ok;
 }
 
@@ -684,23 +986,48 @@ void sd_tick(sd_t *sd) {
     if (sd->erase_remaining && sd->cpu_cycles >= sd->erase_next_cycle) {
         uint8_t erased[4096]; memset(erased,0xff,sizeof erased);
         size_t n=sd->erase_remaining > sizeof erased ? sizeof erased : (size_t)sd->erase_remaining;
-        if (sd->read_only || !image_seek(sd->fp,sd->erase_offset) ||
-            fwrite(erased,1,n,sd->fp)!=n) {
+        if (!card_write(sd,sd->erase_offset,erased,n)) {
             sd->status |= 0x04; sd->erase_remaining=0;
         } else {
             sd->erase_offset+=n; sd->erase_remaining-=n;
-            if (!sd->erase_remaining && fflush(sd->fp)!=0) sd->status |= 0x04;
+            if (!sd->erase_remaining && !card_flush(sd)) sd->status |= 0x04;
         }
         sd->erase_next_cycle=sd->cpu_cycles+1024;
     }
 }
 
+/* Preserve elapsed simulated time across a host CPU frequency change.
+ * Timers are cycle deadlines, not wall-clock timestamps. */
+static uint64_t rescale_deadline(uint64_t deadline, uint64_t now,
+                                 uint64_t old_hz, uint64_t new_hz) {
+    if (deadline <= now) return deadline;
+    uint64_t remain=deadline-now, scaled;
+    if (remain <= UINT64_MAX/new_hz) {
+        uint64_t product=remain*new_hz;
+        scaled=product/old_hz+(product%old_hz!=0);
+    } else {
+        long double exact=(long double)remain*new_hz/old_hz;
+        if (exact >= (long double)(UINT64_MAX-now)) return UINT64_MAX;
+        scaled=(uint64_t)exact;
+        if ((long double)scaled<exact) ++scaled;
+    }
+    return scaled>UINT64_MAX-now ? UINT64_MAX : now+scaled;
+}
+
 void sd_set_cpu_hz(sd_t *sd, uint64_t cpu_hz) {
-    sd->cpu_hz = cpu_hz > 0 ? cpu_hz : 1000000;
+    uint64_t next=cpu_hz ? cpu_hz : 1000000;
+    uint64_t old=sd->cpu_hz ? sd->cpu_hz : 1000000;
+    if (old!=next) {
+        sd->read_ready=rescale_deadline(sd->read_ready,sd->cpu_cycles,old,next);
+        sd->busy_until=rescale_deadline(sd->busy_until,sd->cpu_cycles,old,next);
+        sd->erase_next_cycle=rescale_deadline(sd->erase_next_cycle,sd->cpu_cycles,old,next);
+        sd->have_sck=false; /* no cross-frequency SCK period measurement */
+    }
+    sd->cpu_hz=next;
 }
 
 int sd_miso(const sd_t *sd) {
-    if (!sd->enabled || !sd->fp)
+    if (!sd->enabled || !sd_inserted(sd) || sd->cs_last || sd->clock_fault)
         return 1;  /* MISO high = no card / idle */
 
     /* Do not globally force MISO low from busy_until here.
@@ -751,6 +1078,11 @@ static void load_next_miso(sd_t *sd) {
                 sd->miso_byte = 0xFF;
             }
         } else {
+            if (sd->speed_pending) {
+                sd->high_speed = sd->pending_high_speed;
+                sd->speed_pending = false;
+                build_csd(sd);
+            }
             sd->miso_byte = 0xFF;
             sd->state = SD_STATE_IDLE;
         }
@@ -795,7 +1127,7 @@ static void load_next_miso(sd_t *sd) {
 }
 
 int sd_update(sd_t *sd, bool cs, bool sck, bool mosi) {
-    if (!sd->enabled || !sd->fp) return 1;
+    if (!sd->enabled || !sd_inserted(sd)) return 1;
 
     bool cs_fall  = sd->cs_last  && !cs;   /* CS falling = card selected */
     bool cs_rise  = !sd->cs_last && cs;    /* CS rising  = deselected */
@@ -808,6 +1140,7 @@ int sd_update(sd_t *sd, bool cs, bool sck, bool mosi) {
     /* CS rising — deselect, reset bit counter */
     if (cs_rise) {
         sd->have_sck = sd->clock_fault = sd->read_waiting = false;
+        sd->speed_pending = false; /* incomplete CMD6 response: no switch */
 
         sd->bit_count = 0;
         sd->shift_in  = 0;
@@ -836,8 +1169,7 @@ int sd_update(sd_t *sd, bool cs, bool sck, bool mosi) {
 
     /* Over-speed transfers fail until CS is released. No wall-clock sleeps. */
     if (sck_rise) {
-        uint32_t limit = sd->timing.max_spi_hz;
-        if (!sd->initialised && limit > 400000) limit = 400000;
+        uint32_t limit = sd_spi_limit_hz(sd);
         if (sd->strict && limit && sd->have_sck &&
             sd->cpu_cycles - sd->last_sck_cycle <
                 (sd->cpu_hz + limit - 1) / limit) {
@@ -859,6 +1191,8 @@ int sd_update(sd_t *sd, bool cs, bool sck, bool mosi) {
             sd->state == SD_STATE_DATA_READ ||
             sd->state == SD_STATE_MULTI_READ) {
             /* already have data queued */
+        } else if (sd->state == SD_STATE_BUSY) {
+            load_next_miso(sd); /* do not report false ready after a CS toggle */
         } else {
             sd->miso_byte = 0xFF;
             sd->miso_bit  = 7;
@@ -938,9 +1272,8 @@ int sd_update(sd_t *sd, bool cs, bool sck, bool mosi) {
                     if (!crc_ok) {
                         resp_push(sd, SD_DATA_CRC_ERR);
                     } else if (sd->read_only || !transfer_fits(sd, sd->byte_addr) ||
-                               !image_seek(sd->fp, sd->byte_addr) ||
-                               fwrite(sd->block_buf, 1, len, sd->fp) != len ||
-                               fflush(sd->fp) != 0) {
+                               !card_write(sd,sd->byte_addr,sd->block_buf,len) ||
+                               !card_flush(sd)) {
                         sd->status |= sd->read_only ? 0x20 : 0x04;
                         resp_push(sd, SD_DATA_WRITE_ERR);
                     } else {
@@ -1032,46 +1365,77 @@ static bool image_layout(uint64_t bytes, sd_image_format_t fmt, image_layout_t *
     return false;
 }
 
-bool sd_image_format_supported(uint64_t bytes, sd_image_format_t fmt) {
-    image_layout_t l;
-    return image_layout(bytes, fmt, &l);
-}
-
 static void image_le16(uint8_t *b, unsigned o, uint16_t v) {
     b[o] = (uint8_t)v; b[o+1] = (uint8_t)(v >> 8);
 }
 static void image_le32(uint8_t *b, unsigned o, uint32_t v) {
     image_le16(b, o, (uint16_t)v); image_le16(b, o+2, (uint16_t)(v >> 16));
 }
-static bool image_sector(FILE *f, uint32_t sector, const uint8_t *b) {
-    return image_seek(f, (uint64_t)sector * 512) && fwrite(b, 1, 512, f) == 512;
+typedef struct { FILE *fp; uint8_t *ram; uint64_t bytes; } image_target_t;
+static bool image_target_write(image_target_t *f,uint64_t offset,const void *buf,size_t n) {
+    if(offset>f->bytes || n>f->bytes-offset) return false;
+    if(f->ram) { memcpy(f->ram+(size_t)offset,buf,n); return true; }
+    return image_seek(f->fp,offset) && fwrite(buf,1,n,f->fp)==n;
+}
+static bool image_target_extend(image_target_t *f,uint64_t bytes) {
+    return bytes==f->bytes && (f->ram || image_extend_zero(f->fp,bytes));
+}
+static bool image_sector(image_target_t *f, uint32_t sector, const uint8_t *b) {
+    return image_target_write(f,(uint64_t)sector*512,b,512);
 }
 
-bool sd_create_formatted(const char *path, uint64_t bytes,
-                         sd_image_format_t fmt, const char *label) {
+#include "sd_exfat.h"
+
+bool sd_image_format_supported(uint64_t bytes, sd_image_format_t fmt) {
+    if (fmt == SD_IMAGE_EXFAT) {
+        exfat_layout_t l;
+        return exfat_layout(bytes, &l);
+    }
     image_layout_t l;
-    if (!path || !*path || !image_layout(bytes, fmt, &l)) return false;
-    char vol[11]; memset(vol, ' ', sizeof(vol));
+    return image_layout(bytes, fmt, &l);
+}
+
+typedef struct {
+    image_layout_t l;
+    exfat_layout_t exfat;
+    char vol[11];
+    size_t len;
+} image_format_plan_t;
+
+/* Validate everything before opening or altering an image. */
+static bool image_format_plan(uint64_t bytes, sd_image_format_t fmt,
+                              const char *label, image_format_plan_t *plan) {
+    memset(plan, 0, sizeof(*plan));
+    if (fmt == SD_IMAGE_EXFAT ? !exfat_layout(bytes, &plan->exfat) :
+                               !image_layout(bytes, fmt, &plan->l)) return false;
+    memset(plan->vol, ' ', sizeof(plan->vol));
     if (!label || !*label) label = "NO NAME";
-    size_t len = strlen(label);
-    if (len > 11) return false;
-    for (size_t i = 0; i < len; ++i) {
+    plan->len = strlen(label);
+    if (plan->len > sizeof(plan->vol)) return false;
+    for (size_t i = 0; i < plan->len; ++i) {
         unsigned char c = (unsigned char)label[i];
         if (c < 32 || c > 126 || strchr("\"*+,./:;<=>?[\\]|", c)) return false;
-        vol[i] = (char)(c >= 'a' && c <= 'z' ? c - 'a' + 'A' : c);
+        plan->vol[i] = (char)(c >= 'a' && c <= 'z' ? c - 'a' + 'A' : c);
     }
-    /* Exclusive create: never truncate an existing image or attached card. */
-    FILE *f = fopen(path, "wbx");
-    if (!f) return false;
+    return true;
+}
+
+static bool image_write_format(image_target_t *f, uint64_t bytes, sd_image_format_t fmt,
+                               const image_format_plan_t *plan) {
+    image_layout_t l = plan->l;
+    const char *vol = plan->vol;
     bool ok = true;
     uint8_t b[512] = {0};
-    if (fmt == SD_IMAGE_RAW) {
+    if (fmt == SD_IMAGE_EXFAT) {
+        ok = exfat_format(f, bytes, &plan->exfat, vol, plan->len);
+    } else if (fmt == SD_IMAGE_RAW) {
         memset(b, 255, sizeof(b));
-        for (uint64_t left = bytes; ok && left; left -= 512)
-            ok = fwrite(b, 1, 512, f) == 512;
+        if(f->ram) memset(f->ram,255,(size_t)bytes);
+        else for (uint64_t left=bytes;ok && left;left-=512)
+            ok = fwrite(b,1,512,f->fp)==512;
     } else {
         /* Extending a new file yields zero-filled unused sectors. */
-        ok = image_seek(f, bytes - 1) && fputc(0, f) != EOF;
+        ok = image_target_extend(f, bytes);
         b[0] = 0xeb; b[1] = fmt == SD_IMAGE_FAT32 ? 0x58 : 0x3c; b[2] = 0x90;
         memcpy(b+3, "6502caEd", 8); image_le16(b,11,512); b[13]=l.spc;
         image_le16(b,14,l.reserved); b[16]=2; image_le16(b,17,l.roots);
@@ -1112,7 +1476,109 @@ bool sd_create_formatted(const char *path, uint64_t bytes,
         uint32_t root = fmt == SD_IMAGE_FAT32 ? l.data : l.reserved+2*l.fat;
         ok = ok && image_sector(f,root,b);
     }
+    return ok && (f->ram || fflush(f->fp)==0);
+}
+
+bool sd_create_formatted(const char *path, uint64_t bytes,
+                         sd_image_format_t fmt, const char *label) {
+    image_format_plan_t plan;
+    if (!path || !*path || !image_format_plan(bytes, fmt, label, &plan))
+        return false;
+    /* Exclusive create: never truncate an existing image or attached card. */
+    FILE *f = fopen(path, "wbx");
+    if (!f) return false;
+    image_target_t target={f,NULL,bytes};
+    bool ok = image_write_format(&target, bytes, fmt, &plan);
     if (fclose(f) != 0) ok = false;
     if (!ok) remove(path);
+    return ok;
+}
+
+/* Logical wipe of the currently open regular file. Truncating and extending
+ * avoids writing gigabytes of zeroes and does not follow a changed pathname.
+ * This is not secure erasure. The original size is preserved on success. */
+static bool image_clear_zero(FILE *f, uint64_t bytes) {
+#ifdef _WIN32
+    DWORD returned;
+    HANDLE handle = (HANDLE)_get_osfhandle(_fileno(f));
+    bool sparse = handle != INVALID_HANDLE_VALUE &&
+        DeviceIoControl(handle, FSCTL_SET_SPARSE, NULL, 0, NULL, 0, &returned, NULL);
+    if (!sparse && bytes > SD_SDHC_MAX_BYTES) return false;
+    if (_chsize_s(_fileno(f), 0) != 0) return false;
+    return image_seek(f, bytes - 1) && fputc(0, f) != EOF && fflush(f) == 0;
+#else
+    int fd = fileno(f);
+    return ftruncate(fd, 0) == 0 && ftruncate(fd, (off_t)bytes) == 0;
+#endif
+}
+
+static bool mounted_clear_ready(sd_t *sd) {
+    return sd_inserted(sd) && !sd->read_only && !sd->erase_remaining && sd->capacity &&
+        (sd->ram || (regular_file(sd->fp) && fflush(sd->fp)==0 && image_seek(sd->fp,0)));
+}
+
+static bool mounted_rebuild(sd_t *sd, sd_image_format_t fmt,
+                             const image_format_plan_t *plan) {
+    if (!mounted_clear_ready(sd)) return false;
+    image_target_t target={sd->fp,sd->ram,sd->capacity};
+    bool ok=true;
+    if(sd->ram) memset(sd->ram,0,(size_t)sd->capacity);
+    else ok=image_clear_zero(sd->fp,sd->capacity);
+    if(ok && plan) ok=image_write_format(&target,sd->capacity,fmt,plan);
+    if(ok && sd->fp) ok=image_seek(sd->fp,0);
+    if (!ok) {
+        /* A failed destructive operation can leave a partial image. Do not
+         * continue emulating it as a healthy card. */
+        sd_close(sd);
+        return false;
+    }
+    sd_reset(sd);
+    return true;
+}
+
+bool sd_wipe(sd_t *sd) {
+    return mounted_rebuild(sd, SD_IMAGE_RAW, NULL);
+}
+
+bool sd_format_mounted(sd_t *sd, sd_image_format_t fmt, const char *label) {
+    image_format_plan_t plan;
+    if (!sd || fmt == SD_IMAGE_RAW ||
+        !image_format_plan(sd->capacity, fmt, label, &plan)) return false;
+    return mounted_rebuild(sd, fmt, &plan);
+}
+
+/* Make the complete new image before replacing the current card. */
+bool sd_open_ram(sd_t *sd,uint64_t bytes,sd_image_format_t fmt,const char *label) {
+    image_format_plan_t plan;
+    if(!sd || !sd_card_size_supported(bytes,sd->card_mode) ||
+       !image_format_plan(bytes,fmt,label,&plan)) return false;
+    uint8_t *ram=ram_allocate(bytes);
+    if(!ram) return false;
+    image_target_t target={NULL,ram,bytes};
+    if(!image_write_format(&target,bytes,fmt,&plan)) { ram_release(ram,bytes); return false; }
+    sd_close(sd);
+    sd->ram=ram; sd->capacity=bytes;
+    sd->is_sdhc=sd->card_mode==SD_CARD_SDHC || sd->card_mode==SD_CARD_SDXC ||
+        (sd->card_mode==SD_CARD_AUTO && bytes>SD_SDSC_MAX_BYTES);
+    sd->is_sdxc=sd->is_sdhc && bytes>SD_SDHC_MAX_BYTES;
+    build_csd(sd); build_cid(sd); sd_reset(sd);
+    return true;
+}
+/* Exclusive export; never replaces an existing host image. */
+bool sd_save_mounted(const sd_t *sd,const char *dest) {
+    if(!sd_inserted(sd) || !dest || !*dest || sd->erase_remaining) return false;
+    if(!sd->ram) return copy_image_stream(sd->fp,sd->capacity,dest);
+#ifdef _WIN32
+    FILE *out=fopen(dest,"wbx");
+#else
+    int fd=open(dest,O_WRONLY|O_CREAT|O_EXCL,0600);
+    if(fd<0) return false;
+    FILE *out=fdopen(fd,"wb");
+    if(!out) {close(fd);remove(dest);return false;}
+#endif
+    if(!out) return false;
+    bool ok=fwrite(sd->ram,1,(size_t)sd->capacity,out)==sd->capacity;
+    if(fclose(out)!=0) ok=false;
+    if(!ok) remove(dest);
     return ok;
 }

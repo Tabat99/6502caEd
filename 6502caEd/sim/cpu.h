@@ -49,7 +49,7 @@ typedef struct cpu_state {
     /* CPU type */
     cpu_type_t type;
 
-    /* Cycle counter — incremented each phi2 cycle */
+    /* Instruction and wait/reset cycle total (not a bus-phase timestamp). */
     uint64_t cycles;
 
     /* Interrupt lines — set externally, polled by cpu_step */
@@ -98,7 +98,8 @@ void cpu_init(cpu_state_t *cpu, cpu_type_t type);
  * Returns number of cycles consumed (already added to cpu->cycles). */
 int cpu_step(cpu_state_t *cpu, cpu_read_fn rd, cpu_write_fn wr, void *ud);
 
-/* Reset — pulses the RESET vector */
+/* Explicit reset starts a fresh cycle counter. A reset line serviced by
+ * cpu_step instead accounts for seven cycles on the existing timeline. */
 void cpu_reset(cpu_state_t *cpu, cpu_read_fn rd, void *ud);
 
 /* Disassemble one instruction at addr into buf (max buf_len bytes).

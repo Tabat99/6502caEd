@@ -4,10 +4,126 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 #include "expr.h"
+#include "source.h"
 #include "sym.h"
 #include "util.h"
+
+void asm_image_init(asm_image_t *image) {
+  if (image) memset(image, 0, sizeof(*image));
+}
+void asm_image_free(asm_image_t *image) {
+  if (!image) return;
+  for (unsigned b=0;b<ASM_BANK_COUNT;b++) free(image->banks[b]);
+  for(size_t i=0;i<image->input_count;i++) free(image->input_paths[i]);
+  free(image->input_paths);
+  asm_image_init(image);
+}
+bool asm_image_read(const asm_image_t *image, uint32_t address,
+                    uint8_t *value, bool *written, bool *explicit_byte) {
+  if (!image || !value || address>0xffffffu) return false;
+  const asm_bank_t *b=image->banks[address>>16];
+  unsigned off=address&0xffffu;
+  *value=b?b->data[off]:0;
+  if(written) *written=b && b->written[off];
+  if(explicit_byte) *explicit_byte=b && b->explicit_bytes[off];
+  return true;
+}
+/* Canonicalize a destination that may not yet exist, resolving its parent
+ * directory on POSIX. Used for collision checks before creating outputs. */
+static char *destination_key(const char *path) {
+#ifdef _WIN32
+  DWORD need=GetFullPathNameA(path,0,NULL,NULL);
+  if(!need) return NULL;
+  char *key=malloc(need);
+  if(!key) return NULL;
+  DWORD n=GetFullPathNameA(path,need,key,NULL);
+  if(!n || n>=need) {free(key);return NULL;}
+  return key;
+#else
+  char *key=realpath(path,NULL);
+  if(key) return key;
+  char *parent=strdup(path);
+  if(!parent) return NULL;
+  char *slash=strrchr(parent,'/');
+  const char *leaf=path;
+  char *dir;
+  if(slash) {
+    leaf=path+(slash-parent)+1;
+    if(slash==parent) slash[1]=0;
+    else *slash=0;
+    dir=realpath(parent,NULL);
+  } else dir=realpath(".",NULL);
+  free(parent);
+  if(!dir) return NULL;
+  size_t dn=strlen(dir), ln=strlen(leaf);
+  if(dn>SIZE_MAX-ln-2u) {free(dir);return NULL;}
+  key=malloc(dn+ln+2u);
+  if(key) snprintf(key,dn+ln+2u,"%s%s%s",dir,dn && dir[dn-1]=='/'?"":"/",leaf);
+  free(dir);
+  return key;
+#endif
+}
+
+/* Reject direct collisions and existing filesystem aliases between the main
+ * source and output products, or between two output products. Not a sandbox:
+ * user-selected output paths can still replace other unrelated files. */
+bool asm_paths_same_file(const char *a, const char *b) {
+  if (!a || !b) return false;
+  if (!strcmp(a,b)) return true;
+#ifdef _WIN32
+  /* Windows stat inode values are not generally meaningful; compare paths
+   * case-insensitively here (native alias checks are handled below). */
+  if (_stricmp(a,b)==0) return true;
+  HANDLE ha=CreateFileA(a,0,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,
+                        NULL,OPEN_EXISTING,0,NULL);
+  HANDLE hb=CreateFileA(b,0,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,
+                        NULL,OPEN_EXISTING,0,NULL);
+  BY_HANDLE_FILE_INFORMATION ia,ib;
+  bool match=ha!=INVALID_HANDLE_VALUE && hb!=INVALID_HANDLE_VALUE &&
+             GetFileInformationByHandle(ha,&ia) && GetFileInformationByHandle(hb,&ib) &&
+             ia.dwVolumeSerialNumber==ib.dwVolumeSerialNumber &&
+             ia.nFileIndexHigh==ib.nFileIndexHigh && ia.nFileIndexLow==ib.nFileIndexLow;
+  if(ha!=INVALID_HANDLE_VALUE) CloseHandle(ha);
+  if(hb!=INVALID_HANDLE_VALUE) CloseHandle(hb);
+  if (match) return true;
+#else
+  struct stat sa,sb;
+  if (stat(a,&sa)==0 && stat(b,&sb)==0 &&
+      sa.st_dev==sb.st_dev && sa.st_ino==sb.st_ino) return true;
+#endif
+  char *ka=destination_key(a), *kb=destination_key(b);
+#ifdef _WIN32
+  bool equal=ka && kb && _stricmp(ka,kb)==0;
+#else
+  bool equal=ka && kb && strcmp(ka,kb)==0;
+#endif
+  free(ka);free(kb);
+  return equal;
+}
+
+/* A successful assembly retains its actual input paths for deferred GUI
+ * exports as well as immediate CLI products. */
+bool asm_image_output_conflicts(const asm_image_t *image,const char *path) {
+  if(!image || !path || !*path) return false;
+  for(size_t i=0;i<image->input_count;i++)
+    if(asm_paths_same_file(image->input_paths[i],path)) return true;
+  return false;
+}
+
+static uint8_t image_byte(const asm_image_t *image,uint32_t address) {
+  uint8_t value=0;
+  (void)asm_image_read(image,address,&value,NULL,NULL);
+  return value;
+}
+static bool addr_fits(int64_t value,uint32_t limit) {
+  return value>=0 && (uint64_t)value<=limit;
+}
 
 /* Parse a CPU name string and return the corresponding enum value.
  * Accepts: 6502, 6502u, 65c02, 65C02, 65816, 65c816, w65c816, 65816s.
@@ -166,6 +282,23 @@ static bool peek_char(line_cursor_t *c, char ch) {
   return (c->p < c->line_end) && (*c->p == ch);
 }
 
+/* Locate a top-level comma, ignoring character/string literals and escapes. */
+static const char *item_separator(const char *q, const char *end) {
+  int depth=0;
+  char quote=0;
+  for (; q<end; ++q) {
+    char c=*q;
+    if (quote) {
+      if (c=='\\' && q+1<end) ++q;
+      else if (c==quote) quote=0;
+    } else if (c=='"' || c=='\'') quote=c;
+    else if (c=='(') ++depth;
+    else if (c==')' && depth>0) --depth;
+    else if (c==',' && !depth) break;
+  }
+  return q;
+}
+
 /* Stage-1 parse-only pass over the preprocessed source.
  * Processes labels, directives, and operands to build the symbol table and
  * track the program counter, without emitting any code.
@@ -192,7 +325,7 @@ bool asm_parse_only(const char *file, const char *text,
   //   :+ / :- refer to next/previous anonymous label
   //   ++ / -- are ca65-style aliases for :+ / :-
   //   '@:' is accepted as an alias for ':' (ACME-style local label marker)
-  uint16_t *anon_addrs = NULL;
+  uint32_t *anon_addrs = NULL;
   size_t anon_count = 0;
   size_t anon_cap = 0;
   size_t anon_here = 0;
@@ -254,7 +387,7 @@ bool asm_parse_only(const char *file, const char *text,
         // record anonymous label address
         if (anon_count == anon_cap) {
           size_t nc = anon_cap ? (anon_cap * 2) : 32;
-          uint16_t *na = (uint16_t *)realloc(anon_addrs, nc * sizeof(uint16_t));
+          uint32_t *na = (uint32_t *)realloc(anon_addrs, nc * sizeof(uint32_t));
           if (!na) {
             diag_addf(diags, DIAG_ERROR, file, line_no, anon_col, take,
                       "out of memory");
@@ -589,26 +722,8 @@ bool asm_parse_only(const char *file, const char *text,
           const char *e = operand.p + operand.len;
           const char *item_start = s;
 
-          while (item_start < e) {
-            // find end of this item (comma at depth0, not inside quotes)
-            const char *q = item_start;
-            int paren = 0;
-            bool in_str = false;
-            while (q < e) {
-              char cch = *q;
-              if (cch == '"') {
-                in_str = !in_str;
-              } else if (!in_str) {
-                if (cch == '(')
-                  paren++;
-                else if (cch == ')' && paren > 0)
-                  paren--;
-                else if (cch == ',' && paren == 0)
-                  break;
-              }
-              q++;
-            }
-
+          while (item_start <= e) {
+            const char *q = item_separator(item_start,e);
             const char *item_end = q;
 
             // trim whitespace
@@ -802,8 +917,10 @@ typedef struct {
   sv_t operand;
   sv_t src; // trimmed original source text for this line (after preproc/comment
             // stripping)
-  uint16_t pc;       // address at start of line in pass2
-  uint16_t emit_len; // number of bytes emitted by this line in pass2
+  uint32_t layout_pc, data_size;
+  bool data_size_known, equ_known;
+  uint32_t pc;       // address at start of line in pass2
+  uint32_t emit_len; // number of bytes emitted by this line in pass2
   bool from_macro;   // line was generated by macro expansion (preproc sentinel)
   line_kind_t kind;
   uint8_t opt_level; // BBC OPT level in effect for this line (0..2). Affects
@@ -812,6 +929,57 @@ typedef struct {
 
 #include "opcode_tables.h"
 #include "opcode_disasm.h"
+
+/* Source-order 65816 width tracking. -1 means unknown; explicit .longa/.longi
+ * are programmer assertions, not instructions. Actual control flow is not simulated. */
+static void track_816_status(const line_rec_t *r, const char *file,
+                             symtab_t *syms, uint32_t *anon_addrs,
+                             size_t anon_count, size_t anon_here,
+                             const char *proc_name, const char *parent_label,
+                             diags_t *diags, int *e, int *carry,
+                             int *m8, int *x8) {
+  if (sv_ieq(r->mnem, "CLC")) { *carry=0; return; }
+  if (sv_ieq(r->mnem, "SEC")) { *carry=1; return; }
+  if (sv_ieq(r->mnem, "XCE")) {
+    int old_e=*e; *e=*carry; *carry=old_e;
+    if (*e==1) { *m8=*x8=1; }
+    else if (*e<0) {
+      if (*m8!=1) *m8=-1;
+      if (*x8!=1) *x8=-1;
+    }
+    return;
+  }
+  bool rep=sv_ieq(r->mnem,"REP"), sep=sv_ieq(r->mnem,"SEP");
+  if (rep||sep) {
+    sv_t expr=sv_trim(r->operand);
+    if (!expr.len || *expr.p!='#') return;
+    expr.p++; expr.len--;
+    expr_val_t v={0}; bool unresolved=false;
+    if (expr_eval(file,r->line_no,r->op_col,expr,syms,anon_addrs,anon_count,
+                  anon_here,false,&unresolved,&v,diags,proc_name,parent_label)) {
+      if (unresolved || v.kind!=EXPR_VAL_NUM || v.num<0 || v.num>255)
+        diag_addf(diags,DIAG_ERROR,file,r->line_no,r->op_col,
+                  (unsigned)r->operand.len,"REP/SEP mask must be a known integer 0..255 (define constants before use)");
+      else {
+        if (v.num&1) *carry=sep?1:0;
+        if (v.num&0x20) *m8=sep||*e==1 ? 1 : *e==0 ? 0 : -1;
+        if (v.num&0x10) *x8=sep||*e==1 ? 1 : *e==0 ? 0 : -1;
+      }
+    }
+    expr_val_free(&v);
+    return;
+  }
+  if (sv_ieq(r->mnem,"PLP")||sv_ieq(r->mnem,"RTI")) {
+    *carry=-1;
+    if (*e!=1) *m8=*x8=-1;
+    return;
+  }
+  if (sv_ieq(r->mnem,"ADC")||sv_ieq(r->mnem,"SBC")||
+      sv_ieq(r->mnem,"CMP")||sv_ieq(r->mnem,"CPX")||sv_ieq(r->mnem,"CPY")||
+      sv_ieq(r->mnem,"ASL")||sv_ieq(r->mnem,"LSR")||sv_ieq(r->mnem,"ROL")||
+      sv_ieq(r->mnem,"ROR")||sv_ieq(r->mnem,"JSR")||sv_ieq(r->mnem,"JSL"))
+    *carry=-1;
+}
 
 static uint8_t disasm_memory_read(uint32_t address, void *ud) {
   return ((const uint8_t *)ud)[(uint16_t)address];
@@ -894,6 +1062,10 @@ static const op_t *op_find(sv_t mnem, addrmode_t am, asm_cpu_t cpu,
       continue;
     if (strcmp(op->mn, up) == 0)
       return op;
+  }
+  if (cpu == ASM_CPU_65C02 && !strcmp(up,"NOP")) {
+    for (size_t i=0;i<sizeof g_cmos_nops/sizeof *g_cmos_nops;i++)
+      if (g_cmos_nops[i].am==am) return &g_cmos_nops[i];
   }
   if (allow_undoc && cpu == ASM_CPU_6502) {
     for (size_t i = 0; i < (sizeof(g_ops_undoc) / sizeof(g_ops_undoc[0]));
@@ -1419,10 +1591,10 @@ static bool parse_operand_pattern(const char *file, unsigned line_no,
 
 /* Print a 4-digit hex value to f with an optional prefix ('$', '&', or none).
  */
-static void list_fprint_hex_u16(FILE *f, char prefix, uint16_t v) {
+static void list_fprint_address(FILE *f, char prefix, uint32_t v, unsigned digits) {
   if (prefix)
     fputc(prefix, f);
-  fprintf(f, "%04X", (unsigned)v);
+  fprintf(f, "%0*X", (int)digits, (unsigned)v);
 }
 
 /* Print a 2-digit hex value to f with an optional prefix. */
@@ -1594,10 +1766,10 @@ static void list_fprint_pretty_source(FILE *f, sv_t s, bool preserve_case) {
 static void listing_write(FILE *f, const asm_settings_t *settings,
                           const char *file, const char *text,
                           const line_rec_t *lines, size_t line_count,
-                          const uint8_t *mem) {
+                          const asm_image_t *image, bool wide) {
   (void)file;
   (void)text;
-  if (!f || !settings || !lines || !mem)
+  if (!f || !settings || !lines || !image)
     return;
 
   const bool show_addr = settings->list_show_addr;
@@ -1611,7 +1783,7 @@ static void listing_write(FILE *f, const asm_settings_t *settings,
   // Keep columns stable regardless of the user's numeric input style.
   const char hp = 0;
 
-  const unsigned addr_chars = (show_addr ? 4u : 0u);
+  const unsigned addr_chars = (show_addr ? (wide ? 6u : 4u) : 0u);
   const unsigned bytes_chars = (show_bytes ? (unsigned)(bpl * 3 - 1) : 0u);
 
   // Helpers to keep BBC-style columns stable
@@ -1660,7 +1832,7 @@ static void listing_write(FILE *f, const asm_settings_t *settings,
     // so suppress the standalone label emission for LK_EQU.
     if (r->label.len && r->kind != LK_EQU) {
       if (show_addr) {
-        list_fprint_hex_u16(f, hp, r->pc);
+        list_fprint_address(f, hp, r->pc, wide?6:4);
         fputc(' ', f);
       }
       if (show_bytes) {
@@ -1694,12 +1866,12 @@ static void listing_write(FILE *f, const asm_settings_t *settings,
       continue;
 
     // Now emit the source line with bytes (possibly wrapped)
-    uint16_t pc = r->pc;
-    uint16_t n = r->emit_len;
+    uint32_t pc = r->pc;
+    uint32_t n = r->emit_len;
 
     if (!show_bytes || n == 0) {
       if (show_addr) {
-        list_fprint_hex_u16(f, hp, pc);
+        list_fprint_address(f, hp, pc, wide?6:4);
         fputc(' ', f);
       }
       if (show_bytes) {
@@ -1717,7 +1889,7 @@ static void listing_write(FILE *f, const asm_settings_t *settings,
     // Wrapped bytes (BBC-style):
     // - address shown only on the first chunk
     // - source text shown only on the last chunk
-    uint16_t off = 0;
+    uint32_t off = 0;
     while (off < n) {
       unsigned chunk = n - off;
       if (chunk > bpl)
@@ -1728,7 +1900,7 @@ static void listing_write(FILE *f, const asm_settings_t *settings,
 
       if (show_addr) {
         if (first_chunk) {
-          list_fprint_hex_u16(f, hp, pc);
+          list_fprint_address(f, hp, pc, wide?6:4);
           fputc(' ', f);
         } else {
           // keep columns aligned when suppressing address on continuation lines
@@ -1740,7 +1912,7 @@ static void listing_write(FILE *f, const asm_settings_t *settings,
         for (unsigned k = 0; k < chunk; k++) {
           if (k)
             fputc(' ', f);
-          list_fprint_hex_u8(f, hp, mem[(uint16_t)(pc + off + k)]);
+          list_fprint_hex_u8(f, hp, image_byte(image,pc+off+k));
         }
         // pad remaining byte slots to fixed width
         unsigned printed_chars = chunk ? (chunk * 3 - 1) : 0;
@@ -1759,7 +1931,7 @@ static void listing_write(FILE *f, const asm_settings_t *settings,
       }
       fputc('\n', f);
 
-      off = (uint16_t)(off + chunk);
+      off += chunk;
     }
   }
 }
@@ -1770,7 +1942,7 @@ static void listing_write(FILE *f, const asm_settings_t *settings,
 
 typedef struct {
   const char *name; // points into symtab storage (uppercase, NUL-terminated)
-  uint16_t value;
+  uint32_t value;
 } sym_out_t;
 
 static int sym_cmp_name(const void *a, const void *b) {
@@ -1794,24 +1966,24 @@ static int sym_cmp_addr_then_name(const void *a, const void *b) {
 /* Write the symbol table to f.
  * Sorted by name (default) or address (settings->sym_sort_addr).
  * Hex values are formatted with settings->sym_hex_prefix. */
-static void symbols_write(FILE *f, const asm_settings_t *settings,
-                          const symtab_t *st) {
+static bool symbols_write(FILE *f, const asm_settings_t *settings,
+                          const symtab_t *st, bool wide) {
   if (!f || !settings || !st)
-    return;
+    return false;
 
   // Collect
   sym_out_t *arr = NULL;
   size_t n = 0, cap = 0;
   for (size_t i = 0; i < st->cap; i++) {
     const sym_entry_t *e = &st->entries[i];
-    if (!e->used)
+    if (!e->used || !strcmp(e->key,"CPU") || !strcmp(e->key,"*"))
       continue;
     if (n == cap) {
       size_t ncap = cap ? cap * 2 : 64;
       sym_out_t *na = (sym_out_t *)realloc(arr, ncap * sizeof(sym_out_t));
       if (!na) {
         free(arr);
-        return;
+        return false;
       }
       arr = na;
       cap = ncap;
@@ -1821,23 +1993,26 @@ static void symbols_write(FILE *f, const asm_settings_t *settings,
     n++;
   }
 
-  if (settings->sym_sort_addr)
-    qsort(arr, n, sizeof(arr[0]), sym_cmp_addr_then_name);
-  else
-    qsort(arr, n, sizeof(arr[0]), sym_cmp_name);
+  if(n>1) {
+    if (settings->sym_sort_addr)
+      qsort(arr, n, sizeof(arr[0]), sym_cmp_addr_then_name);
+    else
+      qsort(arr, n, sizeof(arr[0]), sym_cmp_name);
+  }
 
   // BBC-style symbol dump: address then name, no hex prefix by default.
   // If the user explicitly sets --symhexprefix, we honour it.
   const char hp = settings->sym_hex_prefix; // 0 => none
 
   for (size_t i = 0; i < n; i++) {
-    list_fprint_hex_u16(f, hp, arr[i].value);
+    list_fprint_address(f,hp,arr[i].value,wide || arr[i].value>0xffff ? 6:4);
     fputs("  ", f);
     fputs(arr[i].name, f);
     fputc('\n', f);
   }
 
   free(arr);
+  return !ferror(f);
 }
 
 // ----------------------------
@@ -1849,9 +2024,18 @@ static diags_t *g_ow_diags = NULL;
 static line_rec_t *g_ow_lines = NULL;
 static size_t g_ow_line_count = 0;
 static size_t g_ow_cur_index = 0;
-static uint16_t *g_ow_owner =
-    NULL; // 0xFFFF = never written, else index into g_ow_lines
-static uint8_t *g_ow_firstval = NULL; // first value written at address
+typedef struct { uint32_t owner[ASM_BANK_SIZE]; uint8_t first[ASM_BANK_SIZE]; } ow_bank_t;
+static ow_bank_t *g_ow_banks[ASM_BANK_COUNT];
+static bool g_ow_tracking;
+static bool g_emit_failed, g_emit_oom;
+static uint32_t g_addr_limit, g_bank_end;
+static bool g_wide_image;
+static ow_bank_t *ow_lookup(uint32_t addr) {
+  return addr<=0xffffffu ? g_ow_banks[addr>>16] : NULL;
+}
+static void ow_free_banks(void) {
+  for(unsigned b=0;b<ASM_BANK_COUNT;b++){free(g_ow_banks[b]);g_ow_banks[b]=NULL;}
+}
 static unsigned g_ow_warn_count = 0;
 static bool g_ow_warn_suppressed = false;
 static bool g_ow_blame_active =
@@ -1861,9 +2045,9 @@ static size_t g_ow_blame_index = 0; // line index of the PC/ORG/*= directive
 // Coalesced overwrite run for the current emitting line.
 // We coalesce only when contiguous and written first by the same line.
 static bool g_ow_run_active = false;
-static uint16_t g_ow_run_start = 0;
-static uint16_t g_ow_run_end = 0;
-static uint16_t g_ow_run_first_idx = 0xFFFF;
+static uint32_t g_ow_run_start = 0;
+static uint32_t g_ow_run_end = 0;
+static uint32_t g_ow_run_first_idx = UINT32_MAX;
 static uint8_t g_ow_run_old[16];
 static uint8_t g_ow_run_new[16];
 static unsigned g_ow_run_len = 0;
@@ -1871,7 +2055,7 @@ static bool g_ow_run_trunc = false;
 
 /* written_explicit: set for all emissions EXCEPT .res default-fill bytes.
  * Used by the memory map to show only "intentional" data, not variable reservations. */
-static uint8_t *g_written_explicit = NULL;
+
 static bool     g_emit_is_res_fill = false; /* set true only during .res emission */
 static bool     g_pc_was_set       = false; /* true once .org/.pc= has been seen */
 
@@ -1883,8 +2067,8 @@ static bool     g_pc_was_set       = false; /* true once .org/.pc= has been seen
 #define GUARD_HIT_LIMIT 5  /* max diagnostics per range before "..." suppression */
 
 typedef struct {
-  uint16_t start;
-  uint16_t end;
+  uint32_t start;
+  uint32_t end;
   bool     is_halt;   // true = error (halt assembly), false = warning (alert)
   char     msg[GUARD_MSG_MAX];
   unsigned hit_count; // number of diagnostics emitted for this range so far
@@ -1907,7 +2091,7 @@ static void guards_reset(void) {
 /* Add or update a guard range.  If an existing range with the same start
  * address exists it is replaced (allows re-defining with a different message
  * or severity without needing an explicit .unhalt first). */
-static void guard_add(uint16_t start, uint16_t end, bool is_halt,
+static void guard_add(uint32_t start, uint32_t end, bool is_halt,
                       const char *msg) {
   for (int i = 0; i < g_guard_count; i++) {
     if (g_guards[i].start == start && g_guards[i].end == end) {
@@ -1929,7 +2113,7 @@ static void guard_add(uint16_t start, uint16_t end, bool is_halt,
 }
 
 /* Remove all guard ranges whose start address equals `start`. */
-static void guard_remove(uint16_t start) {
+static void guard_remove(uint32_t start) {
   int w = 0;
   for (int i = 0; i < g_guard_count; i++) {
     if (g_guards[i].start != start)
@@ -1943,7 +2127,7 @@ static void guard_remove(uint16_t start) {
  *   %r  ->  "XXXX-YYYY" range string
  * Any other % sequence is passed through unchanged. */
 static void guard_format_msg(char *out, size_t cap, const char *fmt,
-                             uint16_t addr, uint16_t rstart, uint16_t rend) {
+                             uint32_t addr, uint32_t rstart, uint32_t rend) {
   size_t wi = 0;
   for (const char *p = fmt; *p && wi + 1 < cap; p++) {
     if (*p == '%' && *(p + 1)) {
@@ -1951,12 +2135,12 @@ static void guard_format_msg(char *out, size_t cap, const char *fmt,
       if (*p == 's') {
         /* actual write address */
         int n = snprintf(out + wi, cap - wi, "%04X", (unsigned)addr);
-        if (n > 0) wi += (size_t)n;
+        if (n > 0) wi += (size_t)n < cap-wi ? (size_t)n : cap-wi-1;
       } else if (*p == 'r') {
         /* range start-end */
         int n = snprintf(out + wi, cap - wi, "%04X-%04X",
                          (unsigned)rstart, (unsigned)rend);
-        if (n > 0) wi += (size_t)n;
+        if (n > 0) wi += (size_t)n < cap-wi ? (size_t)n : cap-wi-1;
       } else {
         /* pass through */
         if (wi + 1 < cap) out[wi++] = '%';
@@ -1972,7 +2156,7 @@ static void guard_format_msg(char *out, size_t cap, const char *fmt,
 /* Called from emit_u8 to check a write address against all guard ranges.
  * Uses g_ow_lines[g_ow_cur_index] for file/line attribution, matching the
  * overwrite-warning infrastructure. */
-static void guard_check(uint16_t addr) {
+static void guard_check(uint32_t addr) {
   if (!g_guard_enabled || !g_guard_diags || g_guard_count == 0)
     return;
   for (int i = 0; i < g_guard_count; i++) {
@@ -2075,7 +2259,7 @@ static void ow_emit_run_warning(void) {
     return;
   }
 
-  const line_rec_t *r1 = (g_ow_run_first_idx != 0xFFFF &&
+  const line_rec_t *r1 = (g_ow_run_first_idx != UINT32_MAX &&
                           (size_t)g_ow_run_first_idx < g_ow_line_count)
                              ? &g_ow_lines[g_ow_run_first_idx]
                              : NULL;
@@ -2094,10 +2278,10 @@ static void ow_emit_run_warning(void) {
   if (!hp)
     hp = '&';
   char addrbuf[32];
-  snprintf(addrbuf, sizeof(addrbuf), "%c%04X", hp, (unsigned)g_ow_run_start);
+  snprintf(addrbuf, sizeof(addrbuf), "%c%0*X", hp, g_wide_image ? 6:4, (unsigned)g_ow_run_start);
   char endbuf[16];
   if (g_ow_run_end != g_ow_run_start) {
-    snprintf(endbuf, sizeof(endbuf), "%c%04X", hp, (unsigned)g_ow_run_end);
+    snprintf(endbuf, sizeof(endbuf), "%c%0*X", hp, g_wide_image ? 6:4, (unsigned)g_ow_run_end);
   } else {
     endbuf[0] = 0;
   }
@@ -2164,8 +2348,8 @@ static void ow_flush_run(void) {
 
 /* Record a single byte-overwrite event.
  * Consecutive overwrites at adjacent addresses are grouped into one warning. */
-static void ow_note(uint16_t addr, uint8_t oldv, uint8_t newv,
-                    uint16_t first_idx) {
+static void ow_note(uint32_t addr, uint8_t oldv, uint8_t newv,
+                    uint32_t first_idx) {
   if (!g_ow_settings || !g_ow_settings->overwrite_warn)
     return;
   if (!g_ow_diags || !g_ow_lines)
@@ -2180,7 +2364,7 @@ static void ow_note(uint16_t addr, uint8_t oldv, uint8_t newv,
     g_ow_run_trunc = false;
   } else {
     // coalesce only if contiguous and same first-writer line
-    if ((uint16_t)(g_ow_run_end + 1) != addr ||
+    if ((g_ow_run_end + 1) != addr ||
         g_ow_run_first_idx != first_idx) {
       ow_emit_run_warning();
       g_ow_run_active = true;
@@ -2206,66 +2390,52 @@ static void ow_note(uint16_t addr, uint8_t oldv, uint8_t newv,
 /* Emit one byte to the memory image at the current PC, advancing PC.
  * Records the write in written[] and tracks min/max written addresses.
  * Emits an overwrite warning if the address was already written. */
-static void emit_u8(uint8_t *mem, uint8_t *written, uint16_t *minw,
-                    uint16_t *maxw, uint32_t addr, uint8_t v) {
-  if (addr > 0xffff) {
-    const line_rec_t *r = g_guard_cur_index < g_guard_line_count ?
-                          &g_guard_lines[g_guard_cur_index] : NULL;
-    if (!diags_has_errors(g_guard_diags))
-      diag_addf(g_guard_diags, DIAG_ERROR, r && r->file ? r->file : g_guard_file,
-                r ? r->line_no : 1, r ? r->op_col : 1, 1,
-                "assembly output crosses $FFFF; use an explicit .org");
+static void emit_error(const char *message) {
+  const line_rec_t *r=g_guard_cur_index<g_guard_line_count?&g_guard_lines[g_guard_cur_index]:NULL;
+  if(!g_emit_failed) diag_addf(g_guard_diags,DIAG_ERROR,r&&r->file?r->file:g_guard_file,
+                             r?r->line_no:1,r?r->op_col:1,1,"%s",message);
+  g_emit_failed=true;
+}
+static void emit_u8(asm_image_t *image, uint32_t addr, uint8_t value) {
+  if (addr>g_addr_limit || addr>=g_bank_end) {
+    emit_error(g_wide_image?"assembly output crosses bank boundary or $FFFFFF; use an explicit .org":
+                            "assembly output crosses $FFFF; use an explicit .org");
     return;
   }
-  if (g_ow_owner && g_ow_firstval) {
-    uint16_t oi = g_ow_owner[addr];
-    if (oi != 0xFFFF) {
-      ow_note(addr, g_ow_firstval[addr], v, oi);
-    } else {
-      // first writer
-      if (g_ow_cur_index <= 0xFFFE) {
-        g_ow_owner[addr] = (uint16_t)g_ow_cur_index;
-        g_ow_firstval[addr] = v;
-      }
+  if(g_emit_failed) return;
+  unsigned b=addr>>16, off=addr&0xffff;
+  asm_bank_t *bank=image->banks[b];
+  if(!bank){
+    bank=calloc(1,sizeof *bank);
+    if(!bank){g_emit_oom=true;emit_error("out of memory allocating assembly bank");return;}
+    image->banks[b]=bank;
+  }
+  if(g_ow_tracking) {
+    ow_bank_t *ow=g_ow_banks[b];
+    if(!ow) {
+      ow=calloc(1,sizeof *ow);
+      if(!ow){g_emit_oom=true;emit_error("out of memory allocating overwrite tracking");return;}
+      g_ow_banks[b]=ow;
+    }
+    if(ow->owner[off]) ow_note(addr,ow->first[off],value,ow->owner[off]-1);
+    else if(g_ow_cur_index<UINT32_MAX) {
+      ow->owner[off]=(uint32_t)g_ow_cur_index+1;
+      ow->first[off]=value;
     }
   }
-
-  mem[addr] = v;
-  if (written)
-    written[addr] = 1;
-  /* Mark as explicit (non-fill) only when not emitting .res placeholder bytes
-   * AND the PC has been explicitly set with .org/.pc= at least once */
-  if (g_written_explicit && !g_emit_is_res_fill && g_pc_was_set)
-    g_written_explicit[addr] = 1;
-  /* Check address against .halt/.alert guard ranges. */
+  bank->data[off]=value;
+  bank->written[off]=1;
+  bank->explicit_bytes[off]=!g_emit_is_res_fill && g_pc_was_set;
   guard_check(addr);
-  if (minw && maxw) {
-    if (addr < *minw)
-      *minw = addr;
-    if (addr > *maxw)
-      *maxw = addr;
-  }
+  if(!image->has_bytes || addr<image->min_written)image->min_written=addr;
+  if(!image->has_bytes || addr>image->max_written)image->max_written=addr;
+  image->has_bytes=true;
 }
-
-/* Emit a 16-bit little-endian word to the memory image, advancing PC by 2. */
-static void emit_le16(uint8_t *mem, uint8_t *written, uint16_t *minw,
-                      uint16_t *maxw, uint32_t addr, uint16_t v) {
-  emit_u8(mem, written, minw, maxw, addr, (uint8_t)(v & 0xFF));
-  emit_u8(mem, written, minw, maxw, (addr + 1),
-          (uint8_t)((v >> 8) & 0xFF));
+static void emit_le16(asm_image_t *image,uint32_t addr,uint16_t value) {
+  emit_u8(image,addr,(uint8_t)value);emit_u8(image,addr+1,(uint8_t)(value>>8));
 }
-
-/* Emit a 32-bit little-endian doubleword to the memory image, advancing PC
- * by 4. */
-static void emit_le32(uint8_t *mem, uint8_t *written, uint16_t *minw,
-                      uint16_t *maxw, uint32_t addr, uint32_t v) {
-  emit_u8(mem, written, minw, maxw, addr, (uint8_t)(v & 0xFF));
-  emit_u8(mem, written, minw, maxw, (addr + 1),
-          (uint8_t)((v >> 8) & 0xFF));
-  emit_u8(mem, written, minw, maxw, (addr + 2),
-          (uint8_t)((v >> 16) & 0xFF));
-  emit_u8(mem, written, minw, maxw, (addr + 3),
-          (uint8_t)((v >> 24) & 0xFF));
+static void emit_le32(asm_image_t *image,uint32_t addr,uint32_t value) {
+  for(unsigned i=0;i<4;i++)emit_u8(image,addr+i,(uint8_t)(value>>(8*i)));
 }
 
 // --- tiny string pool (for include file names) ---
@@ -2273,6 +2443,7 @@ typedef struct {
   char **v;
   size_t n;
   size_t cap;
+  bool failed;
 } strpool_t;
 
 static const char *strpool_intern(strpool_t *sp, const char *s, size_t n) {
@@ -2287,14 +2458,12 @@ static const char *strpool_intern(strpool_t *sp, const char *s, size_t n) {
   if (sp->n == sp->cap) {
     size_t ncap = sp->cap ? sp->cap * 2 : 8;
     char **nv = (char **)realloc(sp->v, ncap * sizeof(char *));
-    if (!nv)
-      return "<input>";
+    if (!nv) {sp->failed=true; return "<input>";}
     sp->v = nv;
     sp->cap = ncap;
   }
   char *cp = (char *)malloc(n + 1);
-  if (!cp)
-    return "<input>";
+  if (!cp) {sp->failed=true; return "<input>";}
   memcpy(cp, s, n);
   cp[n] = 0;
   sp->v[sp->n++] = cp;
@@ -2332,11 +2501,16 @@ static const char *asm_colon_find_sep(const char *p, const char *end) {
 
     for (; p < end; p++) {
         char ch = *p;
+        if ((in_dq || in_sq) && ch=='\\' && p+1<end) { ++p; continue; }
         if (!in_dq && !in_sq && ch == ';') break;
         if (!in_sq && ch == '"')  { in_dq = !in_dq; after_id = false; at_start = false; continue; }
         if (!in_dq && ch == '\'') { in_sq = !in_sq; after_id = false; at_start = false; continue; }
         if (in_dq || in_sq) continue;
         if (ch == ':') {
+            /* Preserve anonymous references and scoped symbols, not separators. */
+            if (p+1<end && (p[1]=='+' || p[1]=='-')) { at_start=false;after_id=false;continue; }
+            if (!at_start && p+1<end && p[1]==':') { p++;continue; }
+            if (at_start && !after_id) { at_start=false;continue; } /* anonymous definition */
             if (after_id && at_start) { after_id = false; at_start = false; continue; } /* label colon */
             return p;
         }
@@ -2487,7 +2661,7 @@ static bool parse_lines(const char *file, const char *text,
       if (anon_is_colon || anon_is_at_colon || anon_is_dot) {
         rec.anon_label_def = true;
         rec.anon_label_col = col;
-        rec.anon_label_len = (*cur.p == ':') ? 1u : 2u;
+        rec.anon_label_len = anon_is_at_colon ? 2u : 1u;
         cur.p += rec.anon_label_len;
         col += rec.anon_label_len;
         skip_ws(&cur, &col);
@@ -2805,6 +2979,10 @@ static bool parse_lines(const char *file, const char *text,
       }
     }
 
+    if (*out_count>=262144u) {
+      diag_addf(diags,DIAG_ERROR,cur_file,line_no,1,1,"assembly statement limit exceeded (262144)");
+      return false;
+    }
     if (cap == *out_count) {
       size_t ncap = cap ? cap * 2 : 256;
       line_rec_t *n =
@@ -2877,24 +3055,8 @@ static bool dir_split_items(sv_t operand, sv_t *items, unsigned *item_cols,
   const char *s = operand.p;
   const char *e = operand.p + operand.len;
   const char *item_start = s;
-  while (item_start < e) {
-    const char *q = item_start;
-    int paren = 0;
-    bool in_str = false;
-    while (q < e) {
-      char cch = *q;
-      if (cch == '"')
-        in_str = !in_str;
-      else if (!in_str) {
-        if (cch == '(')
-          paren++;
-        else if (cch == ')' && paren > 0)
-          paren--;
-        else if (cch == ',' && paren == 0)
-          break;
-      }
-      q++;
-    }
+  while (item_start <= e) {
+    const char *q=item_separator(item_start,e);
     const char *item_end = q;
     // trim
     while (item_start < item_end &&
@@ -2934,35 +3096,235 @@ static bool dir_split_items(sv_t operand, sv_t *items, unsigned *item_cols,
  *      *out_start, *out_end       — final output range after start/end exprs
  *      *diags                     — errors and warnings
  * ret: false if any errors were emitted */
-bool asm_assemble(const char *file, const char *text,
-                  const asm_settings_t *settings, const char *start_expr,
-                  const char *end_expr, uint8_t *mem_out, uint8_t *written_out,
-                  uint8_t *written_explicit,
-                  uint16_t *min_written, uint16_t *max_written,
-                  uint16_t *out_start, uint16_t *out_end, diags_t *diags) {
-  if (!file)
-    file = "<input>";
-  if (!text)
-    return true;
-  if (!mem_out)
-    return false;
-  memset(mem_out, 0, 65536);
-  if (written_out)
-    memset(written_out, 0, 65536);
-  if (written_explicit)
-    memset(written_explicit, 0, 65536);
-  if (min_written && max_written) {
-    *min_written = 0xFFFF;
-    *max_written = 0;
+/* Validate an import once in the same way in either pass. Do not silently
+ * clamp invalid offsets/lengths or accept extra arguments. */
+static FILE *incbin_slice(const char *curf, const line_rec_t *r,
+                          symtab_t *syms, uint32_t *anon_addrs, size_t anon_count,
+                          size_t anon_here, const char *proc, const char *parent,
+                          strpool_t *files, long *length, diags_t *diags) {
+  sv_t items[3]; unsigned cols[3], count=0;
+  dir_split_items(r->operand,items,cols,&count,3,r->op_col);
+  if (count<1 || count>3 || items[0].len<3 || items[0].p[0]!='"' ||
+      items[0].p[items[0].len-1]!='"' ||
+      (count>1 && !items[1].len) || (count>2 && !items[2].len)) {
+    diag_addf(diags,DIAG_ERROR,curf,r->line_no,r->op_col,1,
+              ".incbin requires a quoted filename and optional offset, length");
+    return NULL;
   }
-  if (out_start)
-    *out_start = 0x0000;
-  if (out_end)
-    *out_end = 0xFFFF;
+  bool unr=false;
+  sv_t name={items[0].p+1,items[0].len-2};
+  /* Like .include, the filename is a literal path, not a string expression.
+     Preserve Windows path separators and reject additional quote tokens. */
+  if (!name.len || name.len>=512 || memchr(name.p,'"',name.len)) {
+    diag_addf(diags,DIAG_ERROR,curf,r->line_no,cols[0],1,
+              "invalid or too long incbin filename");
+    return NULL;
+  }
+  bool absolute=name.p[0]=='/';
+#ifdef _WIN32
+  absolute=absolute || name.p[0]=='\\' || (name.len>1 && name.p[1]==':');
+  const char *back=strrchr(curf,'\\');
+#endif
+  const char *slash=strrchr(curf,'/');
+#ifdef _WIN32
+  if (back && (!slash || back>slash)) slash=back;
+#endif
+  size_t prefix=(!absolute && slash) ? (size_t)(slash-curf)+1 : 0;
+  char *path=malloc(prefix+name.len+1);
+  if (path) {
+    memcpy(path,curf,prefix);
+    memcpy(path+prefix,name.p,name.len);
+    path[prefix+name.len]=0;
+  }
+  if (!path) {
+    diag_addf(diags,DIAG_ERROR,curf,r->line_no,r->op_col,1,"out of memory");
+    return NULL;
+  }
+  strpool_intern(files,path,strlen(path));
+  FILE *f=source_open_regular(path);
+  if (!f) diag_addf(diags,DIAG_ERROR,curf,r->line_no,cols[0],1,
+                    "cannot open incbin file '%s'",path);
+  free(path);
+  if (!f) return NULL;
+  long size=fseek(f,0,SEEK_END)==0?ftell(f):-1;
+  if (size<0) {
+    diag_addf(diags,DIAG_ERROR,curf,r->line_no,cols[0],1,"cannot determine incbin file size");
+    fclose(f); return NULL;
+  }
+  int64_t ranges[2]={0,0};
+  for (unsigned i=1;i<count;i++) {
+    expr_val_t v={0};
+    bool ok=expr_eval(curf,r->line_no,cols[i],items[i],syms,anon_addrs,anon_count,
+                      anon_here,false,&unr,&v,diags,proc,parent);
+    if (!ok || v.kind!=EXPR_VAL_NUM || v.num<0) {
+      if (ok) diag_addf(diags,DIAG_ERROR,curf,r->line_no,cols[i],1,
+                        "incbin offset and length must be nonnegative integers");
+      expr_val_free(&v); fclose(f); return NULL;
+    }
+    ranges[i-1]=v.num;
+    expr_val_free(&v);
+  }
+  if (ranges[0]>size || (count==3 && ranges[1]>size-ranges[0])) {
+    diag_addf(diags,DIAG_ERROR,curf,r->line_no,r->op_col,1,"incbin slice exceeds file size");
+    fclose(f); return NULL;
+  }
+  int64_t len=count==3?ranges[1]:size-ranges[0];
+  if (len>65536) {
+    diag_addf(diags,DIAG_ERROR,curf,r->line_no,r->op_col,1,
+              "binary import crosses bank boundary");
+    fclose(f); return NULL;
+  }
+  if (fseek(f,(long)ranges[0],SEEK_SET)!=0) {
+    diag_addf(diags,DIAG_ERROR,curf,r->line_no,r->op_col,1,"cannot seek incbin file");
+    fclose(f); return NULL;
+  }
+  *length=(long)len;
+  return f;
+}
 
+static bool valid_scope_name(sv_t k) {
+  if (!k.len || !is_ident_start(*k.p) || *k.p=='.') return false;
+  for (size_t i=1;i<k.len;i++) if (!is_ident_char(k.p[i])) return false;
+  return true;
+}
+
+static const char *scope_parent(char names[8][128], int depth, const char *global) {
+  while (depth>0) if (names[--depth][0]) return names[depth];
+  return global;
+}
+
+/* Resolve deferred constants against the complete layout, preserving the
+ * lexical scope and address at their declarations. The callback is installed
+ * only for this bounded DFS, not for the layout or emission passes. */
+typedef struct {
+  const line_rec_t *r;
+  char proc[128], parent[128];
+  size_t anon_here;
+  unsigned state; /* 0 unseen, 1 visiting, 2 resolved, 3 failed */
+} equ_decl_t;
+
+typedef struct {
+  symtab_t index, *syms;
+  equ_decl_t *decls;
+  uint32_t *anon;
+  size_t anon_count;
+  unsigned depth;
+  diags_t *diags;
+} equ_ctx_t;
+
+static sv_t equ_key(const line_rec_t *r) {
+  sv_t k=r->label;
+  if (k.len && *k.p=='.') { ++k.p; --k.len; }
+  return k;
+}
+
+static bool equ_lookup(void *opaque, sv_t key, int32_t *value) {
+  equ_ctx_t *c=opaque;
+  int32_t index;
+  if (!symtab_get(&c->index,key,&index)) return false;
+  equ_decl_t *d=&c->decls[index];
+  const line_rec_t *r=d->r;
+  if (d->state==2) return symtab_get(c->syms,key,value);
+  if (d->state==3) return false;
+  if (d->state==1 || c->depth>=64) {
+    diag_addf(c->diags,DIAG_ERROR,r->file,r->line_no,r->label_col,1,
+              d->state==1?"circular EQU dependency involving '%.*s'":"EQU dependency depth limit exceeded at '%.*s'",
+              (int)key.len,key.p);
+    return false;
+  }
+  d->state=1; ++c->depth;
+  sv_t star={"*",1}; int32_t saved=0;
+  symtab_get(c->syms,star,&saved);
+  bool ok=symtab_put(c->syms,star,(int32_t)r->layout_pc);
+  expr_val_t v={0}; bool unr=false;
+  if (ok) ok=expr_eval(r->file,r->line_no,r->op_col,r->operand,c->syms,c->anon,
+                       c->anon_count,d->anon_here,false,&unr,&v,c->diags,d->proc,d->parent);
+  if (ok && (v.kind!=EXPR_VAL_NUM || v.num<0 || v.num>0xFFFFFF)) {
+    diag_addf(c->diags,DIAG_ERROR,r->file,r->line_no,r->op_col,1,"EQU expression must be 0..$FFFFFF"); ok=false;
+  }
+  if (ok) ok=symtab_put(c->syms,key,(int32_t)v.num);
+  if (!symtab_put(c->syms,star,saved)) ok=false;
+  if (ok && value) *value=(int32_t)v.num;
+  expr_val_free(&v); --c->depth;
+  d->state=ok?2:3;
+  if (!ok && !diags_has_errors(c->diags))
+    diag_addf(c->diags,DIAG_ERROR,r->file,r->line_no,r->op_col,1,"could not resolve EQU");
+  return ok;
+}
+
+static void resolve_equ_declarations(line_rec_t *lines,size_t line_count,
+                                      symtab_t *syms,uint32_t *anon,size_t anon_count,diags_t *diags) {
+  size_t count=0;
+  for (size_t i=0;i<line_count;i++) if (lines[i].kind==LK_EQU) ++count;
+  if (!count) return;
+  equ_ctx_t c={0}; c.syms=syms; c.anon=anon; c.anon_count=anon_count; c.diags=diags;
+  if (count>65536 || !(c.decls=calloc(count,sizeof(*c.decls)))) {
+    diag_addf(diags,DIAG_ERROR,lines[0].file,1,1,1,"EQU declaration limit or allocation failure"); return;
+  }
+  symtab_init(&c.index);
+  char proc[128]={0}, parent[128]={0}, scopes[8][128]={{0}};
+  int depth=0; size_t here=0, n=0;
+  for (size_t i=0;i<line_count;i++) {
+    const line_rec_t *r=&lines[i];
+    if (r->anon_label_def) ++here;
+    if (r->label.len && r->kind!=LK_EQU && !proc[0]) {
+      sv_t k=equ_key(r);
+      if (k.len && *k.p!='@') {
+        parent[0]=0; if (k.len<sizeof(parent)) { memcpy(parent,k.p,k.len); parent[k.len]=0; }
+      }
+    }
+    if (r->kind==LK_PROC) {
+      memcpy(proc,r->operand.p,r->operand.len); proc[r->operand.len]=0;
+    } else if (r->kind==LK_ENDPROC) proc[0]=0;
+    else if (r->kind==LK_SCOPE) {
+      memcpy(scopes[depth],r->operand.p,r->operand.len); scopes[depth++][r->operand.len]=0;
+    } else if (r->kind==LK_ENDSCOPE) --depth;
+    if (r->kind!=LK_EQU) continue;
+    sv_t k=equ_key(r);
+    int32_t existing;
+    if (symtab_get(&c.index,k,&existing) || (!r->equ_known && symtab_get(syms,k,&existing))) {
+      diag_addf(diags,DIAG_ERROR,r->file,r->line_no,r->label_col,1,"symbol '%.*s' redefined",(int)k.len,k.p); break;
+    }
+    if (!symtab_put(&c.index,k,(int32_t)n)) {
+      diag_addf(diags,DIAG_ERROR,r->file,r->line_no,r->label_col,1,"out of memory indexing EQU"); break;
+    }
+    equ_decl_t *d=&c.decls[n++]; d->r=r; d->anon_here=here; d->state=r->equ_known?2:0;
+    strcpy(d->proc,proc); strcpy(d->parent,scope_parent(scopes,depth,parent));
+  }
+  if (!diags_has_errors(diags)) {
+    syms->resolve_missing=equ_lookup; syms->resolve_context=&c;
+    for (size_t i=0;i<n && !diags_has_errors(diags);i++)
+      if (!c.decls[i].state) equ_lookup(&c,equ_key(c.decls[i].r),NULL);
+    /* A layout-time constant must agree with its final declaration scope. */
+    for (size_t i=0;i<n && !diags_has_errors(diags);i++) {
+      equ_decl_t *d=&c.decls[i]; const line_rec_t *r=d->r;
+      if (!r->equ_known) continue;
+      int32_t original; expr_val_t v={0}; bool unr=false;
+      symtab_get(syms,equ_key(r),&original);
+      symtab_put(syms,(sv_t){"*",1},(int32_t)r->layout_pc);
+      if (expr_eval(r->file,r->line_no,r->op_col,r->operand,syms,anon,anon_count,d->anon_here,
+                    false,&unr,&v,diags,d->proc,d->parent) &&
+          (v.kind!=EXPR_VAL_NUM || v.num!=original))
+        diag_addf(diags,DIAG_ERROR,r->file,r->line_no,r->op_col,1,"EQU value changed during layout");
+      expr_val_free(&v);
+    }
+    syms->resolve_missing=NULL; syms->resolve_context=NULL;
+  }
+  symtab_free(&c.index); free(c.decls);
+}
+
+static bool assemble_image_impl(const char *file,const char *text,
+                          const asm_settings_t *settings,const char *start_expr,
+                          const char *end_expr,asm_image_t *image,bool wide,diags_t *diags) {
+  if(!file)file="<input>";
+  uint32_t limit=wide?0xffffffu:0xffffu;
+  image->min_written=limit;
+  image->out_end=limit;
+  if(!text)return true;
   line_rec_t *lines = NULL;
   size_t line_count = 0;
   strpool_t file_pool = {0};
+  strpool_intern(&file_pool,file,strlen(file));
   if (!parse_lines(file, text, &lines, &line_count, diags,
                    settings->allow_undoc, &file_pool)) {
     free(lines);
@@ -2970,17 +3332,18 @@ bool asm_assemble(const char *file, const char *text,
     return false;
   }
 
-  // Iterative relaxation to allow ZP vs ABS selection.
+  // Iterative relaxation for direct-page, absolute and long addressing.
   // We keep a small per-line cached addressing mode for ambiguous non-indexed
   // and indexed forms.
   addrmode_t *cached_am = (addrmode_t *)calloc(line_count, sizeof(addrmode_t));
   if (!cached_am) {
     diag_addf(diags, DIAG_ERROR, file, 1, 1, 1, "out of memory");
     free(lines);
+    strpool_free(&file_pool);
     return false;
   }
 
-  symtab_t syms;
+  symtab_t syms, final_syms={0};
 
   // Current .proc scope name. Empty string means not inside a proc.
   char proc_name[128] = {0};
@@ -2992,20 +3355,22 @@ bool asm_assemble(const char *file, const char *text,
   // Most recently seen global (non-@) label, used as parent for @ local labels.
   char parent_label[128] = {0};
 
-  uint16_t *anon_addrs = NULL;
+  uint32_t *anon_addrs = NULL;
   size_t anon_count = 0;
   size_t anon_cap = 0;
+  size_t anon_here = 0;
 
   bool changed = false;
-  for (int iter = 0; iter < 5; iter++) {
+  for (int iter = 0; iter < 32; iter++) {
+    size_t diag_base = diags->count;
     changed = false;
     symtab_init(&syms);
     proc_name[0] = 0; // reset proc scope at start of each pass
     scope_depth = 0;  // reset .scope stack
     memset(scope_stack, 0, sizeof(scope_stack));
     parent_label[0] = 0; // reset parent label tracking
-    bool longa = true;   /* 65816: accumulator 8-bit by default */
-    bool longi = true;   /* 65816: index regs 8-bit by default */
+    int longa = 1, longi = 1, e816 = 1, carry816 = -1;
+    const line_rec_t *proc_open=NULL, *scope_open[8]={0};
 
     // Built-in/reserved symbol so source can query the current CPU:
     //   .if cpu == 6502
@@ -3020,19 +3385,27 @@ bool asm_assemble(const char *file, const char *text,
 
     // rebuild anonymous label table for this iteration
     anon_count = 0;
-    size_t anon_here = 0;
+    anon_here = 0;
 
     // Pass1: labels and PC layout based on cached_am where relevant
     for (size_t i = 0; i < line_count; i++) {
       line_rec_t *r = &lines[i];
       const char *curf = r->file ? r->file : file;
       g_ow_cur_index = i;
-
+      r->layout_pc = pc;
+      if (!symtab_put(&syms,(sv_t){"*",1},(int32_t)pc)) {
+        diag_addf(diags,DIAG_ERROR,curf,r->line_no,1,1,"out of memory"); break;
+      }
+      if(pc>0x10000000u) {
+        diag_addf(diags,DIAG_ERROR,curf,r->line_no,r->op_col,1,
+                  wide?"assembly output crosses $FFFFFF":"assembly output crosses $FFFF");
+        break;
+      }
       if (r->anon_label_def) {
         // record anonymous label address at current PC
         if (anon_count == anon_cap) {
           size_t nc = anon_cap ? (anon_cap * 2) : 32;
-          uint16_t *na = (uint16_t *)realloc(anon_addrs, nc * sizeof(uint16_t));
+          uint32_t *na = (uint32_t *)realloc(anon_addrs, nc * sizeof(uint32_t));
           if (!na) {
             diag_addf(diags, DIAG_ERROR, curf, r->line_no,
                       r->anon_label_col ? r->anon_label_col : 1,
@@ -3058,13 +3431,17 @@ bool asm_assemble(const char *file, const char *text,
         // parent_label.
         const char *scope =
             proc_name[0] ? proc_name
-                         : (scope_depth > 0 ? scope_stack[scope_depth - 1]
-                                            : parent_label);
+                         : scope_parent(scope_stack,scope_depth,parent_label);
 
         // @ labels are local to the nearest enclosing global label or proc.
         // Store as "ParentName::@LabelName".
         // Non-@ labels that are global update parent_label.
         char scoped_label[256];
+        if (k.len+strlen(scope)+2>=sizeof(scoped_label) &&
+            (proc_name[0] || (k.len && k.p[0]=='@'))) {
+          diag_addf(diags,DIAG_ERROR,curf,r->line_no,r->label_col,1,"scoped label name too long");
+          continue;
+        }
         if (k.len && k.p[0] == '@') {
           // @ local label
           if (!scope[0]) {
@@ -3088,9 +3465,11 @@ bool asm_assemble(const char *file, const char *text,
         } else {
           // Global label: update parent_label (unless it's a .proc-scoped
           // label)
-          if (!proc_name[0] && k.len && k.len < sizeof(parent_label)) {
-            memcpy(parent_label, k.p, k.len);
-            parent_label[k.len] = 0;
+          if (!proc_name[0] && k.len) {
+            parent_label[0]=0;
+            if (k.len<sizeof(parent_label)) {
+              memcpy(parent_label,k.p,k.len); parent_label[k.len]=0;
+            }
           }
           // If inside a .proc, store label as "ProcName::LabelName"
           if (proc_name[0] && k.len) {
@@ -3119,7 +3498,9 @@ bool asm_assemble(const char *file, const char *text,
                     "out of memory storing label");
           symtab_free(&syms);
           free(cached_am);
+          free(anon_addrs);
           free(lines);
+          strpool_free(&file_pool);
           return false;
         }
       }
@@ -3134,10 +3515,13 @@ bool asm_assemble(const char *file, const char *text,
         } else if (r->operand.len == 0) {
           diag_addf(diags, DIAG_ERROR, curf, r->line_no, r->op_col, 1,
                     ".proc requires a name");
+        } else if (!valid_scope_name(r->operand)) {
+          diag_addf(diags,DIAG_ERROR,curf,r->line_no,r->op_col,1,"invalid .proc name");
         } else if (r->operand.len >= sizeof(proc_name)) {
           diag_addf(diags, DIAG_ERROR, curf, r->line_no, r->op_col,
                     (unsigned)r->operand.len, ".proc name too long");
         } else {
+          proc_open=r;
           memcpy(proc_name, r->operand.p, r->operand.len);
           proc_name[r->operand.len] = 0;
           // Also register the proc name itself as a label at the current PC
@@ -3156,6 +3540,7 @@ bool asm_assemble(const char *file, const char *text,
       }
 
       if (r->kind == LK_ENDPROC) {
+        if (r->operand.len) diag_addf(diags,DIAG_ERROR,curf,r->line_no,r->op_col,1,".endproc takes no arguments");
         if (!proc_name[0]) {
           diag_addf(diags, DIAG_ERROR, curf, r->line_no, r->mnem_col,
                     (unsigned)r->mnem.len, ".endproc without matching .proc");
@@ -3167,6 +3552,10 @@ bool asm_assemble(const char *file, const char *text,
 
       // .longa/.longi pass1
       if (r->kind == LK_LONGA || r->kind == LK_LONGI) {
+        if (settings->cpu!=ASM_CPU_65816) {
+          diag_addf(diags,DIAG_ERROR,curf,r->line_no,r->mnem_col,1,"register width directive requires 65816");
+          continue;
+        }
         sv_t arg = sv_trim(r->operand);
         const char *dname = (r->kind == LK_LONGA) ? ".longa" : ".longi";
         bool is_on = sv_ieq(arg, "on") || (arg.len == 1 && arg.p[0] == '1');
@@ -3180,70 +3569,22 @@ bool asm_assemble(const char *file, const char *text,
             longa = is_on ? false : true;
           else
             longi = is_on ? false : true;
+          if (is_on) e816=0; /* explicit 16-bit width asserts native mode */
         }
         continue;
       }
 
-      // .incbin pass1: determine emit size by reading file
+      // .incbin: the file slice must be known during layout.
       if (r->kind == LK_INCBIN) {
-        // operand: "filename" [, offset [, length]]
-        sv_t items[3];
-        unsigned icols[3];
-        unsigned icnt = 0;
-        dir_split_items(r->operand, items, icols, &icnt, 3, r->op_col);
-        if (icnt < 1 || items[0].len < 2) {
-          diag_addf(diags, DIAG_ERROR, curf, r->line_no, r->op_col, 1,
-                    ".incbin requires a quoted filename");
-        } else {
-          // strip quotes
-          sv_t fn = items[0];
-          if (fn.p[0] == '"') {
-            fn.p++;
-            fn.len -= 2;
-          }
-          char fnbuf[512];
-          size_t fnlen =
-              fn.len < sizeof(fnbuf) - 1 ? fn.len : sizeof(fnbuf) - 1;
-          memcpy(fnbuf, fn.p, fnlen);
-          fnbuf[fnlen] = 0;
-          FILE *ibf = fopen(fnbuf, "rb");
-          if (!ibf) {
-            diag_addf(diags, DIAG_ERROR, curf, r->line_no, icols[0],
-                      (unsigned)items[0].len, "cannot open incbin file '%s'",
-                      fnbuf);
-          } else {
-            fseek(ibf, 0, SEEK_END);
-            long fsz = ftell(ibf);
-            fclose(ibf);
-            if (fsz >= 0) {
-              long off = 0, len = fsz;
-              if (icnt >= 2 && items[1].len > 0) {
-                expr_val_t vo = {0};
-                bool unro = false;
-                if (expr_eval(curf, r->line_no, icols[1], items[1], &syms,
-                              anon_addrs, anon_count, anon_here, false, &unro,
-                              &vo, diags, proc_name, parent_label))
-                  off = (long)vo.num;
-                expr_val_free(&vo);
-              }
-              if (icnt >= 3 && items[2].len > 0) {
-                expr_val_t vl = {0};
-                bool unrl = false;
-                if (expr_eval(curf, r->line_no, icols[2], items[2], &syms,
-                              anon_addrs, anon_count, anon_here, false, &unrl,
-                              &vl, diags, proc_name, parent_label))
-                  len = (long)vl.num;
-                expr_val_free(&vl);
-              } else {
-                len = off < 0 || off > fsz ? 0 : fsz - off;
-              }
-              if (off < 0 || off > fsz)
-                off = 0;
-              if (len < 0 || len > fsz - off)
-                len = off < 0 || off > fsz ? 0 : fsz - off;
-              pc += (uint16_t)len;
-            }
-          }
+        long len=0;
+        FILE *f=incbin_slice(curf,r,&syms,anon_addrs,anon_count,anon_here,
+                             proc_name,scope_parent(scope_stack,scope_depth,parent_label),
+                             &file_pool,&len,diags);
+        if (f) {
+          if (fclose(f)!=0)
+            diag_addf(diags,DIAG_ERROR,curf,r->line_no,r->op_col,1,"cannot close incbin file");
+          pc+=(uint32_t)len;
+          r->data_size=(uint32_t)len;
         }
         continue;
       }
@@ -3255,17 +3596,26 @@ bool asm_assemble(const char *file, const char *text,
                     (unsigned)r->mnem.len, ".scope nested too deep (max 8)");
         } else {
           // Optional name; anonymous scopes get an empty string.
-          if (r->operand.len > 0 && r->operand.len < sizeof(scope_stack[0])) {
+          if (r->operand.len >= sizeof(scope_stack[0])) {
+            diag_addf(diags,DIAG_ERROR,curf,r->line_no,r->op_col,1,".scope name too long");
+            continue;
+          }
+          if (r->operand.len > 0) {
+            if (!valid_scope_name(r->operand)) {
+              diag_addf(diags,DIAG_ERROR,curf,r->line_no,r->op_col,1,"invalid .scope name");
+              continue;
+            }
             memcpy(scope_stack[scope_depth], r->operand.p, r->operand.len);
             scope_stack[scope_depth][r->operand.len] = 0;
           } else {
             scope_stack[scope_depth][0] = 0;
           }
-          scope_depth++;
+          scope_open[scope_depth++]=r;
         }
         continue;
       }
       if (r->kind == LK_ENDSCOPE) {
+        if (r->operand.len) diag_addf(diags,DIAG_ERROR,curf,r->line_no,r->op_col,1,".endscope takes no arguments");
         if (scope_depth == 0) {
           diag_addf(diags, DIAG_ERROR, curf, r->line_no, r->mnem_col,
                     (unsigned)r->mnem.len, ".endscope without matching .scope");
@@ -3286,13 +3636,13 @@ bool asm_assemble(const char *file, const char *text,
         bool unr = false;
         if (expr_eval(curf, r->line_no, r->op_col, r->operand, &syms,
                       anon_addrs, anon_count, anon_here, true, &unr, &v, diags,
-                      proc_name, parent_label)) {
-          if (v.kind != EXPR_VAL_NUM || !in_u16(v.num)) {
+                      proc_name, scope_parent(scope_stack,scope_depth,parent_label))) {
+          if (v.kind != EXPR_VAL_NUM || !addr_fits(v.num,limit) || unr) {
             diag_addf(diags, DIAG_ERROR, curf, r->line_no, r->op_col,
                       (unsigned)r->operand.len,
-                      "address expression must be 0..65535");
+                      wide?"origin must be a resolved address 0..$FFFFFF":"origin must be a resolved address 0..65535");
           } else {
-            pc = (uint16_t)v.num;
+            pc = (uint32_t)v.num;
           }
         }
         expr_val_free(&v);
@@ -3300,6 +3650,7 @@ bool asm_assemble(const char *file, const char *text,
       }
 
       if (r->kind == LK_EQU) {
+        r->equ_known=false;
         if (r->operand.len == 0) {
           diag_addf(diags, DIAG_ERROR, curf, r->line_no, r->op_col, 1,
                     "missing EQU expression");
@@ -3317,22 +3668,25 @@ bool asm_assemble(const char *file, const char *text,
         bool unr = false;
         if (expr_eval(curf, r->line_no, r->op_col, r->operand, &syms,
                       anon_addrs, anon_count, anon_here, true, &unr, &v, diags,
-                      proc_name, parent_label)) {
-          if (v.kind != EXPR_VAL_NUM || v.num < 0 || v.num > 0xFFFFFF) {
+                      proc_name, scope_parent(scope_stack,scope_depth,parent_label))) {
+          if (unr) {
+            /* Deferred until all layout labels are known. */
+          } else if (v.kind != EXPR_VAL_NUM || v.num < 0 || v.num > 0xFFFFFF) {
             diag_addf(diags, DIAG_ERROR, curf, r->line_no, r->op_col,
                       (unsigned)r->operand.len,
                       "EQU expression must be 0..$FFFFFF");
           } else {
             // Reject collisions with labels already defined in this pass.
             int32_t prev = 0;
-            if (symtab_get(&syms, k, &prev) && prev != (int32_t)v.num) {
+            if (symtab_get(&syms, k, &prev)) {
               // Note: this also fires if redefining an EQU with a different
               // value.
               diag_addf(diags, DIAG_ERROR, curf, r->line_no, r->label_col,
                         (unsigned)r->label.len, "symbol '%.*s' redefined",
                         (int)r->label.len, r->label.p);
             } else {
-              symtab_put(&syms, k, (int32_t)v.num);
+              r->equ_known=symtab_put(&syms, k, (int32_t)v.num);
+              if (!r->equ_known) diag_addf(diags,DIAG_ERROR,curf,r->line_no,r->label_col,1,"out of memory storing EQU");
             }
           }
         }
@@ -3360,11 +3714,17 @@ bool asm_assemble(const char *file, const char *text,
           continue;
         }
         bool is_equ_s = sv_ieq(r->mnem, "equs");
-        sv_t items[128];
-        unsigned cols[128];
+        uint32_t data_start=pc;
+        bool unresolved_data=false;
+        sv_t items[256];
+        unsigned cols[256];
         unsigned cnt = 0;
-        dir_split_items(r->operand, items, cols, &cnt, 128, r->op_col);
-        for (unsigned k = 0; k < cnt && k < 128; k++) {
+        dir_split_items(r->operand, items, cols, &cnt, 256, r->op_col);
+        if(cnt>256) {
+          diag_addf(diags,DIAG_ERROR,curf,r->line_no,r->op_col,1,"too many data operands (max 256)");
+          continue;
+        }
+        for (unsigned k = 0; k < cnt && k < 256; k++) {
           if (items[k].len == 0) {
             diag_addf(diags, DIAG_ERROR, curf, r->line_no, cols[k], 1,
                       "empty item in data list");
@@ -3382,7 +3742,7 @@ bool asm_assemble(const char *file, const char *text,
                           "string not allowed in this directive (use .byte for "
                           "mixed data)");
               } else {
-                pc = (uint16_t)(pc + (uint16_t)v.str_len);
+                pc += (uint32_t)v.str_len;
               }
             } else {
               if (is_equ_s) {
@@ -3395,6 +3755,7 @@ bool asm_assemble(const char *file, const char *text,
               bool ok;
               unsigned w = 0;
               if (unr) {
+                unresolved_data=true;
                 // Forward reference in pass2 layout — assume minimum fixed
                 // width. The encode pass (pass2 emit) resolves all labels so
                 // unr should not occur there; if it does the value will be 0
@@ -3419,12 +3780,14 @@ bool asm_assemble(const char *file, const char *text,
                           (unsigned)items[k].len,
                           "numeric value out of range for directive");
               } else {
-                pc = (uint16_t)(pc + (uint16_t)w);
+                pc += w;
               }
             }
           }
           expr_val_free(&v);
         }
+        if(unresolved_data && r->data_size_known) pc=data_start+r->data_size;
+        r->data_size=pc-data_start;
         continue;
       }
 
@@ -3438,16 +3801,18 @@ bool asm_assemble(const char *file, const char *text,
           bool unr = false;
           if (expr_eval(curf, r->line_no, r->op_col, r->operand, &syms,
                         anon_addrs, anon_count, anon_here, true, &unr, &v,
-                        diags, proc_name, parent_label)) {
-            if (!unr) {
+                        diags, proc_name, scope_parent(scope_stack,scope_depth,parent_label))) {
+            if (unr) {
+              diag_addf(diags,DIAG_ERROR,curf,r->line_no,r->op_col,1,"layout operand must resolve at its declaration");
+            } else if (!unr) {
               uint16_t n = (uint16_t)v.num;
-              if (n < 2 || (n & (n - 1)) != 0) {
+              if (v.kind!=EXPR_VAL_NUM || v.num>32768 || v.num<2 || n < 2 || (n & (n - 1)) != 0) {
                 diag_addf(diags, DIAG_ERROR, curf, r->line_no, r->op_col,
                           (unsigned)r->operand.len,
                           ".align value must be a power of 2 (2, 4, 8, ...)");
               } else {
                 uint16_t pad = (uint16_t)((n - (pc & (n - 1))) & (n - 1));
-                pc = (uint16_t)(pc + pad);
+                pc += pad;
               }
             } else {
               // unresolved in pass1 — worst-case pad (leave room)
@@ -3470,14 +3835,22 @@ bool asm_assemble(const char *file, const char *text,
           unsigned cols2[2];
           unsigned cnt2 = 0;
           dir_split_items(r->operand, items, cols2, &cnt2, 2, r->op_col);
+          if (cnt2>2 || !items[0].len || (cnt2==2 && !items[1].len)) {
+            diag_addf(diags,DIAG_ERROR,curf,r->line_no,r->op_col,1,
+                      ".res requires count and optional fill byte");
+            continue;
+          }
           expr_val_t v = {0};
           bool unr = false;
           if (expr_eval(curf, r->line_no, cols2[0], items[0], &syms, anon_addrs,
                         anon_count, anon_here, true, &unr, &v, diags, proc_name,
                         parent_label)) {
-            if (!unr) {
-              uint16_t count = (uint16_t)v.num;
-              pc = (uint16_t)(pc + count);
+            if (unr) {
+              diag_addf(diags,DIAG_ERROR,curf,r->line_no,r->op_col,1,"layout operand must resolve at its declaration");
+            } else if (!unr) {
+              if(v.kind!=EXPR_VAL_NUM || v.num<0 || v.num>65535)
+                diag_addf(diags,DIAG_ERROR,curf,r->line_no,r->op_col,1,".res count must be 0..65535");
+              else pc+=(uint32_t)v.num;
             }
           }
           expr_val_free(&v);
@@ -3515,19 +3888,27 @@ bool asm_assemble(const char *file, const char *text,
         if (sv_ieq(r->mnem, "JSL") && am == AM_ABS)
           am = AM_LONG;
 
-        // For non-indirect ABS/ABSX/ABSY, allow ZP relax based on cached
-        if (am == AM_ABS || am == AM_ABSX || am == AM_ABSY) {
-          if (cached_am[i] == AM_ZP)
-            am = AM_ZP;
-          if (cached_am[i] == AM_ZPX)
-            am = AM_ZPX;
-          if (cached_am[i] == AM_ZPY)
-            am = AM_ZPY;
-        }
+        if (wide && am==AM_LONG && (sv_ieq(r->mnem,"JMP")||sv_ieq(r->mnem,"JSR"))) am=AM_ABS;
+        if ((am==AM_ABS || am==AM_ABSX || am==AM_ABSY) && cached_am[i]!=AM_NONE)
+          am=cached_am[i];
 
         // Lookup opcode/size
         const op_t *op =
             op_find(r->mnem, am, settings->cpu, settings->allow_undoc);
+        if (!op && (am == AM_ABS || am == AM_ABSX || am == AM_ABSY)) {
+          /* Some instructions have only a direct-page indexed form (STY d,X,
+           * STX d,Y, SAX d,Y). The parser initially proposes the corresponding
+           * absolute form. Size the direct-page form even for a forward
+           * reference; the emission pass proves the operand is in range.
+           * Never fall back for a syntactically explicit long address. */
+          addrmode_t direct = am == AM_ABS ? AM_ZP :
+                              am == AM_ABSX ? AM_ZPX : AM_ZPY;
+          op = op_find(r->mnem, direct, settings->cpu, settings->allow_undoc);
+          if (op) {
+            am = direct;
+            cached_am[i] = direct;
+          }
+        }
         if (!op) {
           // If requested ZP but no ZP opcode, fall back to ABS for sizing in
           // pass1.
@@ -3628,11 +4009,15 @@ bool asm_assemble(const char *file, const char *text,
           sv_to_upper3(r->mnem, mn_p1);
           bool always8 =
               (strcmp(mn_p1, "REP") == 0 || strcmp(mn_p1, "SEP") == 0 ||
-               strcmp(mn_p1, "WDM") == 0 || strcmp(mn_p1, "COP") == 0);
+               strcmp(mn_p1, "WDM") == 0 || strcmp(mn_p1, "COP") == 0 || strcmp(mn_p1, "BRK") == 0);
           bool idx_m =
               (strcmp(mn_p1, "CPX") == 0 || strcmp(mn_p1, "CPY") == 0 ||
                strcmp(mn_p1, "LDX") == 0 || strcmp(mn_p1, "LDY") == 0);
           if (!always8) {
+            if ((idx_m?longi:longa)<0)
+              diag_addf(diags,DIAG_ERROR,curf,r->line_no,r->op_col,(unsigned)r->operand.len,
+                        "65816 immediate width unknown; use %s on/off to assert the runtime width",
+                        idx_m?".longi":".longa");
             if (idx_m) {
               if (!longi)
                 extra65 = 1;
@@ -3642,94 +4027,37 @@ bool asm_assemble(const char *file, const char *text,
             }
           }
         }
-        pc = (uint16_t)(pc + op->bytes + extra65);
+        pc += op->bytes + extra65;
 
-        // Track REP/SEP flag changes in pass1
-        if (settings && settings->cpu == ASM_CPU_65816) {
-          char mn_p1[8] = {0};
-          sv_to_upper3(r->mnem, mn_p1);
-          if ((strcmp(mn_p1, "REP") == 0 || strcmp(mn_p1, "SEP") == 0) &&
-              r->operand.len > 0) {
-            sv_t oper = sv_trim(r->operand);
-            if (oper.len > 0 && oper.p[0] == '#') {
-              oper.p++;
-              oper.len--;
-              char tmp[32];
-              size_t tl = oper.len < 31 ? oper.len : 31;
-              memcpy(tmp, oper.p, tl);
-              tmp[tl] = 0;
-              /* Parse $ or & prefix hex, or plain 0x/decimal */
-              const char *sp = tmp;
-              int base = 0;
-              if (*sp == '$' || *sp == '&') {
-                sp++;
-                base = 16;
-              }
-              char *ep = NULL;
-              long fv = strtol(sp, &ep, base);
-              if (ep && ep != sp) {
-                if (strcmp(mn_p1, "REP") == 0) {
-                  if (fv & 0x20)
-                    longa = false;
-                  if (fv & 0x10)
-                    longi = false;
-                } else {
-                  if (fv & 0x20)
-                    longa = true;
-                  if (fv & 0x10)
-                    longi = true;
-                }
-              }
-            }
-          }
-        }
+        if (settings && settings->cpu == ASM_CPU_65816)
+          track_816_status(r,curf,&syms,anon_addrs,anon_count,anon_here,
+                           proc_name,scope_parent(scope_stack,scope_depth,parent_label),diags,&e816,&carry816,&longa,&longi);
+
       }
     }
 
+    if (proc_name[0] && proc_open)
+      diag_addf(diags,DIAG_ERROR,proc_open->file,proc_open->line_no,proc_open->mnem_col,1,"missing .endproc");
+    for (int i=0;i<scope_depth;i++)
+      diag_addf(diags,DIAG_ERROR,scope_open[i]->file,scope_open[i]->line_no,scope_open[i]->mnem_col,1,"missing .endscope");
+    if (!diags_has_errors(diags)) resolve_equ_declarations(lines,line_count,&syms,anon_addrs,anon_count,diags);
     if (diags_has_errors(diags)) {
       symtab_free(&syms);
       free(cached_am);
       free(anon_addrs);
       free(lines);
+      strpool_free(&file_pool);
       return false;
     }
 
     // Pass2: emit
 
-    // Setup overwrite detection (byte-level) for pass2
-    uint16_t *ow_owner = NULL;
-    uint8_t *ow_firstval = NULL;
-    if (settings && settings->overwrite_warn) {
-      ow_owner = (uint16_t *)malloc(65536 * sizeof(uint16_t));
-      ow_firstval = (uint8_t *)malloc(65536);
-      if (!ow_owner || !ow_firstval) {
-        free(ow_owner);
-        free(ow_firstval);
-        diag_addf(diags, DIAG_ERROR, file, 1, 1, 1, "out of memory");
-        symtab_free(&syms);
-        free(cached_am);
-        free(anon_addrs);
-        free(lines);
-        return false;
-      }
-      // 0xFFFF = never written
-      for (size_t k = 0; k < 65536; k++)
-        ow_owner[k] = 0xFFFF;
-      memset(ow_firstval, 0, 65536);
-
-      g_ow_settings = settings;
-      g_ow_file = file;
-      g_ow_diags = diags;
-      g_ow_lines = lines;
-      g_ow_line_count = line_count;
-      g_ow_owner = ow_owner;
-      g_ow_firstval = ow_firstval;
-      g_ow_warn_count = 0;
-      g_ow_warn_suppressed = false;
-    } else {
-      g_ow_owner = NULL;
-      g_ow_firstval = NULL;
-    }
+    asm_image_free(image);
+    image->min_written=limit;image->out_end=limit;
+    g_wide_image=wide;g_addr_limit=limit;g_bank_end=65536u;g_emit_failed=false;g_emit_oom=false;
+    g_ow_tracking=settings->overwrite_warn;
+    g_ow_settings=settings;g_ow_file=file;g_ow_diags=diags;g_ow_lines=lines;
+    g_ow_line_count=line_count;g_ow_warn_count=0;g_ow_warn_suppressed=false;
     /* Initialise guard range state for this assembly run. */
     guards_reset();
     g_guard_enabled    = settings && settings->guard_warn;
@@ -3738,26 +4066,27 @@ bool asm_assemble(const char *file, const char *text,
     g_guard_cur_index  = 0;
     g_guard_lines      = lines;
     g_guard_line_count = line_count;
-    g_written_explicit = written_explicit;
     g_emit_is_res_fill = false;
     g_pc_was_set       = false;
     pc = 0;
     anon_here = 0;
     proc_name[0] = 0;    // reset proc scope for pass2
     parent_label[0] = 0; // reset parent label tracking for pass2
-    bool longa2 = true;  /* 65816 M flag for pass2 */
-    bool longi2 = true;  /* 65816 X flag for pass2 */
+    scope_depth=0;
+    memset(scope_stack,0,sizeof(scope_stack));
+    int longa2 = 1, longi2 = 1, e816_2 = 1, carry816_2 = -1;
     g_ow_blame_active = false;
     g_ow_blame_index = 0;
     g_ow_run_active = false;
+    bool layout_mismatch=false;
     uint8_t cur_opt = 1; // BBC default
     for (size_t i = 0; i < line_count; i++) {
       line_rec_t *r = &lines[i];
       const char *curf = r->file ? r->file : file;
-      if (g_ow_owner)
+      if (g_ow_tracking)
         g_ow_file = curf;
       // Flush any pending coalesced overwrite run from the previous line.
-      if (g_ow_owner && i > 0) {
+      if (g_ow_tracking && i > 0) {
         ow_flush_run();
       }
       g_ow_cur_index = i;
@@ -3768,8 +4097,13 @@ bool asm_assemble(const char *file, const char *text,
         anon_here++;
       }
 
+      if (pc!=r->layout_pc) layout_mismatch=true;
+      if (r->kind!=LK_EQU && (r->label.len || r->anon_label_def || r->kind==LK_PROC) &&
+          (pc>=g_bank_end || (wide && r->kind==LK_PC_SET)))
+        diag_addf(diags,DIAG_ERROR,curf,r->line_no,r->op_col,1,"label outside bank or on origin directive; use a separate .org line");
       uint32_t pc_before = pc;
       r->pc = pc;
+      symtab_put(&syms,(sv_t){"*",1},(int32_t)pc);
       r->emit_len = 0;
       r->opt_level = cur_opt;
 
@@ -3781,9 +4115,11 @@ bool asm_assemble(const char *file, const char *text,
           k.p++;
           k.len--;
         }
-        if (k.len && k.p[0] != '@' && k.len < sizeof(parent_label)) {
-          memcpy(parent_label, k.p, k.len);
-          parent_label[k.len] = 0;
+        if (k.len && k.p[0]!='@') {
+          parent_label[0]=0;
+          if (k.len<sizeof(parent_label)) {
+            memcpy(parent_label,k.p,k.len); parent_label[k.len]=0;
+          }
         }
       }
 
@@ -3791,9 +4127,6 @@ bool asm_assemble(const char *file, const char *text,
         if (r->operand.len > 0 && r->operand.len < sizeof(proc_name)) {
           memcpy(proc_name, r->operand.p, r->operand.len);
           proc_name[r->operand.len] = 0;
-          // proc name also acts as parent for @ labels inside it
-          memcpy(parent_label, proc_name, r->operand.len);
-          parent_label[r->operand.len] = 0;
           // Re-register proc name label at this PC (pass2 is authoritative)
           sv_t pname = {proc_name, r->operand.len};
           symtab_put(&syms, pname, pc);
@@ -3815,9 +4148,6 @@ bool asm_assemble(const char *file, const char *text,
           if (r->operand.len > 0 && r->operand.len < sizeof(scope_stack[0])) {
             memcpy(scope_stack[scope_depth], r->operand.p, r->operand.len);
             scope_stack[scope_depth][r->operand.len] = 0;
-            // Named scope: also update parent_label so @ locals resolve
-            // correctly
-            memcpy(parent_label, scope_stack[scope_depth], r->operand.len + 1);
           } else {
             scope_stack[scope_depth][0] = 0;
           }
@@ -3838,17 +4168,19 @@ bool asm_assemble(const char *file, const char *text,
       if (r->kind == LK_PC_SET) {
         // If we were in the middle of an overwrite run, close it before
         // changing PC.
-        if (g_ow_owner)
+        if (g_ow_tracking)
           ow_flush_run();
         expr_val_t v = {0};
         bool unr = false;
         if (expr_eval(curf, r->line_no, r->op_col, r->operand, &syms,
                       anon_addrs, anon_count, anon_here, false, &unr, &v, diags,
-                      proc_name, parent_label)) {
-          if (v.kind == EXPR_VAL_NUM && in_u16(v.num)) {
-            pc = (uint16_t)v.num;
+                      proc_name, scope_parent(scope_stack,scope_depth,parent_label))) {
+          if (v.kind == EXPR_VAL_NUM && addr_fits(v.num,limit)) {
+            pc = (uint32_t)v.num;
+            g_bank_end=(pc & 0xff0000u)+65536u;
             g_pc_was_set = true; /* explicit .org seen — subsequent bytes are intentional */
-          }
+          } else diag_addf(diags,DIAG_ERROR,curf,r->line_no,r->op_col,1,
+                           wide?"origin must be 0..$FFFFFF":"address expression must be 0..65535");
         }
         expr_val_free(&v);
 
@@ -3859,7 +4191,7 @@ bool asm_assemble(const char *file, const char *text,
 
         // If PC has been set into an already-written area, blame this directive
         // for subsequent overwrites.
-        if (g_ow_owner && g_ow_owner[pc] != 0xFFFF) {
+        if (g_ow_tracking && ow_lookup(pc) && ow_lookup(pc)->owner[pc&0xffff]) {
           g_ow_blame_active = true;
           g_ow_blame_index = i;
         } else {
@@ -3878,7 +4210,7 @@ bool asm_assemble(const char *file, const char *text,
         bool unr = false;
         if (expr_eval(curf, r->line_no, r->op_col, r->operand, &syms,
                       anon_addrs, anon_count, anon_here, false, &unr, &v, diags,
-                      proc_name, parent_label)) {
+                      proc_name, scope_parent(scope_stack,scope_depth,parent_label))) {
           if (v.kind != EXPR_VAL_NUM || v.num < 0 || v.num > 2) {
             diag_addf(diags, DIAG_ERROR, curf, r->line_no, r->op_col,
                       (unsigned)r->operand.len, "OPT value must be 0, 1, or 2");
@@ -3891,32 +4223,7 @@ bool asm_assemble(const char *file, const char *text,
         continue;
       }
       if (r->kind == LK_EQU) {
-        // Re-evaluate with allow_undef=false so undefined symbols in EQU are
-        // errors.
-        if (r->operand.len == 0) {
-          diag_addf(diags, DIAG_ERROR, curf, r->line_no, r->op_col, 1,
-                    "missing EQU expression");
-          continue;
-        }
-        sv_t k = r->label;
-        if (k.len && k.p[0] == '.') {
-          k.p++;
-          k.len--;
-        }
-        expr_val_t v = {0};
-        bool unr = false;
-        if (expr_eval(curf, r->line_no, r->op_col, r->operand, &syms,
-                      anon_addrs, anon_count, anon_here, false, &unr, &v, diags,
-                      proc_name, parent_label)) {
-          if (v.kind != EXPR_VAL_NUM || v.num < 0 || v.num > 0xFFFFFF) {
-            diag_addf(diags, DIAG_ERROR, curf, r->line_no, r->op_col,
-                      (unsigned)r->operand.len,
-                      "EQU expression must be 0..$FFFFFF");
-          } else {
-            symtab_put(&syms, k, (int32_t)v.num);
-          }
-        }
-        expr_val_free(&v);
+        /* Already resolved against this iteration's layout. */
         r->emit_len = 0;
         continue;
       }
@@ -3934,13 +4241,13 @@ bool asm_assemble(const char *file, const char *text,
           bool unr = false;
           if (expr_eval(curf, r->line_no, cols[k], item, &syms, anon_addrs,
                         anon_count, anon_here, false, &unr, &v, diags,
-                        proc_name, parent_label)) {
+                        proc_name, scope_parent(scope_stack,scope_depth,parent_label))) {
             if (v.kind == EXPR_VAL_STR) {
               if (!(sv_ieq(r->mnem, ".byte") || is_equ_s)) {
                 // already diagnosed in pass1
               } else {
                 for (size_t si = 0; si < v.str_len; si++) {
-                  emit_u8(mem_out, written_out, min_written, max_written, pc,
+                  emit_u8(image, pc,
                           (uint8_t)v.str[si]);
                   pc++;
                 }
@@ -3955,24 +4262,28 @@ bool asm_assemble(const char *file, const char *text,
               unsigned w = data_item_width_for_dir(r->mnem, v.num, &ok);
               if (ok && w) {
                 if (w == 1) {
-                  emit_u8(mem_out, written_out, min_written, max_written, pc,
+                  emit_u8(image, pc,
                           (uint8_t)(v.num & 0xFF));
                   pc++;
                 } else if (w == 2) {
-                  emit_le16(mem_out, written_out, min_written, max_written, pc,
+                  emit_le16(image, pc,
                             (uint16_t)(v.num & 0xFFFF));
                   pc += 2;
                 } else if (w == 4) {
-                  emit_le32(mem_out, written_out, min_written, max_written, pc,
+                  emit_le32(image, pc,
                             (uint32_t)(v.num & 0xFFFFFFFFu));
                   pc += 4;
                 }
+              } else {
+                diag_addf(diags,DIAG_ERROR,curf,r->line_no,cols[k],(unsigned)item.len,"numeric value out of range for directive");
               }
             }
           }
           expr_val_free(&v);
         }
-        r->emit_len = (uint16_t)(pc - pc_before);
+        r->emit_len = pc - pc_before;
+        if(r->emit_len!=r->data_size) changed=true;
+        r->data_size=r->emit_len; r->data_size_known=true;
         continue;
       }
       if (r->kind == LK_ALIGN) {
@@ -3981,12 +4292,12 @@ bool asm_assemble(const char *file, const char *text,
           bool unr = false;
           if (expr_eval(curf, r->line_no, r->op_col, r->operand, &syms,
                         anon_addrs, anon_count, anon_here, false, &unr, &v,
-                        diags, proc_name, parent_label)) {
+                        diags, proc_name, scope_parent(scope_stack,scope_depth,parent_label))) {
             uint16_t n = (uint16_t)v.num;
             if (n >= 2 && (n & (n - 1)) == 0) {
               uint16_t pad = (uint16_t)((n - (pc & (n - 1))) & (n - 1));
               for (uint16_t i = 0; i < pad; i++) {
-                emit_u8(mem_out, written_out, min_written, max_written, pc,
+                emit_u8(image, pc,
                         0x00);
                 pc++;
               }
@@ -3994,7 +4305,7 @@ bool asm_assemble(const char *file, const char *text,
           }
           expr_val_free(&v);
         }
-        r->emit_len = (uint16_t)(pc - pc_before);
+        r->emit_len = pc - pc_before;
         continue;
       }
 
@@ -4004,11 +4315,16 @@ bool asm_assemble(const char *file, const char *text,
           unsigned cols2[2];
           unsigned cnt2 = 0;
           dir_split_items(r->operand, items, cols2, &cnt2, 2, r->op_col);
+          if (cnt2>2 || !items[0].len || (cnt2==2 && !items[1].len)) {
+            diag_addf(diags,DIAG_ERROR,curf,r->line_no,r->op_col,1,
+                      ".res requires count and optional fill byte");
+            continue;
+          }
           expr_val_t vc = {0};
           bool unr = false;
           if (expr_eval(curf, r->line_no, cols2[0], items[0], &syms, anon_addrs,
                         anon_count, anon_here, false, &unr, &vc, diags,
-                        proc_name, parent_label)) {
+                        proc_name, scope_parent(scope_stack,scope_depth,parent_label))) {
             if (vc.kind != EXPR_VAL_NUM || vc.num < 0 || vc.num > 65535) {
               diag_addf(diags, DIAG_ERROR, curf, r->line_no, cols2[0], 1,
                         ".res count must be 0..65535");
@@ -4022,91 +4338,49 @@ bool asm_assemble(const char *file, const char *text,
               bool unr2 = false;
               if (expr_eval(curf, r->line_no, cols2[1], items[1], &syms,
                             anon_addrs, anon_count, anon_here, false, &unr2,
-                            &vf, diags, proc_name, parent_label)) {
-                fill = (uint8_t)(vf.num & 0xFF);
+                            &vf, diags, proc_name, scope_parent(scope_stack,scope_depth,parent_label))) {
+                if (vf.kind!=EXPR_VAL_NUM || vf.num<0 || vf.num>255)
+                  diag_addf(diags,DIAG_ERROR,curf,r->line_no,cols2[1],1,
+                            ".res fill must be an integer 0..255");
+                else fill = (uint8_t)vf.num;
               }
               expr_val_free(&vf);
             }
             for (uint16_t i = 0; i < count; i++) {
               g_emit_is_res_fill = true;
-              emit_u8(mem_out, written_out, min_written, max_written, pc, fill);
+              emit_u8(image, pc, fill);
               g_emit_is_res_fill = false;
               pc++;
             }
           }
           expr_val_free(&vc);
         }
-        r->emit_len = (uint16_t)(pc - pc_before);
+        r->emit_len = pc - pc_before;
         continue;
       }
 
       if (r->kind == LK_INCBIN) {
-        sv_t items[3];
-        unsigned icols[3];
-        unsigned icnt = 0;
-        dir_split_items(r->operand, items, icols, &icnt, 3, r->op_col);
-        if (icnt >= 1 && items[0].len >= 2) {
-          sv_t fn = items[0];
-          if (fn.p[0] == '"') {
-            fn.p++;
-            fn.len -= 2;
+        long len=0;
+        FILE *f=incbin_slice(curf,r,&syms,anon_addrs,anon_count,anon_here,
+                             proc_name,scope_parent(scope_stack,scope_depth,parent_label),
+                             &file_pool,&len,diags);
+        if (f) {
+          if ((uint32_t)len!=r->data_size)
+            diag_addf(diags,DIAG_ERROR,curf,r->line_no,r->op_col,1,"incbin file size changed between passes");
+          else if (pc>g_bank_end || (uint64_t)len>g_bank_end-pc)
+            diag_addf(diags,DIAG_ERROR,curf,r->line_no,r->op_col,1,"binary import crosses bank boundary");
+          else for (long i=0;i<len;i++) {
+            int ch=fgetc(f);
+            if (ch==EOF) {
+              diag_addf(diags,DIAG_ERROR,curf,r->line_no,r->op_col,1,"incomplete incbin file read");
+              break;
+            }
+            emit_u8(image,pc++,(uint8_t)ch);
           }
-          char fnbuf[512];
-          size_t fnlen =
-              fn.len < sizeof(fnbuf) - 1 ? fn.len : sizeof(fnbuf) - 1;
-          memcpy(fnbuf, fn.p, fnlen);
-          fnbuf[fnlen] = 0;
-          FILE *ibf = fopen(fnbuf, "rb");
-          if (ibf) {
-            fseek(ibf, 0, SEEK_END);
-            long fsz = ftell(ibf);
-            long off = 0, len = fsz;
-            if (icnt >= 2 && items[1].len > 0) {
-              expr_val_t vo = {0};
-              bool unro = false;
-              if (expr_eval(curf, r->line_no, icols[1], items[1], &syms,
-                            anon_addrs, anon_count, anon_here, false, &unro,
-                            &vo, diags, proc_name, parent_label))
-                off = (long)vo.num;
-              expr_val_free(&vo);
-            }
-            if (icnt >= 3 && items[2].len > 0) {
-              expr_val_t vl = {0};
-              bool unrl = false;
-              if (expr_eval(curf, r->line_no, icols[2], items[2], &syms,
-                            anon_addrs, anon_count, anon_here, false, &unrl,
-                            &vl, diags, proc_name, parent_label))
-                len = (long)vl.num;
-              expr_val_free(&vl);
-            } else {
-              len = off < 0 || off > fsz ? 0 : fsz - off;
-            }
-            if (off < 0 || off > fsz)
-              off = 0;
-            if (len < 0 || len > fsz - off)
-              len = off < 0 || off > fsz ? 0 : fsz - off;
-            if (off > 0)
-              fseek(ibf, off, SEEK_SET);
-            else
-              fseek(ibf, 0, SEEK_SET);
-            if (pc > 65536u || (uint64_t)len > 65536u - pc) {
-              diag_addf(diags, DIAG_ERROR, curf, r->line_no, r->op_col, 1,
-                        "binary import crosses $FFFF");
-              fclose(ibf);
-              continue;
-            }
-            for (long bi = 0; bi < len; bi++) {
-              int ch = fgetc(ibf);
-              if (ch == EOF)
-                break;
-              emit_u8(mem_out, written_out, min_written, max_written, pc,
-                      (uint8_t)ch);
-              pc++;
-            }
-            fclose(ibf);
-          }
+          if (fclose(f)!=0)
+            diag_addf(diags,DIAG_ERROR,curf,r->line_no,r->op_col,1,"cannot close incbin file");
         }
-        r->emit_len = (uint16_t)(pc - pc_before);
+        r->emit_len=pc-pc_before;
         continue;
       }
 
@@ -4114,7 +4388,7 @@ bool asm_assemble(const char *file, const char *text,
         operand_pat_t pat;
         if (!parse_operand_pattern(file, r->line_no, r->op_col, r->operand,
                                    r->mnem, &pat, diags)) {
-          r->emit_len = (uint16_t)(pc - pc_before);
+          r->emit_len = pc - pc_before;
           continue;
         }
         addrmode_t am = pat.am;
@@ -4129,6 +4403,8 @@ bool asm_assemble(const char *file, const char *text,
         if (sv_ieq(r->mnem, "JSL") && am == AM_ABS)
           am = AM_LONG;
 
+        bool near_jump=wide && (sv_ieq(r->mnem,"JMP")||sv_ieq(r->mnem,"JSR")) && (am==AM_ABS || am==AM_LONG);
+        if(near_jump) am=AM_ABS;
         // For memory modes, evaluate expr to decide zp/abs
         long long val = 0;
         bool have_val = false;
@@ -4139,7 +4415,7 @@ bool asm_assemble(const char *file, const char *text,
             bool unr = false;
             if (expr_eval(curf, r->line_no, r->op_col, pat.expr, &syms,
                           anon_addrs, anon_count, anon_here, false, &unr, &ev,
-                          diags, proc_name, parent_label)) {
+                          diags, proc_name, scope_parent(scope_stack,scope_depth,parent_label))) {
               if (ev.kind == EXPR_VAL_NUM) {
                 val = ev.num;
                 have_val = true;
@@ -4164,26 +4440,24 @@ bool asm_assemble(const char *file, const char *text,
         }
 
         if ((am == AM_ABS || am == AM_ABSX || am == AM_ABSY) && have_val) {
-          if (val < 0 || val > 0xFFFF) {
-            diag_addf(diags, DIAG_ERROR, curf, r->line_no, r->op_col,
-                      (unsigned)r->operand.len,
-                      "address out of range (0..65535)");
-            continue;
-          }
-          if (val <= 0xFF) {
-            // Try ZP variant if opcode exists
-            addrmode_t try_am = (am == AM_ABS)    ? AM_ZP
-                                : (am == AM_ABSX) ? AM_ZPX
-                                                  : AM_ZPY;
-            if (op_find(r->mnem, try_am, settings->cpu,
-                        settings->allow_undoc)) {
-              if (cached_am[i] != try_am) {
-                cached_am[i] = try_am;
-                changed = true;
-              }
-              am = try_am;
+          addrmode_t base=am;
+          if (near_jump) {
+            if (val<0 || val>0xffffff || ((uint32_t)val>>16)!=(pc>>16)) {
+              diag_addf(diags,DIAG_ERROR,curf,r->line_no,r->op_col,(unsigned)r->operand.len,
+                        "JMP/JSR target must be in the same program bank; use JML/JSL for another bank");
             }
+          } else if (val<0 || val>0xffff) {
+            addrmode_t longer=am==AM_ABS?AM_LONG:am==AM_ABSX?AM_LONGX:AM_NONE;
+            if(wide && val>=0 && val<=0xffffff && longer!=AM_NONE &&
+               op_find(r->mnem,longer,settings->cpu,settings->allow_undoc)) am=longer;
+            else diag_addf(diags,DIAG_ERROR,curf,r->line_no,r->op_col,(unsigned)r->operand.len,
+                           wide?"address out of range or no supported long addressing mode":"address out of range (0..65535)");
+          } else if (val<=0xff) {
+            addrmode_t try_am=am==AM_ABS?AM_ZP:am==AM_ABSX?AM_ZPX:AM_ZPY;
+            if(op_find(r->mnem,try_am,settings->cpu,settings->allow_undoc)) am=try_am;
           }
+          if((cached_am[i]==AM_NONE?base:cached_am[i])!=am) changed=true;
+          cached_am[i]=am;
         }
 
         if (am == AM_REL) {
@@ -4192,22 +4466,22 @@ bool asm_assemble(const char *file, const char *text,
           bool unr = false;
           if (expr_eval(curf, r->line_no, r->op_col, pat.expr, &syms,
                         anon_addrs, anon_count, anon_here, false, &unr, &ev,
-                        diags, proc_name, parent_label)) {
-            if (ev.kind != EXPR_VAL_NUM || !in_u16(ev.num)) {
+                        diags, proc_name, scope_parent(scope_stack,scope_depth,parent_label))) {
+            if (ev.kind != EXPR_VAL_NUM || (wide ? (!addr_fits(ev.num,limit) || ((uint32_t)ev.num>>16)!=(pc>>16)) : !in_u16(ev.num))) {
               diag_addf(diags, DIAG_ERROR, curf, r->line_no, r->op_col,
                         (unsigned)r->operand.len,
-                        "branch target must be 0..65535");
+                        wide?"branch target must be in the same program bank":"branch target must be 0..65535");
               expr_val_free(&ev);
               continue;
             }
             uint16_t target = (uint16_t)ev.num;
-            int rel = (int)target - (int)(pc + 2);
+            int rel = (int16_t)(target - (uint16_t)(pc + 2));
             if (rel < -128 || rel > 127) {
               diag_addf(diags, DIAG_ERROR, curf, r->line_no, r->op_col,
                         (unsigned)r->operand.len,
                         "branch out of range: from $%04X to $%04X (rel=%d). "
                         "Use JMP/BRA trampoline.",
-                        (unsigned)pc, (unsigned)target, rel);
+                        (unsigned)pc, (unsigned)ev.num, rel);
               expr_val_free(&ev);
               continue;
             }
@@ -4221,15 +4495,15 @@ bool asm_assemble(const char *file, const char *text,
               expr_val_free(&ev);
               continue;
             }
-            emit_u8(mem_out, written_out, min_written, max_written, pc,
+            emit_u8(image, pc,
                     op->opcode);
             pc++;
-            emit_u8(mem_out, written_out, min_written, max_written, pc,
+            emit_u8(image, pc,
                     (uint8_t)(rel & 0xFF));
             pc++;
           }
           expr_val_free(&ev);
-          r->emit_len = (uint16_t)(pc - pc_before);
+          r->emit_len = pc - pc_before;
           continue;
         }
 
@@ -4324,7 +4598,7 @@ bool asm_assemble(const char *file, const char *text,
                         (unsigned)r->mnem.len, "unknown instruction");
             }
           }
-          r->emit_len = (uint16_t)(pc - pc_before);
+          r->emit_len = pc - pc_before;
           continue;
         }
 
@@ -4336,7 +4610,7 @@ bool asm_assemble(const char *file, const char *text,
           sv_to_upper3(r->mnem, mn_p2);
           bool always8b =
               (strcmp(mn_p2, "REP") == 0 || strcmp(mn_p2, "SEP") == 0 ||
-               strcmp(mn_p2, "WDM") == 0 || strcmp(mn_p2, "COP") == 0);
+               strcmp(mn_p2, "WDM") == 0 || strcmp(mn_p2, "COP") == 0 || strcmp(mn_p2, "BRK") == 0);
           bool idx_m2 =
               (strcmp(mn_p2, "CPX") == 0 || strcmp(mn_p2, "CPY") == 0 ||
                strcmp(mn_p2, "LDX") == 0 || strcmp(mn_p2, "LDY") == 0);
@@ -4351,7 +4625,7 @@ bool asm_assemble(const char *file, const char *text,
           }
         }
 
-        emit_u8(mem_out, written_out, min_written, max_written, pc, op->opcode);
+        emit_u8(image, pc, op->opcode);
         if (op->bytes == 1) {
           pc += 1;
         } else if (am == AM_ZPREL) {
@@ -4359,10 +4633,10 @@ bool asm_assemble(const char *file, const char *text,
           bool unr = false;
           bool z_ok = expr_eval(curf, r->line_no, r->op_col, pat.expr, &syms,
                                anon_addrs, anon_count, anon_here, false, &unr,
-                               &zp, diags, proc_name, parent_label);
+                               &zp, diags, proc_name, scope_parent(scope_stack,scope_depth,parent_label));
           bool d_ok = expr_eval(curf, r->line_no, r->op_col, pat.expr_blk, &syms,
                                anon_addrs, anon_count, anon_here, false, &unr,
-                               &dst, diags, proc_name, parent_label);
+                               &dst, diags, proc_name, scope_parent(scope_stack,scope_depth,parent_label));
           if (z_ok && d_ok) {
             if (zp.kind != EXPR_VAL_NUM || zp.num < 0 || zp.num > 255 ||
                 dst.kind != EXPR_VAL_NUM || !in_u16(dst.num)) {
@@ -4374,35 +4648,32 @@ bool asm_assemble(const char *file, const char *text,
                 diag_addf(diags, DIAG_ERROR, curf, r->line_no, r->op_col,
                           (unsigned)r->operand.len, "bit branch target out of range");
               else {
-                emit_u8(mem_out, written_out, min_written, max_written, pc + 1, (uint8_t)zp.num);
-                emit_u8(mem_out, written_out, min_written, max_written, pc + 2, (uint8_t)rel);
+                emit_u8(image, pc + 1, (uint8_t)zp.num);
+                emit_u8(image, pc + 2, (uint8_t)rel);
               }
             }
           }
           expr_val_free(&zp); expr_val_free(&dst);
           pc += 3;
         } else if (am == AM_BLK) {
-          // MVN/MVP: opcode, dstbank, srcbank
-          expr_val_t ev1 = {0}, ev2 = {0};
-          bool unr = false;
-          long long v1 = 0, v2 = 0;
-          if (expr_eval(curf, r->line_no, r->op_col, pat.expr, &syms,
-                        anon_addrs, anon_count, anon_here, false, &unr, &ev1,
-                        diags, proc_name, parent_label) &&
-              ev1.kind == EXPR_VAL_NUM)
-            v1 = ev1.num;
-          expr_val_free(&ev1);
-          unr = false;
-          if (expr_eval(curf, r->line_no, r->op_col, pat.expr_blk, &syms,
-                        anon_addrs, anon_count, anon_here, false, &unr, &ev2,
-                        diags, proc_name, parent_label) &&
-              ev2.kind == EXPR_VAL_NUM)
-            v2 = ev2.num;
-          expr_val_free(&ev2);
-          emit_u8(mem_out, written_out, min_written, max_written,
-                  (pc + 1), (uint8_t)(v2 & 0xFF));
-          emit_u8(mem_out, written_out, min_written, max_written,
-                  (pc + 2), (uint8_t)(v1 & 0xFF));
+          // Source syntax is src,dst; CPU encoding is dst,src.
+          expr_val_t ev1={0}, ev2={0}; bool unr=false;
+          bool ok1=expr_eval(curf,r->line_no,r->op_col,pat.expr,&syms,anon_addrs,
+                             anon_count,anon_here,false,&unr,&ev1,diags,proc_name,parent_label);
+          unr=false;
+          bool ok2=expr_eval(curf,r->line_no,r->op_col,pat.expr_blk,&syms,anon_addrs,
+                             anon_count,anon_here,false,&unr,&ev2,diags,proc_name,parent_label);
+          if (ok1 && ok2) {
+            if (ev1.kind!=EXPR_VAL_NUM || ev2.kind!=EXPR_VAL_NUM ||
+                ev1.num<0 || ev1.num>255 || ev2.num<0 || ev2.num>255)
+              diag_addf(diags,DIAG_ERROR,curf,r->line_no,r->op_col,(unsigned)r->operand.len,
+                        "MVN/MVP banks must be integers 0..255");
+            else {
+              emit_u8(image, pc+1,(uint8_t)ev2.num);
+              emit_u8(image, pc+2,(uint8_t)ev1.num);
+            }
+          }
+          expr_val_free(&ev1); expr_val_free(&ev2);
           pc += 3;
         } else if (op->bytes == 2) {
           // immediate or zp or (zp,x) etc
@@ -4415,7 +4686,7 @@ bool asm_assemble(const char *file, const char *text,
             bool unr = false;
             if (expr_eval(curf, r->line_no, r->op_col, ex, &syms, anon_addrs,
                           anon_count, anon_here, false, &unr, &ev, diags,
-                          proc_name, parent_label)) {
+                          proc_name, scope_parent(scope_stack,scope_depth,parent_label))) {
               if (ev.kind != EXPR_VAL_NUM) {
                 diag_addf(diags, DIAG_ERROR, curf, r->line_no, r->op_col,
                           (unsigned)r->operand.len, "operand must be numeric");
@@ -4427,13 +4698,11 @@ bool asm_assemble(const char *file, const char *text,
                               (unsigned)r->operand.len,
                               "word out of range (0..65535)");
                   } else {
-                    emit_u8(mem_out, written_out, min_written, max_written,
-                            (pc + 1), (uint8_t)(opv & 0xFF));
-                    emit_u8(mem_out, written_out, min_written, max_written,
-                            (pc + 2), (uint8_t)((opv >> 8) & 0xFF));
+                    emit_u8(image, (pc + 1), (uint8_t)(opv & 0xFF));
+                    emit_u8(image, (pc + 2), (uint8_t)((opv >> 8) & 0xFF));
                   }
                 } else {
-                  if (opv < (am == AM_ZP && r->mnem.len == 4 ? 0 : -128) || opv > 0xFF) {
+                  if (opv < (am == AM_IMM ? -128 : 0) || opv > 0xFF) {
                     // Check if this is a 65816 IMM that could be 16-bit with
                     // REP
                     bool gave_rep_hint = false;
@@ -4443,7 +4712,7 @@ bool asm_assemble(const char *file, const char *text,
                       sv_to_upper3(r->mnem, mn_rh);
                       bool always8h = (strcmp(mn_rh, "REP") == 0 ||
                                        strcmp(mn_rh, "SEP") == 0 ||
-                                       strcmp(mn_rh, "WDM") == 0 || strcmp(mn_rh, "COP") == 0);
+                                       strcmp(mn_rh, "WDM") == 0 || strcmp(mn_rh, "COP") == 0 || strcmp(mn_rh, "BRK") == 0);
                       if (!always8h) {
                         bool is_idx_h = (strcmp(mn_rh, "CPX") == 0 ||
                                          strcmp(mn_rh, "CPY") == 0 ||
@@ -4466,39 +4735,30 @@ bool asm_assemble(const char *file, const char *text,
                                 "byte out of range (0..255)");
                     }
                   } else {
-                    emit_u8(mem_out, written_out, min_written, max_written,
-                            (pc + 1), (uint8_t)(opv & 0xFF));
+                    emit_u8(image, (pc + 1), (uint8_t)(opv & 0xFF));
                   }
                 }
               }
             }
             expr_val_free(&ev);
           }
-          pc += (uint16_t)(2 + imm_extra);
+          pc += 2 + imm_extra;
         } else if (op->bytes == 3 && am == AM_RELL) {
           // BRL/PER: 16-bit relative
           expr_val_t ev = {0};
           bool unr = false;
           if (expr_eval(curf, r->line_no, r->op_col, pat.expr, &syms,
                         anon_addrs, anon_count, anon_here, false, &unr, &ev,
-                        diags, proc_name, parent_label)) {
-            if (ev.kind != EXPR_VAL_NUM || !in_u16(ev.num)) {
+                        diags, proc_name, scope_parent(scope_stack,scope_depth,parent_label))) {
+            if (ev.kind != EXPR_VAL_NUM || (wide ? (!addr_fits(ev.num,limit) || ((uint32_t)ev.num>>16)!=(pc>>16)) : !in_u16(ev.num))) {
               diag_addf(diags, DIAG_ERROR, curf, r->line_no, r->op_col,
                         (unsigned)r->operand.len,
-                        "branch target must be 0..65535");
+                        wide?"branch target must be in the same program bank":"branch target must be 0..65535");
             } else {
               uint16_t target = (uint16_t)ev.num;
-              int rel = (int)target - (int)(pc + 3);
-              if (rel < -32768 || rel > 32767) {
-                diag_addf(diags, DIAG_ERROR, curf, r->line_no, r->op_col,
-                          (unsigned)r->operand.len,
-                          "BRL branch out of range (+-32767 bytes)");
-              } else {
-                emit_u8(mem_out, written_out, min_written, max_written,
-                        (pc + 1), (uint8_t)(rel & 0xFF));
-                emit_u8(mem_out, written_out, min_written, max_written,
-                        (pc + 2), (uint8_t)((rel >> 8) & 0xFF));
-              }
+              uint16_t rel=(uint16_t)(target-(uint16_t)(pc+3));
+              emit_u8(image, pc+1,(uint8_t)rel);
+              emit_u8(image, pc+2,(uint8_t)(rel>>8));
             }
           }
           expr_val_free(&ev);
@@ -4515,14 +4775,13 @@ bool asm_assemble(const char *file, const char *text,
           bool unr = false;
           if (expr_eval(curf, r->line_no, r->op_col, ex, &syms, anon_addrs,
                         anon_count, anon_here, false, &unr, &ev, diags,
-                        proc_name, parent_label)) {
-            if (ev.kind != EXPR_VAL_NUM || !in_u16(ev.num)) {
+                        proc_name, scope_parent(scope_stack,scope_depth,parent_label))) {
+            if (ev.kind != EXPR_VAL_NUM || (near_jump ? (!addr_fits(ev.num,limit) || ((uint32_t)ev.num>>16)!=(pc>>16)) : !in_u16(ev.num))) {
               diag_addf(diags, DIAG_ERROR, curf, r->line_no, r->op_col,
                         (unsigned)r->operand.len,
-                        "word out of range (0..65535)");
+                        near_jump?"JMP/JSR target must be in the same program bank":"word out of range (0..65535)");
             } else {
-              emit_le16(mem_out, written_out, min_written, max_written,
-                        (pc + 1), (uint16_t)ev.num);
+              emit_le16(image, (pc + 1), (uint16_t)ev.num);
             }
           }
           expr_val_free(&ev);
@@ -4533,7 +4792,7 @@ bool asm_assemble(const char *file, const char *text,
           bool unr = false;
           if (expr_eval(curf, r->line_no, r->op_col, pat.expr, &syms,
                         anon_addrs, anon_count, anon_here, false, &unr, &ev,
-                        diags, proc_name, parent_label)) {
+                        diags, proc_name, scope_parent(scope_stack,scope_depth,parent_label))) {
             if (ev.kind != EXPR_VAL_NUM) {
               diag_addf(diags, DIAG_ERROR, curf, r->line_no, r->op_col,
                         (unsigned)r->operand.len, "operand must be numeric");
@@ -4544,12 +4803,9 @@ bool asm_assemble(const char *file, const char *text,
                           (unsigned)r->operand.len,
                           "24-bit address out of range (0..$FFFFFF)");
               } else {
-                emit_u8(mem_out, written_out, min_written, max_written,
-                        (pc + 1), (uint8_t)(lv & 0xFF));
-                emit_u8(mem_out, written_out, min_written, max_written,
-                        (pc + 2), (uint8_t)((lv >> 8) & 0xFF));
-                emit_u8(mem_out, written_out, min_written, max_written,
-                        (pc + 3), (uint8_t)((lv >> 16) & 0xFF));
+                emit_u8(image, (pc + 1), (uint8_t)(lv & 0xFF));
+                emit_u8(image, (pc + 2), (uint8_t)((lv >> 8) & 0xFF));
+                emit_u8(image, (pc + 3), (uint8_t)((lv >> 16) & 0xFF));
               }
             }
           }
@@ -4557,7 +4813,7 @@ bool asm_assemble(const char *file, const char *text,
           pc += 4;
         }
       }
-      r->emit_len = (uint16_t)(pc - pc_before);
+      r->emit_len = pc - pc_before;
 
       // Process .halt/.alert/.unhalt/.unalert guard directives.
       if (r->kind == LK_GUARD) {
@@ -4627,12 +4883,12 @@ bool asm_assemble(const char *file, const char *text,
           bool ok_s = expr_eval(curf2, r->line_no, r->op_col, start_sv,
                                 &syms, anon_addrs, anon_count, anon_here,
                                 false, &unr_s, &ev_start, diags,
-                                proc_name, parent_label);
-          uint16_t rstart = 0, rend = 0;
+                                proc_name, scope_parent(scope_stack,scope_depth,parent_label));
+          uint32_t rstart = 0, rend = 0;
           bool addr_ok = false;
           if (ok_s && ev_start.kind == EXPR_VAL_NUM &&
-              ev_start.num >= 0 && ev_start.num <= 0xFFFF) {
-            rstart = (uint16_t)ev_start.num;
+              ev_start.num >= 0 && ev_start.num <= limit) {
+            rstart = (uint32_t)ev_start.num;
             rend   = rstart; /* default: single byte */
             addr_ok = true;
             /* Evaluate end address if present. */
@@ -4642,10 +4898,10 @@ bool asm_assemble(const char *file, const char *text,
               bool ok_e = expr_eval(curf2, r->line_no, r->op_col, end_sv,
                                     &syms, anon_addrs, anon_count, anon_here,
                                     false, &unr_e, &ev_end, diags,
-                                    proc_name, parent_label);
+                                    proc_name, scope_parent(scope_stack,scope_depth,parent_label));
               if (ok_e && ev_end.kind == EXPR_VAL_NUM &&
-                  ev_end.num >= 0 && ev_end.num <= 0xFFFF) {
-                rend = (uint16_t)ev_end.num;
+                  ev_end.num >= 0 && ev_end.num <= limit) {
+                rend = (uint32_t)ev_end.num;
                 if (rend < rstart) {
                   diag_addf(diags, DIAG_ERROR, curf2, r->line_no, r->op_col,
                             (unsigned)r->operand.len,
@@ -4655,14 +4911,14 @@ bool asm_assemble(const char *file, const char *text,
                 }
               } else if (ok_e) {
                 diag_addf(diags, DIAG_ERROR, curf2, r->line_no, r->op_col, 1,
-                          "guard range end address must be 0..65535");
+                          wide?"guard range end address must be 0..$FFFFFF":"guard range end address must be 0..65535");
                 addr_ok = false;
               }
               expr_val_free(&ev_end);
             }
           } else if (ok_s) {
             diag_addf(diags, DIAG_ERROR, curf2, r->line_no, r->op_col, 1,
-                      "guard address must be 0..65535");
+                      wide?"guard address must be 0..$FFFFFF":"guard address must be 0..65535");
           }
           expr_val_free(&ev_start);
 
@@ -4693,67 +4949,24 @@ bool asm_assemble(const char *file, const char *text,
               longa2 = is_on ? false : true;
             else
               longi2 = is_on ? false : true;
+            if (is_on) e816_2=0;
           } /* else: already flagged in pass1 */
         } else if (r->kind == LK_INSTR) {
-          char mn_p2[8] = {0};
-          sv_to_upper3(r->mnem, mn_p2);
-          if ((strcmp(mn_p2, "REP") == 0 || strcmp(mn_p2, "SEP") == 0) &&
-              r->operand.len > 0) {
-            sv_t oper = sv_trim(r->operand);
-            if (oper.len > 0 && oper.p[0] == '#') {
-              oper.p++;
-              oper.len--;
-              char tmp[32];
-              size_t tl = oper.len < 31 ? oper.len : 31;
-              memcpy(tmp, oper.p, tl);
-              tmp[tl] = 0;
-              const char *sp2 = tmp;
-              int base2 = 0;
-              if (*sp2 == '$' || *sp2 == '&') {
-                sp2++;
-                base2 = 16;
-              }
-              char *ep = NULL;
-              long fv = strtol(sp2, &ep, base2);
-              if (ep && ep != sp2) {
-                if (strcmp(mn_p2, "REP") == 0) {
-                  if (fv & 0x20)
-                    longa2 = false;
-                  if (fv & 0x10)
-                    longi2 = false;
-                } else {
-                  if (fv & 0x20)
-                    longa2 = true;
-                  if (fv & 0x10)
-                    longi2 = true;
-                }
-              }
-            }
-          }
+          track_816_status(r,curf,&syms,anon_addrs,anon_count,anon_here,
+                           proc_name,scope_parent(scope_stack,scope_depth,parent_label),diags,&e816_2,&carry816_2,&longa2,&longi2);
         }
       }
     }
 
     // Flush any pending overwrite run from the final line.
-    if (g_ow_owner) {
+    if (g_ow_tracking) {
       ow_flush_run();
     }
 
-    // teardown overwrite detection for this pass2 run
-    if (ow_owner)
-      free(ow_owner);
-    if (ow_firstval)
-      free(ow_firstval);
-    ow_owner = NULL;
-    ow_firstval = NULL;
-    g_ow_settings = NULL;
-    g_ow_file = NULL;
-    g_ow_diags = NULL;
-    g_ow_lines = NULL;
-    g_ow_line_count = 0;
-    g_ow_cur_index = 0;
-    g_ow_owner = NULL;
-    g_ow_firstval = NULL;
+    ow_free_banks();
+    g_ow_tracking=false;
+    g_ow_settings=NULL;g_ow_file=NULL;g_ow_diags=NULL;g_ow_lines=NULL;
+    g_ow_line_count=0;g_ow_cur_index=0;
     /* Tear down guard state. */
     guards_reset();
     g_guard_diags      = NULL;
@@ -4761,171 +4974,53 @@ bool asm_assemble(const char *file, const char *text,
     g_guard_cur_index  = 0;
     g_guard_lines      = NULL;
     g_guard_line_count = 0;
-    g_written_explicit = NULL;
     g_emit_is_res_fill = false;
     g_pc_was_set       = false;
 
-    symtab_free(&syms);
-
-    if (diags_has_errors(diags)) {
+    if (changed && !g_emit_oom && iter<31) {
+      symtab_free(&syms);
+      while(diags->count>diag_base) free(diags->items[--diags->count].file);
+      continue;
+    }
+    if(changed) diag_addf(diags,DIAG_ERROR,file,1,1,1,"assembly layout did not converge");
+    if(layout_mismatch && !diags_has_errors(diags))
+      diag_addf(diags,DIAG_ERROR,file,1,1,1,"assembly layout changed between passes");
+    if (diags_has_errors(diags) || g_emit_failed) {
+      symtab_free(&syms);
       free(cached_am);
       free(anon_addrs);
       free(lines);
+      strpool_free(&file_pool);
       return false;
     }
-
-    if (!changed)
-      break; // stable
-             // loop again with new cached_am affecting pass1
-  }
-
-  // Build the final symbol table from the assembled line records.
-  // This is the source of truth for symbol dumps and --start/--end evaluation.
-  symtab_t final_syms;
-  symtab_init(&final_syms);
-
-  // Pass A: insert all address labels using the final per-line PC.
-  // We replay proc scope tracking to correctly prefix scoped labels.
-  char final_proc_name[128] = {0};
-  char final_parent_label[128] = {0};
-  // Reuse scope_depth/scope_stack from earlier (already declared); reset for
-  // final pass.
-  scope_depth = 0;
-  memset(scope_stack, 0, sizeof(scope_stack));
-  for (size_t i = 0; i < line_count; i++) {
-    const line_rec_t *r = &lines[i];
-    // Track proc scope
-    if (r->kind == LK_PROC) {
-      if (r->operand.len > 0 && r->operand.len < sizeof(final_proc_name)) {
-        memcpy(final_proc_name, r->operand.p, r->operand.len);
-        final_proc_name[r->operand.len] = 0;
-        // proc name also acts as parent for @ labels
-        memcpy(final_parent_label, final_proc_name, r->operand.len);
-        final_parent_label[r->operand.len] = 0;
-        sv_t pname = {final_proc_name, r->operand.len};
-        (void)symtab_put(&final_syms, pname, r->pc);
-      }
-      continue;
-    }
-    if (r->kind == LK_ENDPROC) {
-      final_proc_name[0] = 0;
-      continue;
-    }
-    // .scope / .endscope in final pass (for symbol export tracking)
-    if (r->kind == LK_SCOPE) {
-      if (scope_depth < 8) {
-        if (r->operand.len > 0 && r->operand.len < sizeof(scope_stack[0])) {
-          memcpy(scope_stack[scope_depth], r->operand.p, r->operand.len);
-          scope_stack[scope_depth][r->operand.len] = 0;
-        } else {
-          scope_stack[scope_depth][0] = 0;
-        }
-        scope_depth++;
-      }
-      continue;
-    }
-    if (r->kind == LK_ENDSCOPE) {
-      if (scope_depth > 0) {
-        scope_depth--;
-        scope_stack[scope_depth][0] = 0;
-      }
-      continue;
-    }
-    if (!r->label.len)
-      continue;
-    if (r->kind == LK_EQU)
-      continue; // constants handled in pass B
-    sv_t k = r->label;
-    if (k.len && k.p[0] == '.') {
-      k.p++;
-      k.len--;
-    }
-    // Apply proc or parent prefix for @ labels and proc-scoped labels
-    const char *scope = final_proc_name[0]
-                            ? final_proc_name
-                            : (scope_depth > 0 ? scope_stack[scope_depth - 1]
-                                               : final_parent_label);
-    char scoped_label[256];
-    if (k.len && k.p[0] == '@') {
-      // @ local label: store as "Parent::@name"
-      if (scope[0]) {
-        size_t plen = strlen(scope);
-        if (plen + 2 + k.len < sizeof(scoped_label)) {
-          memcpy(scoped_label, scope, plen);
-          scoped_label[plen] = ':';
-          scoped_label[plen + 1] = ':';
-          memcpy(scoped_label + plen + 2, k.p, k.len);
-          k.p = scoped_label;
-          k.len = plen + 2 + k.len;
-        }
-      }
-    } else {
-      // Global label: update final_parent_label (outside proc)
-      if (!final_proc_name[0] && k.len < sizeof(final_parent_label)) {
-        memcpy(final_parent_label, k.p, k.len);
-        final_parent_label[k.len] = 0;
-      }
-      // Apply proc prefix if inside a .proc
-      if (final_proc_name[0] && k.len) {
-        size_t plen = strlen(final_proc_name);
-        if (plen + 2 + k.len < sizeof(scoped_label)) {
-          memcpy(scoped_label, final_proc_name, plen);
-          scoped_label[plen] = ':';
-          scoped_label[plen + 1] = ':';
-          memcpy(scoped_label + plen + 2, k.p, k.len);
-          k.p = scoped_label;
-          k.len = plen + 2 + k.len;
-        }
-      }
-    }
-    (void)symtab_put(&final_syms, k, r->pc);
-  }
-
-  // Pass B: evaluate and insert EQU/"=" constants.
-  // (We do this after labels so --start/--end can reference any label.)
-  for (size_t i = 0; i < line_count; i++) {
-    const line_rec_t *r = &lines[i];
-    if (r->kind != LK_EQU)
-      continue;
-    const char *curf = r->file ? r->file : file;
-    if (!r->label.len)
-      continue;
-    if (r->operand.len == 0) {
-      diag_addf(diags, DIAG_ERROR, curf, r->line_no, r->op_col, 1,
-                "missing EQU expression");
-      continue;
-    }
-    sv_t k = r->label;
-    if (k.len && k.p[0] == '.') {
-      k.p++;
-      k.len--;
-    }
-    expr_val_t v = {0};
-    bool unr = false;
-    if (expr_eval(curf, r->line_no, r->op_col, r->operand, &final_syms,
-                  anon_addrs, anon_count, anon_count, false, &unr, &v, diags,
-                  proc_name, parent_label)) {
-      if (v.kind != EXPR_VAL_NUM || v.num < 0 || v.num > 0xFFFFFF) {
-        diag_addf(diags, DIAG_ERROR, curf, r->line_no, r->op_col,
-                  (unsigned)r->operand.len,
-                  "EQU expression must be 0..$FFFFFF");
-      } else {
-        int32_t prev = 0;
-        if (symtab_get(&final_syms, k, &prev) && prev != (int32_t)v.num) {
-          diag_addf(diags, DIAG_ERROR, curf, r->line_no, r->label_col,
-                    (unsigned)r->label.len, "symbol '%.*s' redefined",
-                    (int)r->label.len, r->label.p);
-        } else {
-          (void)symtab_put(&final_syms, k, (int32_t)v.num);
-        }
-      }
-    }
-    expr_val_free(&v);
+    final_syms=syms; // pass-one symbols agree with final emitted layout
+    break; // stable
   }
 
   // Process .error/.warning directives once, using the final symbol table.
+  proc_name[0]=parent_label[0]=0;
+  scope_depth=0; anon_here=0;
+  memset(scope_stack,0,sizeof(scope_stack));
   for (size_t i = 0; i < line_count; i++) {
     const line_rec_t *r = &lines[i];
+    if (r->anon_label_def) ++anon_here;
+    if (r->label.len && r->kind!=LK_EQU && !proc_name[0]) {
+      sv_t k=r->label;
+      if (k.len && *k.p=='.') { ++k.p; --k.len; }
+      if (k.len && *k.p!='@') {
+        parent_label[0]=0;
+        if (k.len<sizeof(parent_label)) {
+          memcpy(parent_label,k.p,k.len); parent_label[k.len]=0;
+        }
+      }
+    }
+    if (r->kind==LK_PROC) {
+      memcpy(proc_name,r->operand.p,r->operand.len); proc_name[r->operand.len]=0;
+    } else if (r->kind==LK_ENDPROC) proc_name[0]=0;
+    else if (r->kind==LK_SCOPE) {
+      memcpy(scope_stack[scope_depth],r->operand.p,r->operand.len);
+      scope_stack[scope_depth++][r->operand.len]=0;
+    } else if (r->kind==LK_ENDSCOPE) --scope_depth;
     if (r->kind != LK_DIAG)
       continue;
     const char *curf = r->file ? r->file : file;
@@ -4961,8 +5056,8 @@ bool asm_assemble(const char *file, const char *text,
       expr_val_t cv = {0};
       bool unr = false;
       if (expr_eval(curf, r->line_no, cols[0], items[0], &final_syms,
-                    anon_addrs, anon_count, anon_count, false, &unr, &cv, diags,
-                    proc_name, parent_label)) {
+                    anon_addrs, anon_count, anon_here, false, &unr, &cv, diags,
+                    proc_name, scope_parent(scope_stack,scope_depth,parent_label))) {
         if (cv.kind != EXPR_VAL_NUM) {
           diag_addf(diags, DIAG_ERROR, curf, r->line_no, cols[0],
                     (unsigned)items[0].len,
@@ -4986,8 +5081,8 @@ bool asm_assemble(const char *file, const char *text,
     expr_val_t mv = {0};
     bool unr = false;
     if (expr_eval(curf, r->line_no, msg_col, msg_sv, &final_syms, anon_addrs,
-                  anon_count, anon_count, false, &unr, &mv, diags, proc_name,
-                  parent_label)) {
+                  anon_count, anon_here, false, &unr, &mv, diags, proc_name,
+                  scope_parent(scope_stack,scope_depth,parent_label))) {
       if (mv.kind != EXPR_VAL_STR) {
         diag_addf(diags, DIAG_ERROR, curf, r->line_no, msg_col,
                   (unsigned)msg_sv.len, "message must be a string");
@@ -5009,8 +5104,29 @@ bool asm_assemble(const char *file, const char *text,
   //            ldwarning -> treated as warning (linker warning not applicable
   //            here)
   // The condition is TRUE (non-zero) means OK — assert passes.
+  proc_name[0]=parent_label[0]=0;
+  scope_depth=0; anon_here=0;
+  memset(scope_stack,0,sizeof(scope_stack));
   for (size_t i = 0; i < line_count; i++) {
     const line_rec_t *r = &lines[i];
+    if (r->anon_label_def) ++anon_here;
+    if (r->label.len && r->kind!=LK_EQU && !proc_name[0]) {
+      sv_t k=r->label;
+      if (k.len && *k.p=='.') { ++k.p; --k.len; }
+      if (k.len && *k.p!='@') {
+        parent_label[0]=0;
+        if (k.len<sizeof(parent_label)) {
+          memcpy(parent_label,k.p,k.len); parent_label[k.len]=0;
+        }
+      }
+    }
+    if (r->kind==LK_PROC) {
+      memcpy(proc_name,r->operand.p,r->operand.len); proc_name[r->operand.len]=0;
+    } else if (r->kind==LK_ENDPROC) proc_name[0]=0;
+    else if (r->kind==LK_SCOPE) {
+      memcpy(scope_stack[scope_depth],r->operand.p,r->operand.len);
+      scope_stack[scope_depth++][r->operand.len]=0;
+    } else if (r->kind==LK_ENDSCOPE) --scope_depth;
     if (r->kind != LK_ASSERT)
       continue;
     const char *curf = r->file ? r->file : file;
@@ -5028,10 +5144,10 @@ bool asm_assemble(const char *file, const char *text,
     unsigned cnt = 0;
     dir_split_items(r->operand, items, cols, &cnt, 4, r->op_col);
 
-    if (cnt < 3) {
+    if (cnt < 2) {
       diag_addf(diags, DIAG_ERROR, curf, r->line_no, r->op_col,
                 (unsigned)r->operand.len,
-                ".assert requires 3 arguments: .assert <expr>, "
+                ".assert requires condition and message, with optional severity: .assert <expr>, "
                 "<error|warning|ldwarning>, \"message\"");
       continue;
     }
@@ -5049,8 +5165,8 @@ bool asm_assemble(const char *file, const char *text,
     expr_val_t cv = {0};
     bool unr = false;
     if (!expr_eval(curf, r->line_no, cols[0], items[0], &final_syms, anon_addrs,
-                   anon_count, anon_count, false, &unr, &cv, diags, proc_name,
-                   parent_label)) {
+                   anon_count, anon_here, false, &unr, &cv, diags, proc_name,
+                   scope_parent(scope_stack,scope_depth,parent_label))) {
       expr_val_free(&cv);
       continue;
     }
@@ -5064,11 +5180,8 @@ bool asm_assemble(const char *file, const char *text,
     bool condition_ok = (cv.num != 0);
     expr_val_free(&cv);
 
-    if (condition_ok)
-      continue; // assert passed — nothing to do
-
     // Determine error type (item 1)
-    sv_t errtype = items[1];
+    sv_t errtype = cnt==2 ? sv_from_cstr("error") : items[1];
     // trim whitespace
     while (errtype.len && (*errtype.p == ' ' || *errtype.p == '\t')) {
       errtype.p++;
@@ -5094,39 +5207,39 @@ bool asm_assemble(const char *file, const char *text,
     // Evaluate message string (item 2)
     expr_val_t mv = {0};
     unr = false;
-    if (!expr_eval(curf, r->line_no, cols[2], items[2], &final_syms, anon_addrs,
-                   anon_count, anon_count, false, &unr, &mv, diags, proc_name,
-                   parent_label)) {
+    if (!expr_eval(curf, r->line_no, cols[cnt-1], items[cnt-1], &final_syms, anon_addrs,
+                   anon_count, anon_here, false, &unr, &mv, diags, proc_name,
+                   scope_parent(scope_stack,scope_depth,parent_label))) {
       expr_val_free(&mv);
       continue;
     }
     if (mv.kind != EXPR_VAL_STR) {
-      diag_addf(diags, DIAG_ERROR, curf, r->line_no, cols[2],
-                (unsigned)items[2].len,
+      diag_addf(diags, DIAG_ERROR, curf, r->line_no, cols[cnt-1],
+                (unsigned)items[cnt-1].len,
                 ".assert message must be a string literal");
       expr_val_free(&mv);
       continue;
     }
-    diag_addf(diags, dk, curf, r->line_no, r->mnem_col, (unsigned)r->mnem.len,
+    if (!condition_ok) diag_addf(diags, dk, curf, r->line_no, r->mnem_col, (unsigned)r->mnem.len,
               ".assert failed: %.*s", (int)mv.str_len, mv.str);
     expr_val_free(&mv);
   }
 
-  uint16_t sel_start = 0x0000;
-  uint16_t sel_end = 0xFFFF;
+  uint32_t sel_start=0;
+  uint32_t sel_end=limit;
 
   if (start_expr && *start_expr) {
     sv_t sv = sv_from_cstr(start_expr);
     expr_val_t v = {0};
     bool unr = false;
     if (expr_eval(file, 1, 1, sv, &final_syms, anon_addrs, anon_count,
-                  anon_count, false, &unr, &v, diags, proc_name,
-                  parent_label)) {
-      if (v.kind != EXPR_VAL_NUM || !in_u16(v.num)) {
+                  anon_count, false, &unr, &v, diags, NULL,
+                  NULL)) {
+      if (v.kind != EXPR_VAL_NUM || !addr_fits(v.num,limit)) {
         diag_addf(diags, DIAG_ERROR, file, 1, 1, (unsigned)sv.len,
                   "--start out of range");
       } else {
-        sel_start = (uint16_t)v.num;
+        sel_start = (uint32_t)v.num;
       }
     }
     expr_val_free(&v);
@@ -5136,13 +5249,13 @@ bool asm_assemble(const char *file, const char *text,
     expr_val_t v = {0};
     bool unr = false;
     if (expr_eval(file, 1, 1, sv, &final_syms, anon_addrs, anon_count,
-                  anon_count, false, &unr, &v, diags, proc_name,
-                  parent_label)) {
-      if (v.kind != EXPR_VAL_NUM || !in_u16(v.num)) {
+                  anon_count, false, &unr, &v, diags, NULL,
+                  NULL)) {
+      if (v.kind != EXPR_VAL_NUM || !addr_fits(v.num,limit)) {
         diag_addf(diags, DIAG_ERROR, file, 1, 1, (unsigned)sv.len,
                   "--end out of range");
       } else {
-        sel_end = (uint16_t)v.num;
+        sel_end = (uint32_t)v.num;
       }
     }
     expr_val_free(&v);
@@ -5151,15 +5264,25 @@ bool asm_assemble(const char *file, const char *text,
     diag_addf(diags, DIAG_ERROR, file, 1, 1, 1, "--end must be >= --start");
   }
 
-  if (out_start)
-    *out_start = sel_start;
-  if (out_end)
-    *out_end = sel_end;
+  image->out_start=sel_start;
+  image->out_end=sel_end;
 
   free(cached_am);
 
+  if(file_pool.failed)
+    diag_addf(diags,DIAG_ERROR,file,1,1,1,"out of memory tracking assembly input paths");
+  image->input_paths=file_pool.v;
+  image->input_count=file_pool.n;
+  file_pool=(strpool_t){0};
+  const char *products[]={settings->out_path,settings->list_path,settings->sym_path};
+  for(unsigned i=0;i<3;i++) {
+    if(!products[i] || !*products[i] || (i && !strcmp(products[i],"-"))) continue;
+    if(asm_image_output_conflicts(image,products[i]))
+      diag_addf(diags,DIAG_ERROR,file,1,1,1,"output path refers to an assembly input: %s",products[i]);
+  }
+  // Never open (and truncate) listing/symbol destinations on failed assembly.
   // Listing output (BBC BASIC style)
-  if (settings) {
+  if (settings && !diags_has_errors(diags)) {
     FILE *lf = NULL;
     if (settings->list_path && settings->list_path[0]) {
       if (strcmp(settings->list_path, "-") != 0) {
@@ -5174,18 +5297,21 @@ bool asm_assemble(const char *file, const char *text,
     }
     if (!diags_has_errors(diags)) {
       if (settings->list_stdout) {
-        listing_write(stdout, settings, file, text, lines, line_count, mem_out);
+        listing_write(stdout, settings, file, text, lines, line_count, image,wide);
       }
       if (lf) {
-        listing_write(lf, settings, file, text, lines, line_count, mem_out);
+        listing_write(lf, settings, file, text, lines, line_count, image,wide);
       }
     }
-    if (lf)
-      fclose(lf);
+    if(lf) {
+      bool ok=!ferror(lf);
+      if(fclose(lf)!=0) ok=false;
+      if(!ok) diag_addf(diags,DIAG_ERROR,file,1,1,1,"failed writing listing file '%s'",settings->list_path);
+    }
   }
 
   // Symbol dump
-  if (settings &&
+  if (settings && !diags_has_errors(diags) &&
       (settings->sym_stdout || (settings->sym_path && settings->sym_path[0]))) {
     FILE *sf = NULL;
     if (settings->sym_path && settings->sym_path[0] &&
@@ -5198,17 +5324,20 @@ bool asm_assemble(const char *file, const char *text,
     }
     if (!diags_has_errors(diags)) {
       if (settings->sym_stdout) {
-        symbols_write(stdout, settings, &final_syms);
+        if(!symbols_write(stdout,settings,&final_syms,wide))
+          diag_addf(diags,DIAG_ERROR,file,1,1,1,"failed writing symbols");
       }
       if (sf) {
-        symbols_write(sf, settings, &final_syms);
+        if(!symbols_write(sf,settings,&final_syms,wide))
+          diag_addf(diags,DIAG_ERROR,file,1,1,1,"failed writing symbol file '%s'",settings->sym_path);
       } else if (settings->sym_path && settings->sym_path[0] &&
                  strcmp(settings->sym_path, "-") == 0) {
-        symbols_write(stdout, settings, &final_syms);
+        if(!symbols_write(stdout,settings,&final_syms,wide))
+          diag_addf(diags,DIAG_ERROR,file,1,1,1,"failed writing symbols");
       }
     }
-    if (sf)
-      fclose(sf);
+    if(sf && fclose(sf)!=0)
+      diag_addf(diags,DIAG_ERROR,file,1,1,1,"failed writing symbol file '%s'",settings->sym_path);
   }
 
   symtab_free(&final_syms);
@@ -5219,4 +5348,36 @@ bool asm_assemble(const char *file, const char *text,
 
   free(lines);
   return !diags_has_errors(diags);
+}
+bool asm_assemble_image(const char *file,const char *text,const asm_settings_t *settings,
+                        const char *start_expr,const char *end_expr,asm_image_t *image,diags_t *diags) {
+  if(!image || !settings || !diags) return false;
+  asm_image_free(image);
+  bool ok=assemble_image_impl(file,text,settings,start_expr,end_expr,image,
+                               settings->cpu==ASM_CPU_65816,diags);
+  if(!ok) asm_image_free(image);
+  return ok;
+}
+bool asm_assemble(const char *file,const char *text,const asm_settings_t *settings,
+                  const char *start_expr,const char *end_expr,uint8_t *mem_out,uint8_t *written_out,
+                  uint8_t *written_explicit,uint16_t *min_written,uint16_t *max_written,
+                  uint16_t *out_start,uint16_t *out_end,diags_t *diags) {
+  if(!mem_out || !settings || !diags) return false;
+  asm_image_t image={0};
+  bool ok=assemble_image_impl(file,text,settings,start_expr,end_expr,&image,false,diags);
+  asm_bank_t *bank=image.banks[0];
+  memset(mem_out,0,ASM_BANK_SIZE);
+  if(written_out)memset(written_out,0,ASM_BANK_SIZE);
+  if(written_explicit)memset(written_explicit,0,ASM_BANK_SIZE);
+  if(ok && bank){
+    memcpy(mem_out,bank->data,ASM_BANK_SIZE);
+    if(written_out)memcpy(written_out,bank->written,ASM_BANK_SIZE);
+    if(written_explicit)memcpy(written_explicit,bank->explicit_bytes,ASM_BANK_SIZE);
+  }
+  if(min_written)*min_written=ok&&image.has_bytes?(uint16_t)image.min_written:0xffff;
+  if(max_written)*max_written=ok&&image.has_bytes?(uint16_t)image.max_written:0;
+  if(out_start)*out_start=ok?(uint16_t)image.out_start:0;
+  if(out_end)*out_end=ok?(uint16_t)image.out_end:0xffff;
+  asm_image_free(&image);
+  return ok;
 }

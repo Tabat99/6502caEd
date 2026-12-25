@@ -46,7 +46,7 @@ void expr_val_free(expr_val_t* v);
 // When non-NULL, @foo references are resolved as parent_label::@foo.
 bool expr_eval(const char* file, unsigned line_no, unsigned base_col,
                sv_t src, const symtab_t* syms,
-               const uint16_t* anon_addrs, size_t anon_count, size_t anon_here,
+               const uint32_t* anon_addrs, size_t anon_count, size_t anon_here,
                bool allow_undef, bool* out_unresolved,
                expr_val_t* out, diags_t* diags,
                const char* proc_name, const char* parent_label);

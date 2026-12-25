@@ -121,13 +121,15 @@ bool run_assembler_ex(const char* asm_path, char* out_path, size_t out_cap,
     return false;
   }
 
+  diags_t diags;
+  diags_init(&diags);
+  source_cpu_profile_t profile=source_cpu_profile_read(src.text,asm_path,&diags);
   source_strip_comments_preserve_layout(&src);
 
   /* Stage 2: preprocess ($define substitution, .include expansion, macros). */
-  diags_t diags;
-  diags_init(&diags);
   defs_t defs;
   defs_init(&defs);
+  if(profile.cpu)defs_set(&defs,"cpu",profile.cpu);
 
   char list_hex_prefix = 0;
   bool list_hex_prefix_cli = false;
@@ -172,18 +174,16 @@ bool run_assembler_ex(const char* asm_path, char* out_path, size_t out_cap,
    * may override via .cpu (the preprocessor writes defs["cpu"]). */
   asm_settings_t as;
   memset(&as, 0, sizeof(as));
-  asm_cpu_t cpu = asm_cpu_from_name("6502");
-  const char* cpuv = defs_get(&defs, sv_from_cstr("cpu"));
-  if (cpuv && (strcmp(cpuv, "6503") == 0 || strcmp(cpuv, "65c02") == 0 || strcmp(cpuv, "65C02") == 0)) {
-    cpu = asm_cpu_from_name("65c02");
-  } else if (cpuv && (strcmp(cpuv, "65816") == 0 || strcmp(cpuv, "65c816") == 0 ||
-                      strcmp(cpuv, "65816s") == 0 || strcmp(cpuv, "w65c816") == 0)) {
-    cpu = asm_cpu_from_name("65816");
+  const char *cpuv=defs_get(&defs,sv_from_cstr("cpu"));
+  source_cpu_profile_resolve(&profile,cpuv,asm_path,opts&&opts->allow_undoc,&as.cpu,&as.allow_undoc,&diags);
+  if (diags_has_errors(&diags)) {
+    if (out_result) runner_result_from_diags(out_result, &diags);
+    free(pp);
+    defs_free(&defs);
+    diags_free(&diags);
+    source_free(&src);
+    return false;
   }
-  /* .cpu 6502u enables undocumented opcodes on the base 6502. */
-  bool undoc_from_cpu = (cpuv && strcmp(cpuv, "6502u") == 0);
-  as.cpu = cpu;
-  as.allow_undoc = undoc_from_cpu || (opts && opts->allow_undoc);
   as.list_stdout = false;
   as.list_path = NULL;
   as.list_show_addr = true;
@@ -344,12 +344,14 @@ bool run_check_ex(const char* asm_path, runner_result_t* out_result, const runne
     return false;
   }
 
-  source_strip_comments_preserve_layout(&src);
-
   diags_t diags;
   diags_init(&diags);
+  source_cpu_profile_t profile=source_cpu_profile_read(src.text,asm_path,&diags);
+  source_strip_comments_preserve_layout(&src);
+
   defs_t defs;
   defs_init(&defs);
+  if(profile.cpu)defs_set(&defs,"cpu",profile.cpu);
 
   char list_hex_prefix = 0;
   bool list_hex_prefix_cli = false;
@@ -386,37 +388,39 @@ bool run_check_ex(const char* asm_path, runner_result_t* out_result, const runne
 
   asm_settings_t as;
   memset(&as, 0, sizeof(as));
-  asm_cpu_t cpu = asm_cpu_from_name("6502");
-  const char* cpuv = defs_get(&defs, sv_from_cstr("cpu"));
-  if (cpuv && (strcmp(cpuv, "6503") == 0 || strcmp(cpuv, "65c02") == 0 || strcmp(cpuv, "65C02") == 0))
-    cpu = asm_cpu_from_name("65c02");
-  else if (cpuv && (strcmp(cpuv, "65816") == 0 || strcmp(cpuv, "65c816") == 0 ||
-                    strcmp(cpuv, "65816s") == 0 || strcmp(cpuv, "w65c816") == 0))
-    cpu = asm_cpu_from_name("65816");
-  bool undoc_from_cpu = (cpuv && strcmp(cpuv, "6502u") == 0);
-  as.cpu = cpu;
-  as.allow_undoc = undoc_from_cpu || (opts && opts->allow_undoc);
+  const char *cpuv=defs_get(&defs,sv_from_cstr("cpu"));
+  source_cpu_profile_resolve(&profile,cpuv,asm_path,opts&&opts->allow_undoc,&as.cpu,&as.allow_undoc,&diags);
+  if (diags_has_errors(&diags)) {
+    if (out_result) runner_result_from_diags(out_result, &diags);
+    free(pp);
+    defs_free(&defs);
+    diags_free(&diags);
+    source_free(&src);
+    return false;
+  }
   as.list_stdout = false;
   as.out_path = NULL;  /* no output file */
   as.overwrite_warn = true;
   as.overwrite_warn_limit = 10;
   as.guard_warn = true;
 
-  static uint8_t mem[65536];
-  static uint8_t written[65536];
-  memset(mem, 0, sizeof(mem));
-  memset(written, 0, sizeof(written));
-  uint16_t minw = 0xFFFF, maxw = 0x0000;
-  uint16_t out_start = 0, out_end = 0xFFFF;
-
-  bool ok = asm_assemble(asm_path, pp, &as, NULL, NULL, mem, written, NULL,
-                         &minw, &maxw, &out_start, &out_end, &diags);
+  bool ok;
+  if(opts && opts->banked_check) {
+    asm_image_t image={0};
+    ok=asm_assemble_image(asm_path,pp,&as,NULL,NULL,&image,&diags);
+    asm_image_free(&image);
+  } else {
+    static uint8_t mem[65536],written[65536];
+    uint16_t minw=0xffff,maxw=0,out_start=0,out_end=0xffff;
+    ok=asm_assemble(asm_path,pp,&as,NULL,NULL,mem,written,NULL,&minw,&maxw,&out_start,&out_end,&diags);
+  }
 
   if (out_result) runner_result_from_diags(out_result, &diags);
+  bool success=ok && !diags_has_errors(&diags);
 
   free(pp);
   defs_free(&defs);
   diags_free(&diags);
   source_free(&src);
-  return ok && !diags_has_errors(&diags);
+  return success;
 }

@@ -4,7 +4,7 @@
  * Supports:
  *   - 4-bit and 8-bit interface modes
  *   - 1-line (16×1, 20×1) and 2-line (16×2, 20×4 logical) configurations
- *   - Full DDRAM (80 bytes) and CGRAM (64 bytes, 8 custom chars)
+ *   - Full DDRAM (80 bytes) and CGRAM (64 bytes, 8 or 4 custom chars)
  *   - Busy flag with accurate cycle-based timing
  *   - All HD44780 commands
  *   - Permissive mode (default) and strict timing mode
@@ -15,6 +15,7 @@
  */
 #include <stdint.h>
 #include <stdbool.h>
+#include <stddef.h>
 
 /* -------------------------------------------------------------------------
  * Display geometry
@@ -26,19 +27,21 @@
  * ------------------------------------------------------------------------- */
 #define LCD_DDRAM_SIZE  104  /* covers $00-$67: rows 0-3 of 20x4 display */
 #define LCD_CGRAM_SIZE  64   /* 8 chars × 8 bytes */
-#define LCD_COLS_MAX    20
+#define LCD_COLS_MAX    40
+#define LCD_DOT_ROWS_MAX 11
+#define LCD_CGROM_BYTES 4096 /* 256 codes × 16 bytes, low five bits per row */
 #define LCD_ROWS_MAX    4
 
-/* HD44780 A00 CGROM — 5×8 pixel character bitmaps, indexed by char code.
- * Provided as extern array defined in lcd.c */
-extern const uint8_t lcd_cgrom[256][8];
+/* Selectable approximate character tables. A custom 4 KiB ROM can be
+ * supplied by the host for exact glyphs from a permitted dump. */
+typedef enum { LCD_ROM_A00 = 0, LCD_ROM_A02 = 1 } lcd_rom_t;
 typedef enum { LCD_WARNING_NONE, LCD_WARNING_BUSY_WRITE,
     LCD_WARNING_UNINITIALISED_DATA, LCD_WARNING_NIBBLE_CONTROL } lcd_warning_t;
 
 /* -------------------------------------------------------------------------
  * Timing constants (in nanoseconds, from HD44780 datasheet)
  * ------------------------------------------------------------------------- */
-#define LCD_TIME_CLEAR_NS   15200000UL  /* Clear display / Return home: 15.2ms @ 250kHz */
+#define LCD_TIME_CLEAR_NS    1520000UL  /* Clear display / Return home: 1.52ms @ 270kHz */
 #define LCD_TIME_CMD_NS        37000UL  /* Most commands */
 #define LCD_TIME_WRITE_NS      37000UL  /* Data write */
 #define LCD_TIME_READ_NS       37000UL  /* Data read */
@@ -54,6 +57,10 @@ typedef struct {
     /* DDRAM and CGRAM */
     uint8_t ddram[LCD_DDRAM_SIZE];
     uint8_t cgram[LCD_CGRAM_SIZE];
+
+    lcd_rom_t rom;
+    bool custom_rom;
+    uint8_t rom_data[LCD_CGROM_BYTES];
 
     /* Address counter */
     uint8_t  ac;           /* current address counter (DDRAM or CGRAM) */
@@ -79,6 +86,7 @@ typedef struct {
     /* 4-bit mode nibble tracking */
     bool     nibble_pending;  /* waiting for second nibble */
     uint8_t  nibble_high;     /* first (high) nibble received */
+    bool     nibble_rejected; /* strict busy write: discard both nibbles */
     bool     nibble_rs;       /* RS state when first nibble arrived */
 
     /* Busy flag timing */
@@ -140,16 +148,34 @@ uint8_t lcd_read_bf_ac(const lcd_t *lcd);
 /* Read data register (RW=1, RS=1) without an E strobe. */
 uint8_t lcd_read_data(const lcd_t *lcd);
 
+/* Non-destructive read value on the configured physical VIA data wires at
+ * E rising. In 4-bit mode the pending phase selects the high/low nibble.
+ * With eight wired pins a 4-bit transfer drives D4-D7. */
+uint8_t lcd_read_pins(const lcd_t *lcd, bool rs, int bus_width);
+
 /* Get the character code at display position col,row.
  * Returns 0x20 (space) if display is off or position out of range. */
 uint8_t lcd_get_char(const lcd_t *lcd, int col, int row);
 
-/* Get the pixel bitmap for a character code (from CGROM or CGRAM).
- * out_pixels: 8 bytes, each byte is a row of 5 pixels in bits 4..0 */
+/* Existing 8-row API is retained for 5×8 callers. New drawing code uses
+ * lcd_get_glyph, whose buffer must hold LCD_DOT_ROWS_MAX bytes.
+ * 5×10 mode has 10 glyph rows plus an eleventh cursor row. */
 void lcd_get_bitmap(const lcd_t *lcd, uint8_t char_code, uint8_t *out_pixels);
+int lcd_dot_rows(const lcd_t *lcd);
+void lcd_get_glyph(const lcd_t *lcd, uint8_t char_code,
+                   uint8_t out[LCD_DOT_ROWS_MAX]);
+/* Composed pixels including display enable, cursor and blink. */
+void lcd_get_cell(const lcd_t *lcd, int col, int row,
+                  uint8_t out[LCD_DOT_ROWS_MAX]);
+void lcd_set_rom(lcd_t *lcd, lcd_rom_t rom);
+/* Copies exactly 4096 bytes; rejects wrong length without changing the ROM. */
+bool lcd_set_custom_rom(lcd_t *lcd, const uint8_t *data, size_t size);
 
 /* True if cursor should be shown at this position right now */
 bool lcd_cursor_at(const lcd_t *lcd, int col, int row);
+
+/* True if this visible cell is in the active blink phase (independent of C). */
+bool lcd_blink_at(const lcd_t *lcd, int col, int row);
 
 /* True if cursor blink is active and currently in the "on" phase */
 bool lcd_blink_on(const lcd_t *lcd);

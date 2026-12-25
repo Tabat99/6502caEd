@@ -29,22 +29,19 @@ typedef enum {
     SD_SIZE_8GB    = 9,
     SD_SIZE_16GB   = 10,
     SD_SIZE_32GB   = 11,
-    SD_SIZE_COUNT  = 12
+    SD_SIZE_64GB   = 12,
+    SD_SIZE_128GB  = 13,
+    SD_SIZE_256GB  = 14,
+    SD_SIZE_512GB  = 15,
+    SD_SIZE_1TB    = 16,
+    SD_SIZE_2TB    = 17,
+    SD_SIZE_COUNT  = 18
 } sd_size_id_t;
 
 /* Returns the byte count for a given size ID */
 uint64_t sd_size_bytes(sd_size_id_t id);
 /* Returns a human-readable label e.g. "32MB" */
 const char *sd_size_label(sd_size_id_t id);
-
-/* SD card address mode override.
- * AUTO uses image size: >2GB => SDHC/block addressed, otherwise SDSC/byte addressed.
- * SDSC and SDHC are useful for small-image hardware-compatibility tests. */
-typedef enum {
-    SD_CARD_AUTO = 0,
-    SD_CARD_SDSC = 1,
-    SD_CARD_SDHC = 2
-} sd_card_mode_t;
 
 /* Full SPI/SD configuration */
 typedef struct {
@@ -58,6 +55,8 @@ typedef struct {
 
     /* Card image file — absolute path, empty = no card inserted */
     char        image_path[512];
+    uint64_t    ram_bytes;       /* nonzero requests a new volatile image */
+    sd_image_format_t ram_format;
 
     /* Strict timing enforcement */
     bool        read_only;      /* Open rb and reject guest writes/erase. */
@@ -65,7 +64,7 @@ typedef struct {
     bool        strict;         /* true = enforce SPI/SD timing */
 
     sd_timing_t timing;
-    sd_card_mode_t card_mode;    /* auto/sdsc/sdhc address mode override */
+    sd_card_mode_t card_mode;    /* auto/sdsc/sdhc/sdxc address mode override */
 
 } spi_cfg_t;
 

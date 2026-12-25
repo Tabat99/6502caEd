@@ -48,10 +48,9 @@ static bool symtab_grow(symtab_t* st, size_t new_cap) {
     if (old) {
         for (size_t i = 0; i < old_cap; ++i) {
             if (!old[i].used) continue;
-            // Re-insert using stored key_len — avoids sv_from_cstr/strlen.
-            sv_t k = { old[i].key, old[i].key_len };
-            (void)symtab_put(st, k, old[i].value);
-            free(old[i].key);
+            size_t j = fnv1a32_upper(old[i].key, old[i].key_len) & (new_cap-1);
+            while (ne[j].used) j=(j+1)&(new_cap-1);
+            ne[j]=old[i]; ++st->count;
         }
         free(old);
     }
@@ -125,7 +124,7 @@ bool symtab_get(const symtab_t* st, sv_t key, int32_t* out_value) {
     size_t idx = (size_t)h & mask;
     for (;;) {
         const sym_entry_t* e = &st->entries[idx];
-        if (!e->used) return false;  /* empty slot terminates the probe chain */
+        if (!e->used) return st->resolve_missing && st->resolve_missing(st->resolve_context,key,out_value);
         if (e->key_len == key.len) {
             bool same = true;
             for (size_t j = 0; j < key.len; ++j) {

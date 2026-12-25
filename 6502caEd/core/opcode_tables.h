@@ -131,6 +131,7 @@ static const op_t g_ops[] = {
 
     // BRK/RTI/RTS
     {"BRK", AM_IMP, OP_CPU_6502 | OP_CPU_65C02, 0x00, 1},
+    {"BRK", AM_IMM, OP_CPU_6502 | OP_CPU_65C02 | OP_CPU_65816, 0x00, 2},
     {"RTI", AM_IMP, OP_CPU_6502 | OP_CPU_65C02, 0x40, 1},
     {"RTS", AM_IMP, OP_CPU_6502 | OP_CPU_65C02, 0x60, 1},
 
@@ -401,9 +402,80 @@ static const op_t g_ops[] = {
     {"WDM", AM_IMM, OP_CPU_65816, 0x42, 2},
 };
 
-// Undocumented/illegal NMOS 6502 opcodes (common set).
+/* WDC W65C02S reserved encodings. Separate from g_ops so the 65816
+ * never inherits these from the shared 65C02 instruction set. */
+static const op_t g_cmos_nops[] = {
+    {"NOP", AM_IMM, OP_CPU_65C02, 0x02, 2},
+    {"NOP", AM_IMM, OP_CPU_65C02, 0x22, 2},
+    {"NOP", AM_IMM, OP_CPU_65C02, 0x42, 2},
+    {"NOP", AM_IMM, OP_CPU_65C02, 0x62, 2},
+    {"NOP", AM_IMM, OP_CPU_65C02, 0x82, 2},
+    {"NOP", AM_IMM, OP_CPU_65C02, 0xC2, 2},
+    {"NOP", AM_IMM, OP_CPU_65C02, 0xE2, 2},
+    {"NOP", AM_ZP, OP_CPU_65C02, 0x44, 2},
+    {"NOP", AM_ZPX, OP_CPU_65C02, 0x54, 2},
+    {"NOP", AM_ZPX, OP_CPU_65C02, 0xD4, 2},
+    {"NOP", AM_ZPX, OP_CPU_65C02, 0xF4, 2},
+    {"NOP", AM_ABS, OP_CPU_65C02, 0x5C, 3},
+    {"NOP", AM_ABSX, OP_CPU_65C02, 0xDC, 3},
+    {"NOP", AM_ABSX, OP_CPU_65C02, 0xFC, 3},
+    {"NOP", AM_IMP, OP_CPU_65C02, 0x03, 1},
+    {"NOP", AM_IMP, OP_CPU_65C02, 0x0B, 1},
+    {"NOP", AM_IMP, OP_CPU_65C02, 0x13, 1},
+    {"NOP", AM_IMP, OP_CPU_65C02, 0x1B, 1},
+    {"NOP", AM_IMP, OP_CPU_65C02, 0x23, 1},
+    {"NOP", AM_IMP, OP_CPU_65C02, 0x2B, 1},
+    {"NOP", AM_IMP, OP_CPU_65C02, 0x33, 1},
+    {"NOP", AM_IMP, OP_CPU_65C02, 0x3B, 1},
+    {"NOP", AM_IMP, OP_CPU_65C02, 0x43, 1},
+    {"NOP", AM_IMP, OP_CPU_65C02, 0x4B, 1},
+    {"NOP", AM_IMP, OP_CPU_65C02, 0x53, 1},
+    {"NOP", AM_IMP, OP_CPU_65C02, 0x5B, 1},
+    {"NOP", AM_IMP, OP_CPU_65C02, 0x63, 1},
+    {"NOP", AM_IMP, OP_CPU_65C02, 0x6B, 1},
+    {"NOP", AM_IMP, OP_CPU_65C02, 0x73, 1},
+    {"NOP", AM_IMP, OP_CPU_65C02, 0x7B, 1},
+    {"NOP", AM_IMP, OP_CPU_65C02, 0x83, 1},
+    {"NOP", AM_IMP, OP_CPU_65C02, 0x8B, 1},
+    {"NOP", AM_IMP, OP_CPU_65C02, 0x93, 1},
+    {"NOP", AM_IMP, OP_CPU_65C02, 0x9B, 1},
+    {"NOP", AM_IMP, OP_CPU_65C02, 0xA3, 1},
+    {"NOP", AM_IMP, OP_CPU_65C02, 0xAB, 1},
+    {"NOP", AM_IMP, OP_CPU_65C02, 0xB3, 1},
+    {"NOP", AM_IMP, OP_CPU_65C02, 0xBB, 1},
+    {"NOP", AM_IMP, OP_CPU_65C02, 0xC3, 1},
+    {"NOP", AM_IMP, OP_CPU_65C02, 0xD3, 1},
+    {"NOP", AM_IMP, OP_CPU_65C02, 0xE3, 1},
+    {"NOP", AM_IMP, OP_CPU_65C02, 0xEB, 1},
+    {"NOP", AM_IMP, OP_CPU_65C02, 0xF3, 1},
+    {"NOP", AM_IMP, OP_CPU_65C02, 0xFB, 1},
+};
+
+// Undocumented/illegal NMOS 6502 opcodes (representative NMOS model).
 // Enabled only when settings->allow_undoc is true and CPU is 6502.
 static const op_t g_ops_undoc[] = {
+    {"ANC", AM_IMM, OP_CPU_6502, 0x0B, 2},
+    {"ANC", AM_IMM, OP_CPU_6502, 0x2B, 2},
+    {"ANC2", AM_IMM, OP_CPU_6502, 0x2B, 2},
+    {"ALR", AM_IMM, OP_CPU_6502, 0x4B, 2},
+    {"ARR", AM_IMM, OP_CPU_6502, 0x6B, 2},
+    {"XAA", AM_IMM, OP_CPU_6502, 0x8B, 2},
+    {"AXS", AM_IMM, OP_CPU_6502, 0xCB, 2},
+    {"AHX", AM_INDY, OP_CPU_6502, 0x93, 2},
+    {"AHX", AM_ABSY, OP_CPU_6502, 0x9F, 3},
+    {"TAS", AM_ABSY, OP_CPU_6502, 0x9B, 3},
+    {"SHY", AM_ABSX, OP_CPU_6502, 0x9C, 3},
+    {"SHX", AM_ABSY, OP_CPU_6502, 0x9E, 3},
+    {"LAS", AM_ABSY, OP_CPU_6502, 0xBB, 3},
+    {"USBC", AM_IMM, OP_CPU_6502, 0xEB, 2},
+    {"JAM", AM_IMP, OP_CPU_6502, 0x02, 1},
+    {"KIL", AM_IMP, OP_CPU_6502, 0x02, 1},
+    {"NOP", AM_IMM, OP_CPU_6502, 0x80, 2},
+    {"NOP", AM_ZP, OP_CPU_6502, 0x04, 2},
+    {"NOP", AM_ZPX, OP_CPU_6502, 0x14, 2},
+    {"NOP", AM_ABS, OP_CPU_6502, 0x0C, 3},
+    {"NOP", AM_ABSX, OP_CPU_6502, 0x1C, 3},
+
     // LAX (load A and X)
     {"LAX", AM_IMM, OP_CPU_6502, 0xAB, 2},
     {"LAX", AM_ZP, OP_CPU_6502, 0xA7, 2},

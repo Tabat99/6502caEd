@@ -36,6 +36,7 @@ typedef struct {
 /* ── Platform abstractions ───────────────────────────────────────────── */
 #ifdef _WIN32
 #  include <windows.h>    /* ShellExecuteA, GetModuleFileNameA, clipboard */
+#  include <wchar.h>      /* wide installed Help path */
 #  include <io.h>         /* _isatty */
 #  include <direct.h>     /* _mkdir */
 #  include <pdcurses/curses.h>   /* PDCurses on MSYS2 UCRT64 */
@@ -2493,16 +2494,28 @@ static int prompt_yesno(const theme_t *theme, const char *prompt) {
 // Help viewer — displays help/help.md as scrollable plain text
 // ---------------------------------------------------------------------------
 static void do_help(const theme_t *theme) {
-  /* Find help.md */
+  /* Installed Windows bundles carry help next to the executable. Use a
+     wide path so Help also works in a non-ASCII Windows installation path. */
+  FILE *f = NULL;
+#ifdef _WIN32
+  WCHAR module[32768];
+  DWORD n = GetModuleFileNameW(NULL, module, (DWORD)(sizeof module / sizeof *module));
+  if (n > 0 && n < sizeof module / sizeof *module) {
+    WCHAR *sep = wcsrchr(module, L'\\');
+    if (sep) {
+      static const WCHAR suffix[] = L"\\help\\help.md";
+      size_t prefix = (size_t)(sep - module);
+      if (prefix + sizeof suffix / sizeof *suffix <= sizeof module / sizeof *module) {
+        memcpy(module + prefix, suffix, sizeof suffix);
+        f = _wfopen(module, L"r");
+      }
+    }
+  }
+#endif
   const char *candidates[] = {"/usr/share/6502caEd/help/help.md",
                               "./help/help.md", "../help/help.md", NULL};
-
-  FILE *f = NULL;
-  for (int i = 0; candidates[i]; i++) {
+  for (int i = 0; !f && candidates[i]; i++)
     f = fopen(candidates[i], "r");
-    if (f)
-      break;
-  }
 
 /* ── Line kind tags (set during load, used during render) ── */
 #define HLP_NORMAL 0

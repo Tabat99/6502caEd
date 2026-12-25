@@ -3,6 +3,7 @@
 #include "mem.h"
 #include "via.h"
 #include "acia.h"
+#include "../core/asm.h"
 #include <stdint.h>
 #include <stdbool.h>
 #include <stdatomic.h>
@@ -56,7 +57,10 @@ typedef struct {
     uint32_t tx_addr;    /* write A → terminal */
     bool     rx_enable;
     uint32_t rx_addr;    /* read → wait for keypress, return in A */
+    bool status_enable;
+    uint32_t status_addr; /* optional read-only, bit0 RX ready, bit1 TX room */
 } simio_cfg_t;
+enum { SIM_CONSOLE_RX_READY=1, SIM_CONSOLE_TX_READY=2 };
 
 /* ---------------------------------------------------------------------------
  * Terminal I/O ring buffers (thread-safe)
@@ -82,10 +86,12 @@ typedef struct {
     atomic_bool paused;
     atomic_bool do_step;   /* single-step request */
     atomic_bool do_reset;
+    atomic_uint_fast64_t timing_epoch; /* new run/step cancels old throttle budget */
 
     /* Terminal I/O */
     sim_ringbuf_t term_out;  /* CPU → terminal display */
     sim_ringbuf_t term_in;   /* keypress → CPU */
+    atomic_bool console_waiting; /* worker blocked on an empty RX queue */
 
     /* Breakpoints */
 #define SIM_MAX_BREAKPOINTS 32
@@ -95,6 +101,10 @@ typedef struct {
     bool address_breakpoint_stop; /* true only for an address breakpoint */
     bool skip_breakpoint_once;    /* consumed before executing one instruction */
     uint32_t breakpoint_stop_pc;
+    cpu_state_t instruction_start; /* last boundary during blocking input */
+    bool brk_stop;
+    uint32_t brk_stop_pc;
+    bool skip_brk_once;
     bool instruction_active;      /* state_lock protected, including RX wait */
 
     /* Peripherals — ticked per CPU cycle in sim thread */
@@ -117,6 +127,12 @@ typedef struct {
      * writes to mem.ram don't corrupt what the CPU reads back as ROM. */
     uint8_t     *rom_image;     /* heap copy of mem.ram at load time */
     uint32_t     rom_image_size;
+    /* Per-bank bitsets retain only addresses owned by the previous assembly.
+     * External ROM file ranges remain reserved across reloads. */
+    uint8_t *assembled_mask[ASM_BANK_COUNT];
+#define SIM_EXTERNAL_ROM_MAX 4
+    struct { uint32_t start,size; } external_rom[SIM_EXTERNAL_ROM_MAX];
+    unsigned external_rom_count;
 
     /* RTS/BRK behaviour (copied from simcfg) */
     int on_rts;   /* 0=push-reset-vector, 1=halt */
@@ -128,8 +144,11 @@ typedef struct {
 
     /* Thread */
     pthread_t       thread;
+    atomic_bool worker_started;  /* joinable handle, independent of pthread_t representation */
+    pthread_mutex_t lifecycle_lock; /* serialises start/stop and the join */
     pthread_mutex_t state_lock;
     pthread_cond_t  step_cond;
+    bool cond_monotonic; /* Linux uses monotonic absolute timed waits */
 } sim_t;
 
 /* ---------------------------------------------------------------------------
@@ -146,24 +165,39 @@ bool sim_bank_load_file(sim_t *s, unsigned bank, uint32_t address, const char *p
  * Caller must hold state_lock or have stopped/not started the worker. */
 void sim_update_irq(sim_t *s);
 
-/* Start the emulator thread */
+enum {
+    SIM_HW_VIA1 = 1u, SIM_HW_VIA2 = 2u, SIM_HW_ACIA = 4u,
+    SIM_HW_SD = 8u, SIM_HW_LCD = 16u,
+    SIM_HW_ALL = SIM_HW_VIA1 | SIM_HW_VIA2 | SIM_HW_ACIA | SIM_HW_SD | SIM_HW_LCD
+};
+/* Reset selected enabled core devices without touching CPU or memory.
+ * Caller must pause the worker and hold state_lock. */
+void sim_reset_hardware_locked(sim_t *s, unsigned mask);
+
+/* Start one emulator thread, initially paused; repeated starts are harmless. */
 bool sim_start(sim_t *s);
 
-/* Stop and join the thread */
+/* Stop and join the thread, leaving it paused. Repeated stops are harmless.
+ * Do not call start/stop/free from a worker callback; free requires no other callers. */
 void sim_stop(sim_t *s);
 
-/* Pause / resume */
+/* Pause / resume. Resume requires a running worker. */
 void sim_pause(sim_t *s);
 void sim_resume(sim_t *s);
 
 /* Single step (must be paused first) */
 void sim_step(sim_t *s);
 
-/* Reset */
+/* Reset and run if the worker is active; otherwise reset synchronously
+ * and stay paused. The GTK Reset button retains its paused-reset behaviour. */
 void sim_reset(sim_t *s);
 
 /* Breakpoints */
-void sim_add_breakpoint(sim_t *s, uint32_t addr);
+bool sim_add_breakpoint(sim_t *s, uint32_t addr);
+/* Remove addresses unsupported by current CPU; caller holds lock or worker stopped. */
+void sim_prune_breakpoints(sim_t *s);
+/* Clear debugger stop bookkeeping; caller holds lock or worker stopped. */
+void sim_clear_stop_locked(sim_t *s);
 void sim_clear_breakpoints(sim_t *s);
 
 /* Install exact TX/RX addresses into a newly built memory map.
@@ -171,10 +205,25 @@ void sim_clear_breakpoints(sim_t *s);
 bool sim_map_console(sim_t *s, simio_cfg_t cfg);
 
 /* Pause at an instruction boundary, replace RAM and immutable ROM snapshot,
- * reset CPU, keep paused. Other banks beyond image_size are preserved. */
+ * reset CPU, keep paused. Other banks beyond image_size are preserved.
+ * Reject external-ROM overlap; dense bytes supersede sparse ownership. */
 bool sim_reload_rom(sim_t *s, const uint8_t *image, size_t image_size);
 
-/* Terminal I/O — safe to call from any thread */
+/* Load additional physical ROM files before starting the worker. Reject
+ * overlap with the assembly, other external files, or device registers. */
+bool sim_load_external_rom(sim_t *s,uint32_t address,const char *path,
+    const asm_image_t *assembly,char *error,size_t error_cap);
+bool sim_load_external_data(sim_t *s,uint32_t address,const uint8_t *data,size_t size,
+    const asm_image_t *assembly,char *error,size_t error_cap);
+/* Load/reload assembled physical addresses without bus IO. CPU type must
+ * match. Validation and allocation precede commit at a paused instruction
+ * boundary. Optional profile-reset callback runs under lock before vector
+ * fetch, on success only. Failure preserves memory and ROM snapshots. */
+bool sim_reload_assembled(sim_t *s,const asm_image_t *image,cpu_type_t cpu,
+    void (*before_reset)(void *),void *ud,char *error,size_t error_cap);
+
+/* Terminal I/O — safe to call from any thread. Do not hold state_lock
+ * when calling sim_term_write (it wakes the blocking RX instruction). */
 int  sim_term_read (sim_t *s, char *buf, int max);   /* read output from CPU */
 void sim_term_write(sim_t *s, char ch);              /* send key to CPU */
 

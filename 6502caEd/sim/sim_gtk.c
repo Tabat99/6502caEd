@@ -13,11 +13,15 @@
  *   └────────────────────────────────────────────────────────────────┘
  */
 #include "sim_gtk.h"
+#include "assembled_profile.h"
 #include "cpu.h"
 #include "lcd_warning_gtk.h"
+#include "lcd_rom_gtk.h"
 #include "mini_memory_gtk.h"
+#include "debugger.h"
 #include "simprofile.h"
 #include <ctype.h>
+#include <errno.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -26,12 +30,6 @@
 #include <sys/types.h>
 #include <time.h>
 
-#ifdef _WIN32
-#include <direct.h>
-#define SIM_MKDIR(p) _mkdir(p)
-#else
-#define SIM_MKDIR(p) mkdir(p, 0755)
-#endif
 
 /* ---------------------------------------------------------------------------
  * Colours for VIA port bit indicators
@@ -165,7 +163,7 @@ void lcd_ui_via_changed(struct sim_win_t *w, int via_idx) {
    * pulse, while writes continue to latch on E falling edge as before.
    */
   if (!ui->e_last && e_now && rw) {
-    uint8_t result = rs ? lcd_read_data(&ui->lcd) : lcd_read_bf_ac(&ui->lcd);
+    uint8_t result = lcd_read_pins(&ui->lcd, rs, ui->cfg.bus_width);
     write_data_pins(w, result);
   }
 
@@ -181,13 +179,9 @@ void lcd_ui_via_changed(struct sim_win_t *w, int via_idx) {
 
     bool busy = false;
     uint64_t previous_warning = ui->lcd.warning_sequence;
-    uint8_t result = lcd_strobe(&ui->lcd, rs, rw, data, &busy);
+    (void)lcd_strobe(&ui->lcd, rs, rw, data, &busy);
     lcd_warning_maybe_pause(w, previous_warning);
-
-    /* For read operations, leave the final value on the VIA input pins. */
-    if (rw) {
-      write_data_pins(w, result);
-    }
+    /* Keep the value driven at E rising until the next read. */
   }
   ui->e_last = e_now;
 }
@@ -212,11 +206,11 @@ static void draw_lcd(GtkDrawingArea *area, cairo_t *cr, int width, int height,
   int pw = popout ? LCD_PIX_W_POP : LCD_PIX_W;
   int ph = popout ? LCD_PIX_H_POP : LCD_PIX_H;
 
-  /* Character cell size: 5 pixels wide + gaps, 8 rows + gaps */
+  /* Character cell: five columns and eight or eleven dot rows. */
   int cell_w = 5 * (pw + LCD_GAP_X) - LCD_GAP_X + LCD_CELL_PAD_X;
-  int cell_h = 8 * (ph + LCD_GAP_Y) - LCD_GAP_Y + LCD_CELL_PAD_Y;
+  int dots = lcd_dot_rows(lcd);
+  int cell_h = dots * (ph + LCD_GAP_Y) - LCD_GAP_Y + LCD_CELL_PAD_Y;
 
-  int total_w = LCD_MARGIN * 2 + cols * cell_w;
   int total_h = LCD_MARGIN * 2 + rows * cell_h;
 
   /* Background — fill full allocated widget area to avoid border artifacts */
@@ -242,27 +236,15 @@ static void draw_lcd(GtkDrawingArea *area, cairo_t *cr, int width, int height,
   /* Draw each character */
   for (int row = 0; row < rows; row++) {
     for (int col = 0; col < cols; col++) {
-      uint8_t ch = lcd_get_char(lcd, col, row);
-      uint8_t pixels[8];
-      lcd_get_bitmap(lcd, ch, pixels);
-
-      bool cursor = lcd_cursor_at(lcd, col, row);
-      bool blink = cursor && lcd_blink_on(lcd);
+      uint8_t pixels[LCD_DOT_ROWS_MAX];
+      lcd_get_cell(lcd, col, row, pixels);
 
       int cx = LCD_MARGIN + col * cell_w;
       int cy = LCD_MARGIN + row * cell_h;
 
-      for (int py = 0; py < 8; py++) {
+      for (int py = 0; py < dots; py++) {
         for (int px = 0; px < 5; px++) {
-          bool on;
-          if (blink)
-            on = true; /* blink: all pixels on */
-          else
-            on = (pixels[py] >> (4 - px)) & 1;
-
-          /* Cursor underline on row 7 */
-          if (cursor && !blink && py == 7)
-            on = true;
+          bool on = (pixels[py] >> (4-px)) & 1;
 
           double r = (on ? LCD_ON_R : LCD_OFF_R) * light;
           double g = (on ? LCD_ON_G : LCD_OFF_G) * light;
@@ -308,10 +290,13 @@ static void on_popout_clicked(GtkButton *btn, gpointer ud) {
   if (gtk_widget_has_css_class(w->window, "dark"))
     gtk_widget_add_css_class(win, "dark");
 
+  pthread_mutex_lock(&w->sim.state_lock);
   int cols = ui->lcd.cols;
   int rows = ui->lcd.rows;
+  int dots = lcd_dot_rows(&ui->lcd);
+  pthread_mutex_unlock(&w->sim.state_lock);
   int cell_w = 5 * (LCD_PIX_W_POP + LCD_GAP_X) - LCD_GAP_X + LCD_CELL_PAD_X;
-  int cell_h = 8 * (LCD_PIX_H_POP + LCD_GAP_Y) - LCD_GAP_Y + LCD_CELL_PAD_Y;
+  int cell_h = dots * (LCD_PIX_H_POP + LCD_GAP_Y) - LCD_GAP_Y + LCD_CELL_PAD_Y;
   int tw = LCD_MARGIN * 2 + cols * cell_w;
   int th = LCD_MARGIN * 2 + rows * cell_h;
 
@@ -334,64 +319,44 @@ static void on_popout_clicked(GtkButton *btn, gpointer ud) {
 static void on_strict_toggled(GtkCheckButton *btn, gpointer ud) {
   struct sim_win_t *w = (struct sim_win_t *)ud;
   bool strict = gtk_check_button_get_active(btn);
+  pthread_mutex_lock(&w->sim.state_lock);
   w->lcd_ui.cfg.strict = strict;
   lcd_set_strict(&w->lcd_ui.lcd, strict);
+  pthread_mutex_unlock(&w->sim.state_lock);
 }
 
 /* -------------------------------------------------------------------------
  * Panel creation
  * ------------------------------------------------------------------------- */
 /* Resize the embedded LCD drawing area to match current cols/rows */
-static void lcd_ui_resize_drawing(struct sim_win_t *w) {
-  lcd_ui_t *ui = &w->lcd_ui;
-  if (!ui->drawing)
-    return;
-  int cell_w = 5 * (LCD_PIX_W + LCD_GAP_X) - LCD_GAP_X + LCD_CELL_PAD_X;
-  int cell_h = 8 * (LCD_PIX_H + LCD_GAP_Y) - LCD_GAP_Y + LCD_CELL_PAD_Y;
-  int tw = LCD_MARGIN * 2 + ui->lcd.cols * cell_w;
-  int th = LCD_MARGIN * 2 + ui->lcd.rows * cell_h;
-  gtk_widget_set_size_request(ui->drawing, tw, th);
-  gtk_widget_queue_draw(ui->drawing);
+static const struct { int cols, rows; } lcd_sizes[] = {
+    {20,4},{16,2},{8,1},{16,1},{20,1},{40,1},{8,2},{20,2},{40,2},{16,4}
+};
+static const char *lcd_size_names[] = {
+    "20x4","16x2","8x1","16x1","20x1","40x1","8x2","20x2","40x2","16x4","Profile size",NULL
+};
+static guint lcd_size_index(int cols,int rows) {
+  for (guint i=0;i<G_N_ELEMENTS(lcd_sizes);i++)
+    if(lcd_sizes[i].cols==cols && lcd_sizes[i].rows==rows) return i;
+  return G_N_ELEMENTS(lcd_sizes);
 }
-
 static void on_lcd_size_changed(GtkDropDown *dd, GParamSpec *ps, gpointer ud) {
   (void)ps;
-  struct sim_win_t *w = (struct sim_win_t *)ud;
+  struct sim_win_t *w = ud;
   lcd_ui_t *ui = &w->lcd_ui;
   guint sel = gtk_drop_down_get_selected(dd);
-  /* 0 = 20x4, 1 = 16x2 */
-  int new_cols = (sel == 1) ? 16 : 20;
-  int new_rows = (sel == 1) ? 2 : 4;
-  if (ui->lcd.cols == new_cols && ui->lcd.rows == new_rows)
-    return;
-  /* Update config and reinit LCD core */
-  ui->cfg.cols = new_cols;
-  ui->cfg.rows = new_rows;
-  lcd_init(&ui->lcd, new_cols, new_rows, ui->lcd.cpu_hz);
-  lcd_set_strict(&ui->lcd, ui->cfg.strict);
-  ui->lcd.is_4bit_iface = (ui->cfg.bus_width == 4);
-  ui->e_last = false;
-  /* Update mode label */
-  if (ui->lbl_mode) {
-    char mode_str[64];
-    snprintf(mode_str, sizeof(mode_str), "%dx%d  %d-bit  %s", new_cols,
-             new_rows, ui->cfg.bus_width,
-             ui->cfg.strict ? "Strict" : "Permissive");
-    gtk_label_set_text(GTK_LABEL(ui->lbl_mode), mode_str);
+  if(sel >= G_N_ELEMENTS(lcd_sizes)) return;
+  int cols=lcd_sizes[sel].cols, rows=lcd_sizes[sel].rows;
+  pthread_mutex_lock(&w->sim.state_lock);
+  if(ui->lcd.cols != cols || ui->lcd.rows != rows) {
+    ui->cfg.cols=cols; ui->cfg.rows=rows;
+    /* Reset controller state but preserve ROM choice and custom ROM bytes. */
+    ui->lcd.cols=cols; ui->lcd.rows=rows;
+    lcd_reset(&ui->lcd);
+    ui->e_last=false;
   }
-  /* Resize the drawing area */
-  lcd_ui_resize_drawing(w);
-  /* Resize pop-out if open */
-  if (ui->popout_drawing) {
-    int cell_w = 5 * (LCD_PIX_W_POP + LCD_GAP_X) - LCD_GAP_X + LCD_CELL_PAD_X;
-    int cell_h = 8 * (LCD_PIX_H_POP + LCD_GAP_Y) - LCD_GAP_Y + LCD_CELL_PAD_Y;
-    int tw = LCD_MARGIN * 2 + new_cols * cell_w;
-    int th = LCD_MARGIN * 2 + new_rows * cell_h;
-    gtk_widget_set_size_request(ui->popout_drawing, tw, th);
-    if (ui->popout_win)
-      gtk_window_set_default_size(GTK_WINDOW(ui->popout_win), tw, th);
-    gtk_widget_queue_draw(ui->popout_drawing);
-  }
+  pthread_mutex_unlock(&w->sim.state_lock);
+  lcd_ui_update(w);
 }
 
 GtkWidget *lcd_ui_create(struct sim_win_t *w) {
@@ -401,6 +366,7 @@ GtkWidget *lcd_ui_create(struct sim_win_t *w) {
   /* Initialise LCD core */
   lcd_init(&ui->lcd, cfg->cols, cfg->rows,
            ui->lcd.cpu_hz ? ui->lcd.cpu_hz : 1000000);
+  lcd_set_rom(&ui->lcd, cfg->rom);
   lcd_set_strict(&ui->lcd, cfg->strict);
   ui->lcd.is_4bit_iface = (cfg->bus_width == 4);
   ui->e_last = false;
@@ -437,9 +403,10 @@ GtkWidget *lcd_ui_create(struct sim_win_t *w) {
 
   /* Size toggle dropdown */
   GtkWidget *dd_size =
-      gtk_drop_down_new_from_strings((const char *[]){"20x4", "16x2", NULL});
+      gtk_drop_down_new_from_strings(lcd_size_names);
   gtk_drop_down_set_selected(GTK_DROP_DOWN(dd_size),
-                             (cfg->cols == 16 && cfg->rows == 2) ? 1 : 0);
+                             lcd_size_index(cfg->cols,cfg->rows));
+  ui->dd_size = dd_size;
   gtk_widget_set_tooltip_text(dd_size, "Switch display size (resets LCD)");
   g_signal_connect(dd_size, "notify::selected", G_CALLBACK(on_lcd_size_changed),
                    w);
@@ -456,7 +423,7 @@ GtkWidget *lcd_ui_create(struct sim_win_t *w) {
 
   /* Drawing area */
   int cell_w = 5 * (LCD_PIX_W + LCD_GAP_X) - LCD_GAP_X + LCD_CELL_PAD_X;
-  int cell_h = 8 * (LCD_PIX_H + LCD_GAP_Y) - LCD_GAP_Y + LCD_CELL_PAD_Y;
+  int cell_h = lcd_dot_rows(&ui->lcd) * (LCD_PIX_H + LCD_GAP_Y) - LCD_GAP_Y + LCD_CELL_PAD_Y;
   int tw = LCD_MARGIN * 2 + cfg->cols * cell_w;
   int th = LCD_MARGIN * 2 + cfg->rows * cell_h;
 
@@ -468,6 +435,7 @@ GtkWidget *lcd_ui_create(struct sim_win_t *w) {
   gtk_box_append(GTK_BOX(panel), da);
   ui->drawing = da;
 
+  lcd_rom_controls(w, panel);
   lcd_warning_controls(w, panel);
   return panel;
 }
@@ -478,16 +446,41 @@ GtkWidget *lcd_ui_create(struct sim_win_t *w) {
 void lcd_ui_update(struct sim_win_t *w) {
   lcd_warning_refresh(w);
   lcd_ui_t *ui = &w->lcd_ui;
-  if (!ui->cfg.enabled)
-    return;
-
-  /* Redraw embedded panel */
-  if (ui->drawing)
-    gtk_widget_queue_draw(ui->drawing);
-
-  /* Redraw pop-out if open */
-  if (ui->popout_drawing)
-    gtk_widget_queue_draw(ui->popout_drawing);
+  pthread_mutex_lock(&w->sim.state_lock);
+  bool enabled = ui->cfg.enabled;
+  int cols = ui->lcd.cols, rows = ui->lcd.rows, dots = lcd_dot_rows(&ui->lcd);
+  bool custom = ui->lcd.custom_rom;
+  lcd_rom_t rom = ui->lcd.rom;
+  int bus = ui->cfg.bus_width;
+  bool strict = ui->cfg.strict;
+  pthread_mutex_unlock(&w->sim.state_lock);
+  if (!enabled) return;
+  GtkWidget *areas[] = { ui->drawing, ui->popout_drawing };
+  for (int i=0;i<2;i++) {
+    if (!areas[i]) continue;
+    int pw = i ? LCD_PIX_W_POP : LCD_PIX_W;
+    int ph = i ? LCD_PIX_H_POP : LCD_PIX_H;
+    int tw = LCD_MARGIN*2 + cols*(5*(pw+LCD_GAP_X)-LCD_GAP_X+LCD_CELL_PAD_X);
+    int th = LCD_MARGIN*2 + rows*(dots*(ph+LCD_GAP_Y)-LCD_GAP_Y+LCD_CELL_PAD_Y);
+    int oldw, oldh;
+    gtk_widget_get_size_request(areas[i], &oldw, &oldh);
+    if (oldw != tw || oldh != th) {
+      gtk_widget_set_size_request(areas[i], tw, th);
+      gtk_drawing_area_set_content_width(GTK_DRAWING_AREA(areas[i]), tw);
+      gtk_drawing_area_set_content_height(GTK_DRAWING_AREA(areas[i]), th);
+      if (i && ui->popout_win)
+        gtk_window_set_default_size(GTK_WINDOW(ui->popout_win),tw,th);
+    }
+    gtk_widget_queue_draw(areas[i]);
+  }
+  if (ui->lbl_mode) {
+    char mode[96];
+    snprintf(mode,sizeof(mode),"%dx%d  %d-bit  %s  %s  %s",cols,rows,bus,
+             dots==11?"5x10":"5x8", custom?"Custom ROM":rom==LCD_ROM_A02?"A02 approx.":"A00 approx.",
+             strict?"Strict":"Permissive");
+    if (strcmp(gtk_label_get_text(GTK_LABEL(ui->lbl_mode)),mode))
+      gtk_label_set_text(GTK_LABEL(ui->lbl_mode),mode);
+  }
 }
 
 void lcd_ui_reset(struct sim_win_t *w) {
@@ -499,9 +492,16 @@ void lcd_ui_apply_cfg(struct sim_win_t *w, const lcd_cfg_t *cfg) {
   lcd_ui_t *ui = &w->lcd_ui;
   ui->cfg = *cfg;
   lcd_init(&ui->lcd, cfg->cols, cfg->rows, ui->lcd.cpu_hz);
+  lcd_set_rom(&ui->lcd, cfg->rom);
   lcd_set_strict(&ui->lcd, cfg->strict);
   ui->lcd.is_4bit_iface = (cfg->bus_width == 4);
   ui->e_last = false;
+  if (ui->btn_strict) {
+    g_signal_handlers_block_by_func(ui->btn_strict,G_CALLBACK(on_strict_toggled),w);
+    gtk_check_button_set_active(GTK_CHECK_BUTTON(ui->btn_strict),cfg->strict);
+    g_signal_handlers_unblock_by_func(ui->btn_strict,G_CALLBACK(on_strict_toggled),w);
+  }
+
   /* Show or hide the LCD panel widget */
   if (w->lcd_panel_widget)
     gtk_widget_set_visible(w->lcd_panel_widget, cfg->enabled);
@@ -516,6 +516,11 @@ void lcd_ui_apply_cfg(struct sim_win_t *w, const lcd_cfg_t *cfg) {
                              cfg->enabled && w->sd_ui.cfg.enabled);
   }
 
+  if (ui->dd_size) {
+    g_signal_handlers_block_by_func(ui->dd_size, G_CALLBACK(on_lcd_size_changed), w);
+    gtk_drop_down_set_selected(GTK_DROP_DOWN(ui->dd_size),lcd_size_index(cfg->cols,cfg->rows));
+    g_signal_handlers_unblock_by_func(ui->dd_size, G_CALLBACK(on_lcd_size_changed), w);
+  }
   /* Update mode label */
   if (ui->lbl_mode) {
     char mode_str[64];
@@ -635,20 +640,6 @@ static void rom_ctrl_wr(uint32_t addr, uint8_t val, void *ud) {
  * but reads still come from the ROM image — this matches the hardware
  * behaviour described in the profile spec.
  * ------------------------------------------------------------------------- */
-/* Take an immutable snapshot of mem.ram for ROM-mode reads.
- * Called after the assembled binary has been loaded into mem.ram,
- * and again whenever Reload ROM refreshes the binary. */
-static void sim_take_rom_snapshot(sim_win_t *w) {
-  uint32_t sz = (uint32_t)w->sim.mem.ram_size;
-  if (w->sim.rom_image_size != sz) {
-    free(w->sim.rom_image);
-    w->sim.rom_image = malloc(sz);
-    w->sim.rom_image_size = w->sim.rom_image ? sz : 0;
-  }
-  if (w->sim.rom_image)
-    memcpy(w->sim.rom_image, w->sim.mem.ram, sz);
-}
-
 static uint8_t rom_range_rd(uint32_t addr, void *ud) {
   typeof(((sim_win_t *)NULL)->rom_ud[0]) *ru = ud;
   sim_win_t *w = ru->w;
@@ -668,6 +659,15 @@ static uint8_t rom_range_rd(uint32_t addr, void *ud) {
   }
 }
 
+static uint8_t *rom_debug_storage(uint32_t addr, void *ud) {
+  typeof(((sim_win_t *)NULL)->rom_ud[0]) *ru = ud;
+  sim_win_t *w = ru->w;
+  if (w->profile.rom[ru->idx].rw_state)
+    return addr < w->sim.mem.ram_size ? w->sim.mem.ram + addr : NULL;
+  return w->sim.rom_image && addr < w->sim.rom_image_size ?
+         w->sim.rom_image + addr : NULL;
+}
+
 static void rom_range_wr(uint32_t addr, uint8_t val, void *ud) {
   typeof(((sim_win_t *)NULL)->rom_ud[0]) *ru = ud;
   sim_win_t *w = ru->w;
@@ -683,8 +683,18 @@ static void rom_range_wr(uint32_t addr, uint8_t val, void *ud) {
 
 static void acia_sync_controls(sim_win_t *w);
 
+static void sync_profile_speed(sim_win_t *w);
+static void profile_ram_error(sim_win_t *w) {
+  if(!w->sd_ui.ram_failed || !w->window) return;
+  GtkAlertDialog *ad=gtk_alert_dialog_new("The requested temporary RAM SD card could not be allocated or formatted. Check the available memory, card size and filesystem. No card is attached.");
+  gtk_alert_dialog_show(ad,GTK_WINDOW(w->window));g_object_unref(ad);
+}
+
 static void sim_apply_profile(sim_win_t *w, const simprofile_t *prof,
                               const simcfg_t *cfg) {
+  /* Invalidate approvals for any previously applied profile. */
+  ++w->hardware_profile_generation;
+  ++w->acia_request_generation;
   simcfg_t effective = cfg ? *cfg : w->cfg;
   if (prof->acia_model >= 0)
     effective.acia_model = (acia_model_t)prof->acia_model;
@@ -694,10 +704,17 @@ static void sim_apply_profile(sim_win_t *w, const simprofile_t *prof,
     effective.acia_transport = prof->acia_transport;
   if (prof->acia_tcp_port)
     effective.acia_tcp_port = prof->acia_tcp_port;
+  if (prof->acia_tcp_address[0])
+    snprintf(effective.acia_tcp_address, sizeof(effective.acia_tcp_address),
+             "%s", prof->acia_tcp_address);
   if (prof->acia_serial_device[0])
     snprintf(effective.acia_serial_device, sizeof(effective.acia_serial_device),
              "%s", prof->acia_serial_device);
   cfg = &effective;
+  if(prof->speed_hz) {
+    for(int i=0;i<SIM_SPEED_COUNT;i++)
+      if(sim_speed_hz((sim_speed_t)i)==prof->speed_hz) {w->sim.speed=(sim_speed_t)i;break;}
+  }
   /* Copy profile into window */
   w->profile = *prof;
   simprofile_reset_locks(&w->profile);
@@ -727,6 +744,11 @@ static void sim_apply_profile(sim_win_t *w, const simprofile_t *prof,
                         rom_range_rd, rom_range_wr, rom_range_rd,
                         &w->rom_ud[i], "ROM"))
       g_warning("Simulator: cannot map ROM range %d", i);
+    else {
+      mem_region_t *mapped=&w->sim.mem.regions[w->sim.mem.n_regions-1];
+      mapped->debug_storage=rom_debug_storage;
+      mapped->assembled_rom=true;
+    }
   }
 
   /* VIA1: mapping alone is not enough; the execution loop gates its clock. */
@@ -752,30 +774,29 @@ static void sim_apply_profile(sim_win_t *w, const simprofile_t *prof,
                                               : w->cfg.acia_w65c51n_tx_fault);
   w->sim.acia.transport =
       cfg->acia_transport ? ACIA_TRANSPORT_SERIAL : ACIA_TRANSPORT_TCP;
+  snprintf(w->sim.acia.tcp_address, sizeof(w->sim.acia.tcp_address), "%s",
+           cfg->acia_tcp_address);
   snprintf(w->sim.acia.serial_path, sizeof(w->sim.acia.serial_path), "%s",
            cfg->acia_serial_device);
   w->sim.acia_enable = p->acia.enabled;
   if (p->acia.enabled) {
     mem_add_io_peek(&w->sim.mem, p->acia.addr, 4, acia_rd, acia_wr, acia_peek_io, w, "ACIA");
-    if (cfg && cfg->acia_transport) {
-      /* Real devices are only opened by an explicit Connect click. */
-      w->sim.acia.transport = ACIA_TRANSPORT_SERIAL;
-      snprintf(w->sim.acia.serial_path, sizeof(w->sim.acia.serial_path), "%s",
-               cfg->acia_serial_device);
-    } /* TCP also requires explicit Connect. */
+    /* No host resource is opened here. After the profile is applied, the
+     * window requests permission for the effective endpoint. */
   }
 
   /* TX and RX can be independently disabled, separated, or share one address. */
   simio_cfg_t console = {
       .tx_enable = p->simio_tx.enabled, .tx_addr = p->simio_tx.addr,
-      .rx_enable = p->simio_rx.enabled, .rx_addr = p->simio_rx.addr
+      .rx_enable = p->simio_rx.enabled, .rx_addr = p->simio_rx.addr,
+      .status_enable = p->simio_status.enabled, .status_addr = p->simio_status.addr
   };
   if (!sim_map_console(&w->sim,console))
     g_warning("Simulator: unable to map console ports");
 
   /* ROM control register */
   if (p->rom_ctrl.enabled)
-    mem_add_io(&w->sim.mem, p->rom_ctrl.addr, 1, rom_ctrl_rd, rom_ctrl_wr, w,
+    mem_add_io_peek(&w->sim.mem, p->rom_ctrl.addr, 1, rom_ctrl_rd, rom_ctrl_wr, rom_ctrl_rd, w,
                "ROMCTRL");
 
   /* Banking (6502/65C02 only) */
@@ -819,6 +840,22 @@ static void via_irq_cb(bool asserted, void *ud) {
   (void)asserted; /* The device has already updated its pending state. */
   sim_update_irq(&w->sim);
 }
+/* Only timer-driven PB7 transitions need this additional notification.
+ * Writes to VIA registers already notify these devices via via*_wr. */
+static void via_timer_pb7(sim_win_t *w, int idx) {
+  int vi = idx + 1;
+  const lcd_pin_t *e = &w->lcd_ui.cfg.e;
+  if (w->lcd_ui.cfg.enabled && e->via == vi && e->port == 1 && e->bit == 7)
+    lcd_ui_via_changed(w, idx);
+  const spi_cfg_t *sd = &w->sd_ui.cfg;
+  if (sd->enabled &&
+      ((sd->sck.via == vi && sd->sck.port == 1 && sd->sck.bit == 7) ||
+       (sd->cs.via == vi && sd->cs.port == 1 && sd->cs.bit == 7) ||
+       (sd->mosi.via == vi && sd->mosi.port == 1 && sd->mosi.bit == 7)))
+    sd_ui_via_changed(w, idx);
+}
+static void via1_timer_pb7(void *ud) { via_timer_pb7(ud, 0); }
+static void via2_timer_pb7(void *ud) { via_timer_pb7(ud, 1); }
 static void acia_irq_cb(bool asserted, void *ud) {
   sim_win_t *w = (sim_win_t *)ud;
   (void)asserted;
@@ -849,17 +886,17 @@ static void terminal_flush(sim_win_t *w, GString *pending) {
   g_string_truncate(pending, 0);
 }
 
-static void terminal_append(sim_win_t *w, const char *text, int len) {
-  GString *pending = g_string_sized_new(len);
-  for (int i = 0; i < len; i++) {
-    char ch = text[i];
-
+typedef struct { sim_win_t *win; GString *pending; } TerminalEmit;
+static void terminal_emit(void *ud, unsigned char ch) {
+    TerminalEmit *e=ud;
+    sim_win_t *w=e->win;
+    GString *pending=e->pending;
     if (ch == '\r')
-      continue;
+      return;
     if (ch == '\n' || ch == '\0') {
       g_string_append_c(pending, '\n');
       w->term_col = 0;
-      continue;
+      return;
     }
     if (ch == '\b') {
       /* Flush before deleting so backspace can cross a drain boundary. */
@@ -872,7 +909,7 @@ static void terminal_append(sim_win_t *w, const char *text, int len) {
         gtk_text_buffer_delete(w->tbuf, &bs_start, &bs_end);
         w->term_col--;
       }
-      continue;
+      return;
     }
 
     if (w->term_col >= TERM_COLS) {
@@ -881,7 +918,13 @@ static void terminal_append(sim_win_t *w, const char *text, int len) {
     }
     g_string_append_c(pending, ch);
     w->term_col++;
-  }
+}
+
+static void terminal_append(sim_win_t *w, const char *text, int len) {
+  GString *pending = g_string_sized_new(len);
+  TerminalEmit emit={w,pending};
+  for(int i=0;i<len;i++)
+    console_cursor_feed(&w->console_cursor,(unsigned char)text[i],terminal_emit,&emit);
   terminal_flush(w, pending);
   g_string_free(pending, TRUE);
 
@@ -896,6 +939,57 @@ static void terminal_append(sim_win_t *w, const char *text, int len) {
 
   /* Scroll to end */
   gtk_text_view_scroll_mark_onscreen(GTK_TEXT_VIEW(w->tv), w->tend);
+}
+
+/* The graphical caret is overlaid, never inserted into the text buffer.
+ * It follows the end mark even when the text view is read-only or unfocused. */
+static void terminal_cursor_draw(GtkDrawingArea *area, cairo_t *cr, int width,
+                                 int height, gpointer ud) {
+  sim_win_t *w=ud;
+  if(!w->cursor_wanted || (g_get_monotonic_time()-w->cursor_epoch)/500000%2) return;
+  GtkTextIter end;
+  GdkRectangle loc,visible;
+  GtkTextView *view=GTK_TEXT_VIEW(w->tv);
+  gtk_text_buffer_get_end_iter(w->tbuf,&end);
+  gtk_text_view_get_iter_location(view,&end,&loc);
+  gtk_text_view_get_visible_rect(view,&visible);
+  if(loc.x<visible.x || loc.x>visible.x+visible.width ||
+     loc.y+loc.height<=visible.y || loc.y>=visible.y+visible.height) return;
+  int x,y;
+  gtk_text_view_buffer_to_window_coords(view,GTK_TEXT_WINDOW_WIDGET,loc.x,loc.y,&x,&y);
+  graphene_point_t from=GRAPHENE_POINT_INIT(x,y),to;
+  if(!gtk_widget_compute_point(w->tv,GTK_WIDGET(area),&from,&to)) return;
+  if(to.x<0 || to.x>=width || to.y+loc.height<=0 || to.y>=height) return;
+  GdkRGBA color;
+  gtk_style_context_get_color(gtk_widget_get_style_context(w->tv),&color);
+  cairo_set_source_rgba(cr,color.red,color.green,color.blue,color.alpha);
+  cairo_rectangle(cr,to.x,to.y,2,loc.height>0?loc.height:14);
+  cairo_fill(cr);
+}
+
+static void terminal_cursor_refresh(sim_win_t *w) {
+  if(!w->cursor_overlay || w->closing) return;
+  bool running=w->sim.running && !w->sim.paused && !w->sim.do_reset;
+  bool waiting=running && w->sim.console_waiting;
+  bool show=console_cursor_visible(w->cfg.console_cursor_mode,w->console_cursor,running,waiting);
+  bool changed=show!=w->cursor_wanted;
+  if(changed) {w->cursor_wanted=show;w->cursor_epoch=g_get_monotonic_time();}
+  if(show || changed) gtk_widget_queue_draw(w->cursor_overlay);
+  const char *label=waiting?"Waiting for input":"";
+  if(strcmp(gtk_label_get_text(GTK_LABEL(w->console_wait_label)),label))
+    gtk_label_set_text(GTK_LABEL(w->console_wait_label),label);
+}
+
+static void terminal_cursor_mode_changed(GtkDropDown *dd,GParamSpec *ps,gpointer ud) {
+  (void)ps;
+  sim_win_t *w=ud;
+  guint mode=gtk_drop_down_get_selected(dd);
+  if(mode>CURSOR_NEVER) return;
+  w->cfg.console_cursor_mode=(cursor_mode_t)mode;
+  char cfgpath[1024];
+  snprintf(cfgpath,sizeof cfgpath,"%s/sim.cfg",g_get_home_dir());
+  simcfg_save(&w->cfg,cfgpath);
+  terminal_cursor_refresh(w);
 }
 
 /* ---------------------------------------------------------------------------
@@ -972,7 +1066,7 @@ static gboolean on_key_press(GtkEventControllerKey *ctrl, guint keyval,
 }
 
 /* forward decl */
-static void sim_push_sentinel(sim_win_t *w);
+static void rebuild_bp_list(sim_win_t *w);
 
 /* ---------------------------------------------------------------------------
  * Behaviour dropdown callbacks
@@ -1059,15 +1153,34 @@ static void refresh_peripheral_panels(sim_win_t *w) {
 
 /* Apply a new profile — warns if running */
 static void profile_apply(sim_win_t *w, simprofile_t *prof) {
+  /* Copy first: eject may update the live profile pointed to by prof. */
+  simprofile_t requested=*prof;
+  bool replace_ram=w->sd_ui.sd.ram && (!requested.sd.enabled ||
+       requested.sd.ram_bytes!=w->sd_ui.sd.capacity ||
+       requested.sd.ram_format!=w->sd_ui.cfg.ram_format ||
+       requested.sd.card_mode!=w->sd_ui.cfg.card_mode || requested.sd.image_path[0]);
+  if(replace_ram && !sd_ui_finish_ram(w)) {profile_dd_rebuild(w);return;}
+  /* An unspecified SD image retains the mounted disk image. Resolve its
+   * effective path before deciding whether a write grant is required. */
+  if (requested.sd.enabled && !requested.sd.ram_bytes &&
+      !requested.sd.image_specified && !requested.sd.image_path[0]) {
+    pthread_mutex_lock(&w->sim.state_lock);
+    if (w->sd_ui.sd.fp)
+      g_strlcpy(requested.sd.image_path, w->sd_ui.sd.image_path,
+                sizeof requested.sd.image_path);
+    pthread_mutex_unlock(&w->sim.state_lock);
+  }
+  bool confirm_sd_write = simprofile_prepare_sd_write(&requested,
+                                w->cfg.suppress_hardware_security_warnings);
+  prof=&requested;
   /* Pausing alone is not enough when an instruction is waiting for console
    * input with state_lock released. Join it before changing IO maps/devices. */
-  bool restart_worker = w->sim.thread != 0;
+  bool restart_worker = w->sim.worker_started;
   if (restart_worker)
     sim_stop(&w->sim);
   w->sim.paused = true;
   w->sim.do_step = false;
-  w->mini_dirty = false;
-  w->mini_message[0] = 0;
+  mini_memory_discard(w);
 
   /* Stop ACIA before reinit */
   acia_tcp_close(&w->sim.acia);
@@ -1080,13 +1193,18 @@ static void profile_apply(sim_win_t *w, simprofile_t *prof) {
     g_warning("Simulator: cannot apply requested CPU type");
     prof->cpu_type=w->sim.cpu.type==CPU_65816 ? PROFILE_CPU_65816 :
       w->sim.cpu.type==CPU_65C02 ? PROFILE_CPU_65C02 : PROFILE_CPU_6502;
+    prof->allow_undoc=-1;
     type=w->sim.cpu.type;
   }
   if(w->sim.cpu.type!=type) {
     cpu_init(&w->sim.cpu,type); w->sim.cpu.stp_on_db=w->cfg.stp_on_db;
   }
+  sim_prune_breakpoints(&w->sim);
+  rebuild_bp_list(w);
   w->cfg.cpu_type=type;
   sim_apply_profile(w, prof, &w->cfg);
+  sync_profile_speed(w);
+  profile_ram_error(w);
   if(w->sim.bank_enable) for(int i=0;i<SIMCFG_MAX_ROMS;i++)
     if(w->cfg.roms[i].enabled && w->cfg.roms[i].bank && w->cfg.roms[i].path[0])
       sim_bank_load_file(&w->sim,w->cfg.roms[i].bank,w->cfg.roms[i].load_addr,w->cfg.roms[i].path);
@@ -1094,19 +1212,20 @@ static void profile_apply(sim_win_t *w, simprofile_t *prof) {
 
   /* Reset CPU */
   pthread_mutex_lock(&w->sim.state_lock);
-  cpu_reset(&w->sim.cpu, mem_read, &w->sim.mem);
-  w->sim.address_breakpoint_stop = w->sim.skip_breakpoint_once = false;
-  w->sim.hit_breakpoint = false;
+  cpu_reset(&w->sim.cpu, mem_debug_read, &w->sim.mem);
+  sim_clear_stop_locked(&w->sim);
   sim_update_irq(&w->sim);
   w->sim.paused = true;
   w->sim.do_step = false;
   pthread_cond_signal(&w->sim.step_cond);
   pthread_mutex_unlock(&w->sim.state_lock);
-  sim_push_sentinel(w);
 
   /* Clear terminal */
   gtk_text_buffer_set_text(w->tbuf, "", 0);
   w->term_col = 0;
+  w->console_cursor=(console_cursor_t){0};
+  char stale_output[256];
+  while(sim_term_read(&w->sim,stale_output,sizeof stale_output)>0) {}
 
   /* Update CPU dropdown to match profile (block signal to avoid recursion) */
   if (w->dd_cpu) {
@@ -1130,13 +1249,16 @@ static void profile_apply(sim_win_t *w, simprofile_t *prof) {
   gtk_widget_set_sensitive(w->btn_step, TRUE);
   if (restart_worker && !sim_start(&w->sim)) {
     w->sim.running = false;
-    w->sim.thread = 0;
     GtkAlertDialog *error = gtk_alert_dialog_new(
         "Could not restart the simulator worker after applying the profile.");
     gtk_alert_dialog_show(error, GTK_WINDOW(w->window));
     g_object_unref(error);
   }
   sim_win_update(w);
+
+  /* Sequential modals: SD write approval first, then ACIA endpoint approval. */
+  if (!confirm_sd_write || !sd_ui_confirm_source_write(w))
+    sim_win_request_profile_acia(w);
 
   /* Persist the last-used profile filepath to sim.cfg
    * but NOT if it's a temporary embedded profile (those are deleted after load)
@@ -1193,6 +1315,7 @@ static void on_profile_delete_confirmed(GtkButton *b, gpointer ud) {
   sim_win_t *w = (sim_win_t *)g_object_get_data(G_OBJECT(dlg), "del_win");
   const char *path = (const char *)g_object_get_data(G_OBJECT(dlg), "del_path");
   if (path && w) {
+    if(!sd_ui_finish_ram(w)) {gtk_window_destroy(GTK_WINDOW(dlg));return;}
     remove(path);
     /* Clear current profile and refresh dropdown */
     simprofile_defaults(&w->profile);
@@ -1343,12 +1466,15 @@ static void on_speed_selected(GSimpleAction *action, GVariant *parameter,
   long hz = sim_speed_hz(mode);
   pthread_mutex_lock(&w->sim.state_lock);
   w->sim.speed = mode;
+  w->sim.timing_epoch++;
+  pthread_cond_broadcast(&w->sim.step_cond);
   acia_set_cpu_hz(&w->sim.acia, hz);
   lcd_ui_set_cpu_hz(w, (uint64_t)hz);
   sd_ui_set_cpu_hz(w, (uint64_t)hz);
   pthread_mutex_unlock(&w->sim.state_lock);
 
   w->cfg.speed = mode;
+  w->profile.speed_hz = hz>0 ? (uint32_t)hz:0;
   char cfgpath[1024];
   snprintf(cfgpath, sizeof(cfgpath), "%s/sim.cfg", g_get_home_dir());
   simcfg_save(&w->cfg, cfgpath);
@@ -1362,6 +1488,16 @@ static void on_speed_selected(GSimpleAction *action, GVariant *parameter,
     gtk_menu_button_popdown(button);
   }
   update_speed_label(w, mode);
+}
+
+static void sync_profile_speed(sim_win_t *w) {
+  if(!w->speed_action) return;
+  sim_speed_t mode=w->sim.speed;
+  g_simple_action_set_state(w->speed_action,g_variant_new_int32((gint32)mode));
+  GtkMenuButton *button=g_object_get_data(G_OBJECT(w->speed_action),"speed-button");
+  char label[24];format_speed(mode,label,sizeof label);
+  if(button) gtk_menu_button_set_label(button,label);
+  update_speed_label(w,mode);
 }
 
 static void append_speed_item(GMenu *menu, sim_speed_t mode) {
@@ -1398,6 +1534,7 @@ static GtkWidget *build_speed_menu(sim_win_t *w) {
   GSimpleActionGroup *group = g_simple_action_group_new();
   GSimpleAction *action = g_simple_action_new_stateful(
       "speed", G_VARIANT_TYPE_INT32, g_variant_new_int32((gint32)mode));
+  w->speed_action=action;
   g_object_set_data(G_OBJECT(action), "speed-button", button);
   g_signal_connect(action, "activate", G_CALLBACK(on_speed_selected), w);
   g_action_map_add_action(G_ACTION_MAP(group), G_ACTION(action));
@@ -1432,6 +1569,16 @@ static bool ensure_65816_ram(sim_win_t *w) {
   if (!ram)
     return false;
   memcpy(ram, m->ram, m->ram_size);
+  /* A CPU-family change must grow the ROM snapshot too, preserving the
+   * immutable old bank-zero bytes rather than shadow RAM writes. */
+  uint8_t *snapshot=NULL;
+  if(w->sim.rom_image) {
+    snapshot=calloc(1,MEM_MAX_SIZE);
+    if(!snapshot) {free(ram);return false;}
+    size_t old=w->sim.rom_image_size;
+    if(old>MEM_MAX_SIZE) old=MEM_MAX_SIZE;
+    memcpy(snapshot,w->sim.rom_image,old);
+  }
   for (int i = 0; i < m->n_regions; ++i) {
     mem_region_t *r = &m->regions[i];
     if (r->type == MEM_RAM || r->type == MEM_ROM) {
@@ -1445,6 +1592,10 @@ static bool ensure_65816_ram(sim_win_t *w) {
   free(m->ram);
   m->ram = ram;
   m->ram_size = MEM_MAX_SIZE;
+  if(snapshot) {
+    free(w->sim.rom_image);w->sim.rom_image=snapshot;
+    w->sim.rom_image_size=MEM_MAX_SIZE;
+  }
   return true;
 }
 
@@ -1460,22 +1611,24 @@ static void on_cpu_changed(GtkDropDown *dd, GParamSpec *ps, gpointer ud) {
   simprofile_t next=w->profile;
   next.cpu_type=types[sel]==CPU_65816 ? PROFILE_CPU_65816 :
        types[sel]==CPU_65C02 ? PROFILE_CPU_65C02 : PROFILE_CPU_6502;
+  next.allow_undoc=next.cpu_type==PROFILE_CPU_6502?0:-1;
   profile_apply(w,&next);
-  if(!was_paused && w->sim.thread) sim_resume(&w->sim);
+  if(!was_paused && w->sim.worker_started) sim_resume(&w->sim);
 }
 
 static void on_rts_changed(GtkDropDown *dd, GParamSpec *ps, gpointer ud) {
   (void)ps;
-  sim_win_t *w = (sim_win_t *)ud;
+  sim_win_t *w = ud;
+  pthread_mutex_lock(&w->sim.state_lock);
   w->sim.on_rts = (int)gtk_drop_down_get_selected(dd);
-  /* If switching to Restart mode, push sentinel immediately */
-  if (w->sim.on_rts == 0)
-    sim_push_sentinel(w);
+  pthread_mutex_unlock(&w->sim.state_lock);
 }
 static void on_brk_changed(GtkDropDown *dd, GParamSpec *ps, gpointer ud) {
   (void)ps;
-  sim_win_t *w = (sim_win_t *)ud;
+  sim_win_t *w = ud;
+  pthread_mutex_lock(&w->sim.state_lock);
   w->sim.on_brk = (int)gtk_drop_down_get_selected(dd);
+  pthread_mutex_unlock(&w->sim.state_lock);
 }
 
 /* ---------------------------------------------------------------------------
@@ -1484,7 +1637,9 @@ static void on_brk_changed(GtkDropDown *dd, GParamSpec *ps, gpointer ud) {
 static void on_run(GtkButton *b, gpointer ud) {
   (void)b;
   sim_win_t *w = (sim_win_t *)ud;
+  if(w->sim.paused) mini_memory_discard(w);
   sim_resume(&w->sim);
+  if(w->sim.paused) return;
   gtk_widget_set_sensitive(w->btn_run, FALSE);
   gtk_widget_set_sensitive(w->btn_stop, TRUE);
   gtk_widget_set_sensitive(w->btn_step, FALSE);
@@ -1500,64 +1655,50 @@ static void on_stop(GtkButton *b, gpointer ud) {
   gtk_widget_set_sensitive(w->btn_run, TRUE);
   gtk_widget_set_sensitive(w->btn_stop, FALSE);
   gtk_widget_set_sensitive(w->btn_step, TRUE);
+  terminal_cursor_refresh(w);
+  sim_win_update(w);
 }
 static void on_step(GtkButton *b, gpointer ud) {
   (void)b;
   sim_win_t *w = (sim_win_t *)ud;
+  if(!w->sim.paused) return;
+  mini_memory_discard(w);
   sim_step(&w->sim);
 }
-static void sim_push_sentinel(sim_win_t *w) {
-  /* Push reset_vector-1 so top-level RTS returns to reset vector.
-   * For 65816, skip this — the 65816 uses a proper 16-bit stack and
-   * the test code manages its own JSR/RTS correctly. */
-  if (w->sim.on_rts != 0)
-    return;
-  if (w->sim.cpu.type == CPU_65816)
-    return;
-
-  uint16_t rv = (uint16_t)(mem_read(0xFFFC, &w->sim.mem) |
-                           (mem_read(0xFFFD, &w->sim.mem) << 8));
-  uint16_t sentinel = rv - 1;
-  /* 6502/65C02: stack is always page 1, SP is 8-bit */
-  mem_write(0x0100 | (w->sim.cpu.SP & 0xFF), (sentinel >> 8) & 0xFF,
-            &w->sim.mem);
-  w->sim.cpu.SP = (w->sim.cpu.SP - 1) & 0xFF;
-  mem_write(0x0100 | (w->sim.cpu.SP & 0xFF), sentinel & 0xFF, &w->sim.mem);
-  w->sim.cpu.SP = (w->sim.cpu.SP - 1) & 0xFF;
+static void reset_assembly_profile(void *ud) {
+  sim_win_t *w=ud;
+  simprofile_reset_locks(&w->profile);
 }
-
-static void on_reload(GtkButton *b, gpointer ud) {
+static void on_reload(GtkButton *b,gpointer ud) {
   (void)b;
-  sim_win_t *w = ud;
-  if (!w->app_state)
-    return;
-
-  /* Finish an in-flight instruction (including a blocked console read).
-   * No arbitrary sleep or unlocked ROM snapshot replacement. */
+  sim_win_t *w=ud;
+  if(w->closing || !w->pending_assembly) return;
+  char error[512]={0};
+  /* The pending image may have been assembled for a different CPU or for
+     a hardware profile that is no longer active. Refuse, never switch
+     profiles or silently discard a bank. */
   sim_pause(&w->sim);
-#ifdef ED_BUILD_SIM_RELOAD
-  sim_reload_fn fn =
-      (sim_reload_fn)g_object_get_data(G_OBJECT(w->window), "reload_fn");
-  if (fn)
-    fn(w);
-#endif
-  GBytes *snap =
-      (GBytes *)g_object_get_data(G_OBJECT(w->window), "mem_snapshot");
-  if (snap) {
-    gsize sz;
-    const uint8_t *data = g_bytes_get_data(snap, &sz);
-    if (data && sz == 65536 && sim_reload_rom(&w->sim,data,sz)) {
-      w->cfg.disasm_source_6502u = GPOINTER_TO_INT(g_object_get_data(
-          G_OBJECT(w->window), "mem_snapshot_6502u")) != 0;
-      gtk_text_buffer_set_text(w->tbuf, "", 0);
-      w->term_col = 0;
-    } else {
-      g_warning("Simulator: unable to reload ROM image");
-    }
+  bool compatible=w->pending_cpu==w->sim.cpu.type;
+  if(!compatible) snprintf(error,sizeof error,"Assembled CPU does not match the active emulator CPU.");
+  bool ok=compatible && sim_assembly_profile_check(w->pending_assembly,&w->profile,
+      w->sim.cpu.type,w->sim.mem.ram_size,error,sizeof error) &&
+      sim_reload_assembled(&w->sim,w->pending_assembly,w->pending_cpu,
+          reset_assembly_profile,w,error,sizeof error);
+  if(ok) {
+    mini_memory_discard(w);
+    w->cfg.disasm_source_6502u=w->pending_source_6502u;
+    gtk_text_buffer_set_text(w->tbuf,"",0);
+    w->term_col=0;
+    w->console_cursor=(console_cursor_t){0};
+    char stale_output[256];
+    while(sim_term_read(&w->sim,stale_output,sizeof stale_output)>0) {}
+  } else {
+    GtkAlertDialog *ad=gtk_alert_dialog_new("Reload ROM cancelled: %s",error[0]?error:"Invalid assembly image.");
+    gtk_alert_dialog_show(ad,GTK_WINDOW(w->window));g_object_unref(ad);
   }
-  gtk_widget_set_sensitive(w->btn_run, TRUE);
-  gtk_widget_set_sensitive(w->btn_stop, FALSE);
-  gtk_widget_set_sensitive(w->btn_step, TRUE);
+  gtk_widget_set_sensitive(w->btn_run,TRUE);
+  gtk_widget_set_sensitive(w->btn_stop,FALSE);
+  gtk_widget_set_sensitive(w->btn_step,TRUE);
   sim_win_update(w);
 }
 
@@ -1568,22 +1709,21 @@ static void on_reset(GtkButton *b, gpointer ud) {
   sim_pause(&w->sim); /* wait for a complete instruction */
 
   pthread_mutex_lock(&w->sim.state_lock);
-  cpu_reset(&w->sim.cpu, mem_read, &w->sim.mem);
-  w->sim.address_breakpoint_stop = w->sim.skip_breakpoint_once = false;
-  w->sim.hit_breakpoint = false;
+  simprofile_reset_locks(&w->profile); /* restore ROM mapping before vector fetch */
+  cpu_reset(&w->sim.cpu, mem_debug_read, &w->sim.mem);
+  sim_clear_stop_locked(&w->sim);
   sim_update_irq(&w->sim);
   w->sim.paused = true;
   w->sim.do_step = false;
   w->sim.do_reset = false;
-  simprofile_reset_locks(&w->profile); /* clear R/W and lock bits */
   lcd_ui_reset(w);                     /* reset LCD to power-on state */
   sd_ui_reset(w);                      /* reset SD card state machine */
   pthread_cond_broadcast(&w->sim.step_cond);
   pthread_mutex_unlock(&w->sim.state_lock);
 
-  /* Push sentinel outside lock (only writes to memory/SP) */
-  sim_push_sentinel(w);
 
+  mini_memory_discard(w);
+  char key; while(sim_term_in_pop(&w->sim,&key)) {}
   /* Drain and discard any pending terminal output */
   char _drain[256];
   while (sim_term_read(&w->sim, _drain, sizeof(_drain)) > 0) {
@@ -1592,6 +1732,7 @@ static void on_reset(GtkButton *b, gpointer ud) {
   /* Clear terminal display */
   gtk_text_buffer_set_text(w->tbuf, "", 0);
   w->term_col = 0;
+  w->console_cursor=(console_cursor_t){0};
 
   /* Reset button states */
   gtk_widget_set_sensitive(w->btn_run, TRUE);
@@ -1602,75 +1743,165 @@ static void on_reset(GtkButton *b, gpointer ud) {
   sim_win_update(w);
 }
 
+/* Hardware-only reset: finish the current instruction, leave it paused,
+ * and preserve CPU registers, RAM/ROM, breakpoints and card contents. */
+static void on_hardware_reset(GSimpleAction *action, GVariant *parameter, gpointer ud) {
+  (void)action;
+  sim_win_t *w = ud;
+  if (w->closing || !parameter) return;
+  unsigned mask = g_variant_get_uint32(parameter);
+  if (!mask || (mask & ~SIM_HW_ALL)) return;
+
+  sim_pause(&w->sim);
+  pthread_mutex_lock(&w->sim.state_lock);
+  sim_reset_hardware_locked(&w->sim, mask);
+  if ((mask & SIM_HW_LCD) && w->lcd_ui.cfg.enabled)
+    lcd_ui_reset(w);
+  /* VIA reset releases output pins, including the LCD enable line. Do not
+   * interpret a reset as a guest LCD write or read. */
+  if (w->lcd_ui.cfg.enabled) {
+    const lcd_pin_t *e = &w->lcd_ui.cfg.e;
+    if (e->via >= 1 && e->via <= 2 && e->bit >= 0 && e->bit <= 7 &&
+        ((mask & SIM_HW_LCD) ||
+         ((mask & (SIM_HW_VIA1 << (e->via - 1))) && w->sim.via_enable[e->via - 1]))) {
+      via_t *v = &w->sim.via[e->via - 1];
+      uint8_t out = e->port == 0 ? via_get_pa_out(v) : via_get_pb_out(v);
+      w->lcd_ui.e_last = ((out >> e->bit) & 1) != 0;
+    }
+  }
+  if ((mask & SIM_HW_SD) && w->sd_ui.cfg.enabled)
+    sd_ui_reset(w);
+  else if (w->sd_ui.cfg.enabled) {
+    /* Propagate released VIA outputs to connected SPI pins without
+     * resetting the card itself. */
+    if ((mask & SIM_HW_VIA1) && w->sim.via_enable[0]) sd_ui_via_changed(w, 0);
+    if ((mask & SIM_HW_VIA2) && w->sim.via_enable[1]) sd_ui_via_changed(w, 1);
+  }
+  sim_update_irq(&w->sim);
+  pthread_mutex_unlock(&w->sim.state_lock);
+
+  gtk_widget_set_sensitive(w->btn_run, TRUE);
+  gtk_widget_set_sensitive(w->btn_stop, FALSE);
+  gtk_widget_set_sensitive(w->btn_step, TRUE);
+  sim_win_update(w);
+}
+
+static GtkWidget *build_hardware_reset_menu(sim_win_t *w) {
+  GtkWidget *button = gtk_menu_button_new();
+  gtk_menu_button_set_label(GTK_MENU_BUTTON(button), "Reset Hardware");
+  gtk_widget_set_tooltip_text(button,
+      "Pause and reset selected enabled hardware without resetting the CPU. "
+      "All also resets the LCD. In-flight transfers are aborted; SD contents are retained.");
+  GSimpleActionGroup *group = g_simple_action_group_new();
+  GSimpleAction *action = g_simple_action_new("reset", G_VARIANT_TYPE_UINT32);
+  g_signal_connect(action, "activate", G_CALLBACK(on_hardware_reset), w);
+  g_action_map_add_action(G_ACTION_MAP(group), G_ACTION(action));
+  gtk_widget_insert_action_group(w->window, "simhardware", G_ACTION_GROUP(group));
+  g_object_unref(action);
+  g_object_unref(group);
+
+  const char *labels[] = {"All", "VIA1", "VIA2", "ACIA", "SD Card"};
+  const unsigned masks[] = {SIM_HW_ALL, SIM_HW_VIA1, SIM_HW_VIA2, SIM_HW_ACIA, SIM_HW_SD};
+  GMenu *menu = g_menu_new();
+  for (unsigned i = 0; i < G_N_ELEMENTS(labels); i++) {
+    GMenuItem *item = g_menu_item_new(labels[i], NULL);
+    g_menu_item_set_action_and_target_value(item, "simhardware.reset",
+                                           g_variant_new_uint32(masks[i]));
+    g_menu_append_item(menu, item);
+    g_object_unref(item);
+  }
+  gtk_menu_button_set_menu_model(GTK_MENU_BUTTON(button), G_MENU_MODEL(menu));
+  g_object_unref(menu);
+  return button;
+}
+
 /* ---------------------------------------------------------------------------
  * Breakpoint UI
  * ------------------------------------------------------------------------- */
-static void on_bp_add(GtkButton *b, gpointer ud) {
-  (void)b;
-  sim_win_t *w = (sim_win_t *)ud;
-  const char *txt = gtk_editable_get_text(GTK_EDITABLE(w->bp_entry));
-  if (!txt || !*txt)
-    return;
-  uint32_t addr = (uint32_t)strtoul(txt, NULL, 16);
-  sim_add_breakpoint(&w->sim, addr);
-
-  /* Add to listbox */
-  char label[16];
-  snprintf(label, sizeof(label), "$%04X", addr);
-  GtkWidget *row = gtk_label_new(label);
-  gtk_widget_add_css_class(row, "reg-val");
-  GtkWidget *lb_row = gtk_list_box_row_new();
-  gtk_list_box_row_set_child(GTK_LIST_BOX_ROW(lb_row), row);
-  gtk_list_box_append(GTK_LIST_BOX(w->bp_list), lb_row);
-  gtk_editable_set_text(GTK_EDITABLE(w->bp_entry), "");
-}
-static void on_bp_clear(GtkButton *b, gpointer ud) {
-  (void)b;
-  sim_win_t *w = (sim_win_t *)ud;
-  sim_clear_breakpoints(&w->sim);
-  /* Clear listbox */
-  GtkWidget *child = gtk_widget_get_first_child(w->bp_list);
-  while (child) {
-    GtkWidget *next = gtk_widget_get_next_sibling(child);
-    gtk_list_box_remove(GTK_LIST_BOX(w->bp_list), child);
-    child = next;
+static void rebuild_bp_list(sim_win_t *w) {
+  if(!w->bp_list) return;
+  GtkWidget *child=gtk_widget_get_first_child(w->bp_list);
+  while(child) {
+    GtkWidget *next=gtk_widget_get_next_sibling(child);
+    gtk_list_box_remove(GTK_LIST_BOX(w->bp_list),child); child=next;
+  }
+  uint32_t addresses[SIM_MAX_BREAKPOINTS]; int count; bool native;
+  pthread_mutex_lock(&w->sim.state_lock);
+  count=w->sim.n_breakpoints; native=w->sim.cpu.type==CPU_65816;
+  memcpy(addresses,w->sim.breakpoints,(size_t)count*sizeof *addresses);
+  pthread_mutex_unlock(&w->sim.state_lock);
+  for(int i=0;i<count;i++) {
+    char label[20];
+    if(native) snprintf(label,sizeof label,"$%02X:%04X",addresses[i]>>16,addresses[i]&0xffff);
+    else snprintf(label,sizeof label,"$%04X",addresses[i]);
+    GtkWidget *row=gtk_label_new(label);
+    gtk_widget_add_css_class(row,"reg-val");
+    gtk_list_box_append(GTK_LIST_BOX(w->bp_list),row);
   }
 }
+static void on_bp_add(GtkButton *b, gpointer ud) {
+  (void)b;
+  sim_win_t *w = ud;
+  const char *txt=gtk_editable_get_text(GTK_EDITABLE(w->bp_entry));
+  uint32_t addr;
+  cpu_state_t cpu; sim_get_cpu(&w->sim,&cpu);
+  if(!debugger_parse_breakpoint(txt,cpu.type,&addr) || !sim_add_breakpoint(&w->sim,addr)) {
+    gtk_widget_add_css_class(w->bp_entry,"error");
+    gtk_widget_set_tooltip_text(w->bp_entry,"Invalid or duplicate address, or 32-breakpoint limit reached.");
+    return;
+  }
+  gtk_widget_remove_css_class(w->bp_entry,"error");
+  gtk_widget_set_tooltip_text(w->bp_entry,"Hex address; 65816 also accepts bank:offset.");
+  rebuild_bp_list(w);
+  gtk_editable_set_text(GTK_EDITABLE(w->bp_entry),"");
+}
+static void on_bp_clear(GtkButton *b, gpointer ud) {
+  (void)b;sim_win_t *w=ud;
+  sim_clear_breakpoints(&w->sim);rebuild_bp_list(w);
+}
 
-/* ---------------------------------------------------------------------------
- * CA1/CB1 handshake line toggle callbacks
- * ------------------------------------------------------------------------- */
+/* Control-line levels and direction; clock outputs are sampled for display,
+ * not driven by GTK. All model accesses happen with the state lock held. */
+static const char *const via_control_names[4] = {"CA1", "CA2", "CB1", "CB2"};
+static uint8_t via_control_bits(const via_t *v) {
+  return (uint8_t)(v->CA1 | (v->CA2 << 1) | (v->CB1 << 2) | (v->CB2 << 3) |
+                  (via_ca2_output(v) << 5) | (via_cb1_output(v) << 6) |
+                  (via_cb2_output(v) << 7));
+}
+static void via_control_refresh(via_ui_t *vu, uint8_t bits) {
+  for (unsigned i = 0; i < 4; ++i) {
+    if (!vu->control_btn[i]) continue;
+    bool output = (bits & (0x10u << i)) != 0;
+    char label[24];
+    snprintf(label, sizeof(label), "%s: %u%s", via_control_names[i],
+             (unsigned)((bits >> i) & 1), output ? " (out)" : "");
+    const char *old = gtk_button_get_label(GTK_BUTTON(vu->control_btn[i]));
+    if (!old || strcmp(old, label))
+      gtk_button_set_label(GTK_BUTTON(vu->control_btn[i]), label);
+    if (gtk_widget_get_sensitive(vu->control_btn[i]) == output)
+      gtk_widget_set_sensitive(vu->control_btn[i], !output);
+  }
+}
 typedef struct {
   sim_win_t *w;
   int via_idx;
   int line;
 } ca_cb_t;
-
-static void on_ca1_toggle(GtkButton *btn, gpointer ud) {
+static void on_via_control_toggle(GtkButton *btn, gpointer ud) {
   (void)btn;
-  ca_cb_t *cc = (ca_cb_t *)ud;
+  ca_cb_t *cc = ud;
   sim_win_t *w = cc->w;
-  int vi = cc->via_idx;
-  via_ui_t *vu = &w->via_ui[vi];
-  vu->ca1_state = !vu->ca1_state;
+  via_t *v = &w->sim.via[cc->via_idx];
   pthread_mutex_lock(&w->sim.state_lock);
-  via_set_ca1(&w->sim.via[vi], vu->ca1_state);
+  switch (cc->line) {
+  case 0: via_set_ca1(v, !v->CA1); break;
+  case 1: if (!via_ca2_output(v)) via_set_ca2(v, !v->CA2); break;
+  case 2: if (!via_cb1_output(v)) via_set_cb1(v, !v->CB1); break;
+  case 3: if (!via_cb2_output(v)) via_set_cb2(v, !v->CB2); break;
+  }
+  uint8_t bits = via_control_bits(v);
   pthread_mutex_unlock(&w->sim.state_lock);
-  gtk_button_set_label(GTK_BUTTON(vu->ca1_btn),
-                       vu->ca1_state ? "CA1: 1" : "CA1: 0");
-}
-static void on_cb1_toggle(GtkButton *btn, gpointer ud) {
-  (void)btn;
-  ca_cb_t *cc = (ca_cb_t *)ud;
-  sim_win_t *w = cc->w;
-  int vi = cc->via_idx;
-  via_ui_t *vu = &w->via_ui[vi];
-  vu->cb1_state = !vu->cb1_state;
-  pthread_mutex_lock(&w->sim.state_lock);
-  via_set_cb1(&w->sim.via[vi], vu->cb1_state);
-  pthread_mutex_unlock(&w->sim.state_lock);
-  gtk_button_set_label(GTK_BUTTON(vu->cb1_btn),
-                       vu->cb1_state ? "CB1: 1" : "CB1: 0");
+  via_control_refresh(&w->via_ui[cc->via_idx], bits);
 }
 
 /* ---------------------------------------------------------------------------
@@ -1688,14 +1919,15 @@ static void on_bit_toggle(GtkButton *btn, gpointer ud) {
   bit_cb_t *bc = (bit_cb_t *)ud;
   sim_win_t *w = bc->w;
   int vi = bc->via_idx, po = bc->port, bi = bc->bit;
-  via_ui_t *vu = &w->via_ui[vi];
-  vu->input[po] ^= (1 << bi);
-  /* Lock while updating input pins so sim thread sees consistent state */
+  /* Use the actual input pins, not a stale UI copy: LCD/SD can drive
+   * other bits of the same port. Never toggle a configured output. */
   pthread_mutex_lock(&w->sim.state_lock);
-  if (po == 0)
-    via_set_pa(&w->sim.via[vi], vu->input[0]);
-  else
-    via_set_pb(&w->sim.via[vi], vu->input[1]);
+  via_t *v = &w->sim.via[vi];
+  uint8_t mask = (uint8_t)(1u << bi);
+  if (po == 0 && !(v->DDRA & mask))
+    via_set_pa(v, v->PA_in ^ mask);
+  else if (po == 1 && !(v->DDRB & mask))
+    via_set_pb(v, v->PB_in ^ mask);
   pthread_mutex_unlock(&w->sim.state_lock);
 }
 
@@ -1794,38 +2026,27 @@ static GtkWidget *build_via_panel(sim_win_t *w, int idx, const char *title) {
   gtk_box_append(GTK_BOX(status_row), vu->ifr_lbl);
   gtk_box_append(GTK_BOX(vbox), status_row);
 
-  /* CA1 / CB1 handshake buttons */
-  GtkWidget *ca_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
-
-  vu->ca1_state = false;
-  vu->ca1_btn = gtk_button_new_with_label("CA1: 0");
-  gtk_widget_set_tooltip_text(
-      vu->ca1_btn,
-      "Toggle CA1 handshake input line\n"
-      "Generates IRQ on active edge (PCR bit 0: 0=falling, 1=rising)");
-  ca_cb_t *ca1_cb = g_new0(ca_cb_t, 1);
-  ca1_cb->w = w;
-  ca1_cb->via_idx = idx;
-  ca1_cb->line = 0;
-  g_signal_connect_data(vu->ca1_btn, "clicked", G_CALLBACK(on_ca1_toggle),
-                        ca1_cb, (GClosureNotify)g_free, 0);
-
-  vu->cb1_state = false;
-  vu->cb1_btn = gtk_button_new_with_label("CB1: 0");
-  gtk_widget_set_tooltip_text(
-      vu->cb1_btn,
-      "Toggle CB1 handshake input line\n"
-      "Generates IRQ on active edge (PCR bit 4: 0=falling, 1=rising)");
-  ca_cb_t *cb1_cb = g_new0(ca_cb_t, 1);
-  cb1_cb->w = w;
-  cb1_cb->via_idx = idx;
-  cb1_cb->line = 1;
-  g_signal_connect_data(vu->cb1_btn, "clicked", G_CALLBACK(on_cb1_toggle),
-                        cb1_cb, (GClosureNotify)g_free, 0);
-
-  gtk_box_append(GTK_BOX(ca_row), vu->ca1_btn);
-  gtk_box_append(GTK_BOX(ca_row), vu->cb1_btn);
-  gtk_box_append(GTK_BOX(vbox), ca_row);
+  /* CA/CB input and output state: two compact rows. */
+  GtkWidget *controls = gtk_grid_new();
+  gtk_grid_set_column_spacing(GTK_GRID(controls), 4);
+  gtk_grid_set_row_spacing(GTK_GRID(controls), 3);
+  for (int i = 0; i < 4; ++i) {
+    GtkWidget *btn = gtk_button_new_with_label(via_control_names[i]);
+    vu->control_btn[i] = btn;
+    gtk_widget_set_hexpand(btn, TRUE);
+    gtk_widget_set_tooltip_text(btn,
+      "Click to toggle an input. Outputs are driven by PCR/ACR. "
+      "Fast pulses may not be visible at the GUI refresh rate.");
+    ca_cb_t *cb = g_new0(ca_cb_t, 1);
+    cb->w = w;
+    cb->via_idx = idx;
+    cb->line = i;
+    g_signal_connect_data(btn, "clicked", G_CALLBACK(on_via_control_toggle),
+                          cb, (GClosureNotify)g_free, 0);
+    gtk_grid_attach(GTK_GRID(controls), btn, i % 2, i / 2, 1, 1);
+  }
+  via_control_refresh(vu, via_control_bits(vu->via));
+  gtk_box_append(GTK_BOX(vbox), controls);
 
   return frame;
 }
@@ -1833,50 +2054,176 @@ static GtkWidget *build_via_panel(sim_win_t *w, int idx, const char *title) {
 /* ---------------------------------------------------------------------------
  * Build ACIA panel
  * ------------------------------------------------------------------------- */
+static void update_acia_panel(sim_win_t *w);
+
 static void acia_force_disconnect_clicked(GtkButton *button, gpointer ud) {
   (void)button;
   sim_win_t *w = ud;
+  ++w->acia_request_generation;
   pthread_mutex_lock(&w->sim.state_lock);
   acia_disconnect(&w->sim.acia);
   pthread_mutex_unlock(&w->sim.state_lock);
+  update_acia_panel(w);
+}
+
+static void acia_stop_listening_clicked(GtkButton *button, gpointer ud) {
+  (void)button;
+  sim_win_t *w = ud;
+  if (w->closing) return;
+  ++w->acia_request_generation;
+  pthread_mutex_lock(&w->sim.state_lock);
+  if (w->sim.acia.transport == ACIA_TRANSPORT_TCP)
+    acia_tcp_close(&w->sim.acia);
+  pthread_mutex_unlock(&w->sim.state_lock);
+  update_acia_panel(w);
+}
+
+typedef struct {
+  GtkWindow *window;
+  uint64_t generation;
+  bool manual;
+  bool serial;
+  int port;
+  char address[ACIA_TCP_ADDRESS_SIZE];
+  char device[sizeof(((acia_t *)0)->serial_path)];
+} AciaEndpointRequest;
+
+static void acia_endpoint_error(sim_win_t *w, const char *error) {
+  GtkAlertDialog *dialog = gtk_alert_dialog_new("ACIA connection failed.\n%s",
+      error[0] ? error : "Check the TCP port, device path and permissions.");
+  gtk_alert_dialog_show(dialog, GTK_WINDOW(w->window));
+  g_object_unref(dialog);
+}
+
+static void acia_open_endpoint(sim_win_t *w, const AciaEndpointRequest *request) {
+  if (!w || w->closing || !w->sim.acia_enable ||
+      w->acia_request_generation != request->generation) return;
+  char error[256];
+  pthread_mutex_lock(&w->sim.state_lock);
+  acia_t *a = &w->sim.acia;
+  bool already = !request->serial && acia_tcp_listening(a) &&
+                 a->tcp_port == request->port && !strcmp(a->tcp_address, request->address);
+  a->tcp_port = request->port;
+  snprintf(a->tcp_address, sizeof(a->tcp_address), "%s", request->address);
+  bool ok = already || (request->serial ? acia_serial_open(a, request->device) : acia_tcp_open(a));
+  snprintf(error, sizeof(error), "%s", a->transport_error);
+  pthread_mutex_unlock(&w->sim.state_lock);
+  if (request->manual) {
+    /* Deliberate changes inside the emulator override the source profile.
+     * Only manual changes are persisted to saved connection preferences. */
+    w->profile.acia_transport = w->cfg.acia_transport = request->serial;
+    w->profile.acia_tcp_port = w->cfg.acia_tcp_port = request->port;
+    g_strlcpy(w->profile.acia_tcp_address, request->address, sizeof w->profile.acia_tcp_address);
+    g_strlcpy(w->cfg.acia_tcp_address, request->address, sizeof w->cfg.acia_tcp_address);
+    g_strlcpy(w->profile.acia_serial_device, request->device, sizeof w->profile.acia_serial_device);
+    g_strlcpy(w->cfg.acia_serial_device, request->device, sizeof w->cfg.acia_serial_device);
+    char cfgpath[1024];
+    snprintf(cfgpath, sizeof(cfgpath), "%s/sim.cfg", g_get_home_dir());
+    simcfg_save(&w->cfg, cfgpath);
+  }
+  update_acia_panel(w);
+  if (!ok) acia_endpoint_error(w, error);
+}
+
+static void acia_endpoint_confirmed(GObject *source, GAsyncResult *res, gpointer ud) {
+  AciaEndpointRequest *request = ud;
+  int choice = gtk_alert_dialog_choose_finish(GTK_ALERT_DIALOG(source), res, NULL);
+  sim_win_t *w = g_object_get_data(G_OBJECT(request->window), "sim-owner");
+  if (choice == 1) acia_open_endpoint(w, request);
+  g_object_unref(request->window);
+  g_free(request);
+}
+
+static void acia_request_endpoint(sim_win_t *w, AciaEndpointRequest request) {
+  if (w->closing || !w->sim.acia_enable) return;
+  request.generation = ++w->acia_request_generation;
+  if (!request.serial && (!acia_ipv4_parse(request.address, NULL) ||
+                          request.port < 1 || request.port > 65535)) {
+    acia_endpoint_error(w, "Enter a numeric IPv4 address, e.g. 127.0.0.1 or 0.0.0.0, and a port from 1 to 65535.");
+    return;
+  }
+  if (request.serial && !request.device[0]) {
+    acia_endpoint_error(w, "Enter a serial device path.");
+    return;
+  }
+
+  bool external = !request.serial && !acia_ipv4_loopback(request.address);
+  /* Manual local TCP/serial opening is already an explicit user action.
+   * A profile-supplied endpoint or manual external listener needs approval. */
+  hw_access_t access = hardware_access(!request.manual || external,
+                                      w->cfg.suppress_hardware_security_warnings);
+  if (access != HW_ACCESS_CONFIRM) {
+    acia_open_endpoint(w, &request);
+    return;
+  }
+
+  AciaEndpointRequest *pending = g_new(AciaEndpointRequest, 1);
+  *pending = request;
+  pending->window = g_object_ref(GTK_WINDOW(w->window));
+  GtkAlertDialog *dialog;
+  if (pending->serial) {
+    dialog = gtk_alert_dialog_new(
+        "The profile requests access to this physical serial device:\n\n%s\n\n"
+        "The emulated program can send data to and receive data from attached hardware. "
+        "Only allow this if you trust the program and the device.",
+        pending->device);
+  } else {
+    dialog = gtk_alert_dialog_new(
+        "%s TCP listener at:\n\n%s:%d\n\n%s",
+        pending->manual ? "Open" : "The profile requests a",
+        pending->address, pending->port,
+        external ? "Other computers may be able to connect, read and send serial data. "
+                   "The connection has no authentication or encryption. Do not expose it to untrusted networks."
+                 : "Applications on this computer can connect, read and send serial data. "
+                   "Only allow if you trust the emulated program.");
+  }
+  const char *buttons[] = {"Do not open", "Allow connection", NULL};
+  gtk_alert_dialog_set_buttons(dialog, buttons);
+  gtk_alert_dialog_set_cancel_button(dialog, 0);
+  gtk_alert_dialog_set_default_button(dialog, 0);
+  gtk_alert_dialog_set_modal(dialog, TRUE);
+  gtk_alert_dialog_choose(dialog, GTK_WINDOW(w->window), NULL,
+                          acia_endpoint_confirmed, pending);
+  g_object_unref(dialog);
+}
+
+void sim_win_request_profile_acia(sim_win_t *w) {
+  if (!w || w->closing || !w->sim.acia_enable || w->profile.acia_auto_connect == 0)
+    return;
+  AciaEndpointRequest request = {0};
+  pthread_mutex_lock(&w->sim.state_lock);
+  acia_t *a = &w->sim.acia;
+  bool open = acia_tcp_listening(a) || acia_connected(a);
+  request.serial = a->transport == ACIA_TRANSPORT_SERIAL;
+  request.port = a->tcp_port;
+  g_strlcpy(request.address, a->tcp_address, sizeof request.address);
+  g_strlcpy(request.device, a->serial_path, sizeof request.device);
+  pthread_mutex_unlock(&w->sim.state_lock);
+  if (!open) acia_request_endpoint(w, request);
 }
 
 static void acia_connect_clicked(GtkButton *button, gpointer ud) {
   (void)button;
   sim_win_t *w = ud;
-  bool serial =
-      gtk_drop_down_get_selected(GTK_DROP_DOWN(w->dd_acia_transport)) == 1;
-  const char *device = gtk_entry_buffer_get_text(
-      gtk_entry_get_buffer(GTK_ENTRY(w->entry_acia_device)));
-  int port =
-      gtk_spin_button_get_value_as_int(GTK_SPIN_BUTTON(w->spin_acia_port));
-  char error[256];
-  pthread_mutex_lock(&w->sim.state_lock);
-  w->sim.acia.tcp_port = port;
-  bool ok = serial ? acia_serial_open(&w->sim.acia, device)
-                   : acia_tcp_open(&w->sim.acia);
-  snprintf(error, sizeof(error), "%s", w->sim.acia.transport_error);
-  pthread_mutex_unlock(&w->sim.state_lock);
-  w->profile.acia_transport = serial;
-  w->profile.acia_tcp_port = port;
-  snprintf(w->profile.acia_serial_device, sizeof(w->profile.acia_serial_device),
-           "%s", device);
-  w->cfg.acia_transport = serial;
-  w->cfg.acia_tcp_port = port;
-  snprintf(w->cfg.acia_serial_device, sizeof(w->cfg.acia_serial_device), "%s",
-           device);
-  char cfgpath[1024];
-  snprintf(cfgpath, sizeof(cfgpath), "%s/sim.cfg", g_get_home_dir());
-  simcfg_save(&w->cfg, cfgpath);
-  if (!ok) {
-    GtkAlertDialog *dialog = gtk_alert_dialog_new(
-        "ACIA connection failed.\n%s",
-        error[0] ? error
-                 : "Check the TCP port, device path, permissions and whether "
-                   "another program is using it.");
-    gtk_alert_dialog_show(dialog, GTK_WINDOW(w->window));
-    g_object_unref(dialog);
+  if (w->closing || !w->sim.acia_enable) return;
+  AciaEndpointRequest request = {.manual = true};
+  request.serial = gtk_drop_down_get_selected(GTK_DROP_DOWN(w->dd_acia_transport)) == 1;
+  request.port = gtk_spin_button_get_value_as_int(GTK_SPIN_BUTTON(w->spin_acia_port));
+  const char *device = gtk_editable_get_text(GTK_EDITABLE(w->entry_acia_device));
+  const char *address = gtk_editable_get_text(GTK_EDITABLE(w->entry_acia_tcp_address));
+  if (!request.serial && !acia_ipv4_parse(address, NULL)) {
+    acia_endpoint_error(w, "Enter a numeric IPv4 address, e.g. 127.0.0.1 or 0.0.0.0.");
+    return;
   }
+  if (strlen(device) >= sizeof request.device ||
+      (request.serial && strlen(device) >= sizeof w->profile.acia_serial_device)) {
+    acia_endpoint_error(w, "Serial device path is too long.");
+    return;
+  }
+  g_strlcpy(request.address, acia_ipv4_parse(address,NULL) ? address : ACIA_TCP_DEFAULT_ADDRESS,
+            sizeof request.address);
+  g_strlcpy(request.device, device, sizeof request.device);
+  acia_request_endpoint(w, request);
 }
 
 static void acia_sync_controls(sim_win_t *w) {
@@ -1893,14 +2240,15 @@ static void acia_sync_controls(sim_win_t *w) {
   if (w->dd_acia_transport)
     gtk_drop_down_set_selected(GTK_DROP_DOWN(w->dd_acia_transport),
                                w->sim.acia.transport);
+  if (w->entry_acia_tcp_address)
+    gtk_editable_set_text(GTK_EDITABLE(w->entry_acia_tcp_address), w->sim.acia.tcp_address);
   if (w->spin_acia_port)
     gtk_spin_button_set_value(GTK_SPIN_BUTTON(w->spin_acia_port),
                               w->sim.acia.tcp_port);
   if (w->entry_acia_device)
     gtk_entry_buffer_set_text(
         gtk_entry_get_buffer(GTK_ENTRY(w->entry_acia_device)),
-        w->profile.acia_serial_device[0] ? w->profile.acia_serial_device
-                                         : w->cfg.acia_serial_device,
+        w->sim.acia.serial_path,
         -1);
   w->acia_controls_sync = false;
 }
@@ -1974,13 +2322,27 @@ static GtkWidget *build_acia_panel(sim_win_t *w) {
   gtk_label_set_max_width_chars(GTK_LABEL(w->lbl_acia_transport), 24);
   gtk_widget_add_css_class(w->lbl_acia_transport, "reg-name");
 
-  w->lbl_acia_conn = gtk_label_new("Disconnected");
+  w->lbl_acia_conn = gtk_label_new("Not listening");
+  gtk_label_set_wrap(GTK_LABEL(w->lbl_acia_conn), TRUE);
+  gtk_label_set_max_width_chars(GTK_LABEL(w->lbl_acia_conn), 24);
   gtk_widget_add_css_class(w->lbl_acia_conn, "acia-disc");
 
   gtk_box_append(GTK_BOX(vbox), w->lbl_acia_settings);
   gtk_box_append(GTK_BOX(vbox), w->lbl_acia_cpb);
   gtk_box_append(GTK_BOX(vbox), w->lbl_acia_transport);
   gtk_box_append(GTK_BOX(vbox), w->lbl_acia_conn);
+  /* Keep the action visible even when connection settings are collapsed. */
+  GtkWidget *connect = gtk_button_new_with_label("Connect / Listen");
+  gtk_widget_set_tooltip_text(connect, "Open the selected TCP listener or serial device.");
+  g_signal_connect(connect, "clicked", G_CALLBACK(acia_connect_clicked), w);
+  gtk_box_append(GTK_BOX(vbox), connect);
+  w->btn_acia_stop_listening = gtk_button_new_with_label("Stop Listening");
+  gtk_widget_set_tooltip_text(w->btn_acia_stop_listening,
+                              "Close the TCP listener and any connected client.");
+  gtk_widget_set_sensitive(w->btn_acia_stop_listening, FALSE);
+  g_signal_connect(w->btn_acia_stop_listening, "clicked",
+                   G_CALLBACK(acia_stop_listening_clicked), w);
+  gtk_box_append(GTK_BOX(vbox), w->btn_acia_stop_listening);
 
   gtk_box_append(GTK_BOX(vbox), gtk_label_new("ACIA model:"));
   GtkWidget *model_select = gtk_drop_down_new_from_strings(
@@ -2036,14 +2398,19 @@ static GtkWidget *build_acia_panel(sim_win_t *w) {
                               "Baud/framing follow ACIA registers. Native "
                               "serial uses no flow control.");
   gtk_box_append(GTK_BOX(connection_settings), w->entry_acia_device);
+  gtk_box_append(GTK_BOX(connection_settings), gtk_label_new("Listen on (IPv4):"));
+  w->entry_acia_tcp_address = gtk_entry_new();
+  gtk_editable_set_width_chars(GTK_EDITABLE(w->entry_acia_tcp_address), 15);
+  gtk_entry_set_placeholder_text(GTK_ENTRY(w->entry_acia_tcp_address), "127.0.0.1");
+  gtk_widget_set_tooltip_text(w->entry_acia_tcp_address,
+      "127.0.0.1: this computer only. A local interface IPv4: that interface only. "
+      "0.0.0.0: all IPv4 interfaces. External TCP has no authentication or encryption.");
+  gtk_box_append(GTK_BOX(connection_settings), w->entry_acia_tcp_address);
   gtk_box_append(GTK_BOX(connection_settings), gtk_label_new("TCP port:"));
   w->spin_acia_port = gtk_spin_button_new_with_range(1, 65535, 1);
   gtk_spin_button_set_value(GTK_SPIN_BUTTON(w->spin_acia_port),
                             w->cfg.acia_tcp_port);
   gtk_box_append(GTK_BOX(connection_settings), w->spin_acia_port);
-  GtkWidget *connect = gtk_button_new_with_label("Connect / Listen");
-  g_signal_connect(connect, "clicked", G_CALLBACK(acia_connect_clicked), w);
-  gtk_box_append(GTK_BOX(connection_settings), connect);
   w->btn_acia_disconnect = gtk_button_new_with_label("Force Disconnect");
   g_signal_connect(w->btn_acia_disconnect, "clicked",
                    G_CALLBACK(acia_force_disconnect_clicked), w);
@@ -2115,6 +2482,9 @@ static GtkWidget *build_reg_panel(sim_win_t *w) {
   gtk_widget_set_halign(w->lbl_p, GTK_ALIGN_START);
   gtk_box_append(GTK_BOX(vbox), w->lbl_p);
 
+  w->lbl_native=gtk_label_new("");
+  gtk_widget_set_halign(w->lbl_native,GTK_ALIGN_START);
+  gtk_box_append(GTK_BOX(vbox),w->lbl_native);
   /* Cycle counter */
   w->lbl_cycles = gtk_label_new("Cycles: 0");
   gtk_widget_add_css_class(w->lbl_cycles, "reg-name");
@@ -2139,7 +2509,8 @@ static GtkWidget *build_reg_panel(sim_win_t *w) {
   GtkWidget *bp_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
   w->bp_entry = gtk_entry_new();
   gtk_entry_set_placeholder_text(GTK_ENTRY(w->bp_entry), "FFFC");
-  gtk_entry_set_max_length(GTK_ENTRY(w->bp_entry), 6);
+  gtk_entry_set_max_length(GTK_ENTRY(w->bp_entry), 12);
+  gtk_widget_set_tooltip_text(w->bp_entry,"Hex address; 65816 also accepts bank:offset.");
   gtk_widget_set_hexpand(w->bp_entry, TRUE);
   GtkWidget *bp_add = gtk_button_new_with_label("Add");
   GtkWidget *bp_clr = gtk_button_new_with_label("Clear");
@@ -2222,7 +2593,7 @@ static void update_acia_panel(sim_win_t *w) {
     if (snapshot.transport == ACIA_TRANSPORT_SERIAL)
       snprintf(label, sizeof(label), "Serial: %s", snapshot.serial_path);
     else
-      snprintf(label, sizeof(label), "TCP :%d", snapshot.tcp_port);
+      snprintf(label, sizeof(label), "TCP %s:%d", snapshot.tcp_address, snapshot.tcp_port);
     size_t used = strlen(label);
     snprintf(label + used, sizeof(label) - used, "\nModel: %s",
              acia_model_name(snapshot.model));
@@ -2236,24 +2607,38 @@ static void update_acia_panel(sim_win_t *w) {
                (((snapshot.CMD >> 2) & 3) == 1) ? "\nTX IRQ request ignored"
                                                 : "");
     }
-    gtk_label_set_text(GTK_LABEL(w->lbl_acia_transport), label);
+    used = strlen(label);
+    snprintf(label + used, sizeof(label) - used, "\nRX overruns: %llu%s",
+             (unsigned long long)snapshot.rx_overruns,
+             (snapshot.STATUS & ACIA_ST_OVRN) ? " (pending)" : "");
+    if (strcmp(gtk_label_get_text(GTK_LABEL(w->lbl_acia_transport)), label))
+      gtk_label_set_text(GTK_LABEL(w->lbl_acia_transport), label);
   }
   gtk_widget_set_tooltip_text(
       w->lbl_acia_conn, snapshot.transport_error[0] ? snapshot.transport_error
                         : snapshot.transport == ACIA_TRANSPORT_SERIAL
                             ? "Connected means the OS serial device is open; "
                               "it does not prove a remote peer is attached."
-                            : "TCP client connection state");
+                            : acia_tcp_listening(&snapshot)
+                                  ? "TCP listener is open on the displayed address and port."
+                                  : "Click Connect / Listen to open the TCP listener.");
   if (w->btn_acia_disconnect)
     gtk_widget_set_sensitive(w->btn_acia_disconnect, acia_connected(&snapshot));
+  if (w->btn_acia_stop_listening)
+    gtk_widget_set_sensitive(w->btn_acia_stop_listening, acia_tcp_listening(&snapshot));
   if (acia_connected(&snapshot)) {
     gtk_label_set_text(GTK_LABEL(w->lbl_acia_conn), "Connected");
     gtk_widget_remove_css_class(w->lbl_acia_conn, "acia-disc");
     gtk_widget_add_css_class(w->lbl_acia_conn, "acia-conn");
   } else {
-    gtk_label_set_text(GTK_LABEL(w->lbl_acia_conn), "Disconnected");
-    gtk_widget_remove_css_class(w->lbl_acia_conn, "acia-conn");
-    gtk_widget_add_css_class(w->lbl_acia_conn, "acia-disc");
+    bool listening = acia_tcp_listening(&snapshot);
+    const char *status = listening ? "Listening — awaiting connection"
+                         : snapshot.transport_error[0] ? "Connection failed"
+                         : snapshot.transport == ACIA_TRANSPORT_SERIAL ? "Disconnected"
+                         : "Not listening";
+    gtk_label_set_text(GTK_LABEL(w->lbl_acia_conn), status);
+    gtk_widget_remove_css_class(w->lbl_acia_conn, listening ? "acia-disc" : "acia-conn");
+    gtk_widget_add_css_class(w->lbl_acia_conn, listening ? "acia-conn" : "acia-disc");
   }
 }
 
@@ -2266,18 +2651,9 @@ gboolean sim_win_update(gpointer ud) {
   int n = sim_term_read(&w->sim, tbuf, sizeof(tbuf) - 1);
   if (n > 0)
     terminal_append(w, tbuf, n);
+  terminal_cursor_refresh(w);
 
-  /* Automatic STP/BRK/RTS/breakpoint halts must update the toolbar too. */
-  bool paused = w->sim.paused;
-  gtk_widget_set_sensitive(w->btn_run, paused);
-  gtk_widget_set_sensitive(w->btn_stop, !paused);
-  gtk_widget_set_sensitive(w->btn_step, paused);
-
-  /* When running at high speed, skip the expensive disassembler and VIA
-   * panel updates — they cause unnecessary lock contention and GTK work
-   * that can noticeably reduce throughput at MAX speed.
-   * We still update registers so the display isn't completely frozen.
-   * At slow speeds (< 10KHz) or when paused, always do the full update. */
+  /* Reduce VIA rendering at speed; register and disassembly snapshots stay paired. */
   /* full_update: at 2KHz and below or paused, fully refresh.
    * At higher rates refresh on VIA changes; at MAX every fifth tick. */
   bool full_update;
@@ -2288,15 +2664,18 @@ gboolean sim_win_update(gpointer ud) {
     full_update = true;
   } else if (w->sim.speed == SIM_SPEED_MAX) {
     /* MAX speed — full update only every 5th call (~2/sec) */
-    static int max_skip = 0;
-    full_update = (++max_skip >= 5);
+    full_update = (++w->via_refresh_divider >= 5);
     if (full_update)
-      max_skip = 0;
+      w->via_refresh_divider = 0;
   } else {
-    /* Higher fixed speeds — skip disasm+VIA normally, but force full update
+    /* Higher fixed speeds — skip VIA rendering normally, but force full update
      * if any VIA output has changed so the display stays current */
-    full_update = false;
+    /* One-shot counters now keep running after timeout. Counter changes
+     * alone must not force a full VIA redraw on every GUI tick. */
     pthread_mutex_lock(&w->sim.state_lock);
+    full_update = (w->sim.via_enable[0] || w->sim.via_enable[1]) &&
+                  (++w->via_refresh_divider >= 5);
+    if (full_update) w->via_refresh_divider = 0;
     for (int vi = 0; vi < 2 && !full_update; vi++) {
       if (!w->sim.via_enable[vi])
         continue;
@@ -2305,8 +2684,8 @@ gboolean sim_win_update(gpointer ud) {
       uint8_t pb = via_get_pb_out(v);
       if (pa != w->via_snap[vi].pa_out || pb != w->via_snap[vi].pb_out ||
           v->DDRA != w->via_snap[vi].ddra || v->DDRB != w->via_snap[vi].ddrb ||
-          v->T1C != w->via_snap[vi].t1c || v->T2C != w->via_snap[vi].t2c ||
-          v->IFR != w->via_snap[vi].ifr)
+          v->IFR != w->via_snap[vi].ifr ||
+          via_control_bits(v) != w->via_snap[vi].control)
         full_update = true;
     }
     pthread_mutex_unlock(&w->sim.state_lock);
@@ -2319,8 +2698,26 @@ gboolean sim_win_update(gpointer ud) {
 
   /* --- Registers --- */
   cpu_state_t cpu;
-  sim_get_cpu(&w->sim, &cpu);
-  if (cpu.unsupported && w->lbl_speed_info) {
+  char lines[DISASM_LINES][64]={{0}};
+  bool bank_enabled, active, paused_snapshot;
+  uint8_t bank_value;
+  pthread_mutex_lock(&w->sim.state_lock);
+  active=w->sim.instruction_active;
+  cpu=active?w->sim.instruction_start:w->sim.cpu;
+  paused_snapshot=w->sim.paused;
+  bank_enabled=w->sim.bank_enable; bank_value=w->sim.bank_reg;
+  if(!active) {
+    debug_preview_t preview=debugger_preview_begin(&cpu);
+    bool undoc=simprofile_undoc_enabled(&w->profile,w->cfg.disasm_undoc,w->cfg.disasm_source_6502u);
+    for(int i=0;i<DISASM_LINES;i++)
+      if(!debugger_preview_next(&preview,&cpu,&w->sim.mem,undoc,lines[i],sizeof lines[i],i==0)) break;
+  } else snprintf(lines[0],sizeof lines[0],"  Waiting for instruction to complete");
+  pthread_mutex_unlock(&w->sim.state_lock);
+  gtk_widget_set_sensitive(w->btn_run, paused_snapshot && !cpu.jammed);
+  gtk_widget_set_sensitive(w->btn_stop, !paused_snapshot);
+  gtk_widget_set_sensitive(w->btn_step, paused_snapshot && !cpu.jammed);
+  if(cpu.jammed && w->lbl_speed_info) gtk_label_set_text(GTK_LABEL(w->lbl_speed_info),"CPU jammed — Reset required");
+  else if (cpu.unsupported && w->lbl_speed_info) {
     char warning[100]; snprintf(warning,sizeof warning,"Unsupported opcode $%02X — CPU halted",cpu.unsupported_opcode);
     gtk_label_set_text(GTK_LABEL(w->lbl_speed_info),warning);
   } else update_speed_label(w,w->sim.speed);
@@ -2357,24 +2754,24 @@ gboolean sim_win_update(gpointer ud) {
 
   snprintf(buf, sizeof(buf), "P: $%02X", cpu.P);
   gtk_label_set_text(GTK_LABEL(w->lbl_p), buf);
+  if(cpu.type==CPU_65816) {
+    snprintf(buf,sizeof buf,"E:%u  DBR:$%02X  D:$%04X",cpu.emulation?1u:0u,cpu.DBR,cpu.D);
+    gtk_label_set_text(GTK_LABEL(w->lbl_native),buf);
+    gtk_widget_set_visible(w->lbl_native,TRUE);
+  } else gtk_widget_set_visible(w->lbl_native,FALSE);
   snprintf(buf, sizeof(buf), "Cycles: %llu", (unsigned long long)cpu.cycles);
   gtk_label_set_text(GTK_LABEL(w->lbl_cycles), buf);
 
   /* Bank register — only shown when banking enabled */
-  if (w->sim.bank_enable && w->lbl_bank) {
-    snprintf(buf, sizeof(buf), "Bank: $%02X", w->sim.bank_reg);
+  if (bank_enabled && w->lbl_bank) {
+    snprintf(buf, sizeof(buf), "Bank: $%02X", bank_value);
     gtk_label_set_text(GTK_LABEL(w->lbl_bank), buf);
     gtk_widget_set_visible(w->lbl_bank, TRUE);
   } else if (w->lbl_bank) {
     gtk_widget_set_visible(w->lbl_bank, FALSE);
   }
 
-  /* Flags — 65816 native uses M/X instead of B/D */
-  const char *flag_names =
-      (cpu.type == CPU_65816 && !cpu.emulation) ? "NVeMXDIZC" : "NV-BDIZC";
-  (void)flag_names; /* used below */
-  const char *fn8 =
-      (cpu.type == CPU_65816 && !cpu.emulation) ? "NV-MXDIZC" : "NV-BDIZC";
+  const char *fn8=debugger_flag_names(&cpu);
   for (int i = 0; i < 8; i++) {
     char fn[3] = {fn8[i], 0};
     gtk_label_set_text(GTK_LABEL(w->lbl_flags[i]), fn);
@@ -2388,67 +2785,23 @@ gboolean sim_win_update(gpointer ud) {
     }
   }
 
-  /* Disassembly — walk forward from PC (skip when running at speed) */
-  if (full_update) {
-    char lines[DISASM_LINES][64];
-    pthread_mutex_lock(&w->sim.state_lock);
-    uint32_t pc = cpu.PC & 0xFFFF;
-    /* Track M/X width state as we walk through instructions */
-    bool dis_m8 = (cpu.type != CPU_65816) || cpu.emulation || (cpu.P & 0x20);
-    bool dis_x8 = (cpu.type != CPU_65816) || cpu.emulation || (cpu.P & 0x10);
-    for (int i = 0; i < DISASM_LINES; i++) {
-      char dis[48];
-      int bytes = cpu_disasm_ex(cpu.type, pc, cpu.PBR, mem_debug_read, &w->sim.mem, dis,
-                             sizeof(dis), dis_m8, dis_x8,
-                             w->cfg.disasm_undoc || w->cfg.disasm_source_6502u ||
-                             w->profile.cpu_type==PROFILE_CPU_6502U, cpu.stp_on_db);
-      char *line = lines[i];
-      if (cpu.type == CPU_65816)
-        snprintf(line, sizeof(lines[i]), "%c %02X:%04X  %s", i == 0 ? '>' : ' ', cpu.PBR, pc, dis);
-      else
-        snprintf(line, sizeof(lines[i]), "%c %04X  %s", i == 0 ? '>' : ' ', pc, dis);
-
-      /* Update m8/x8 if this instruction is REP or SEP (65816 only) */
-      if (cpu.type == CPU_65816 && !cpu.emulation) {
-        uint8_t op = mem_debug_read(((uint32_t)cpu.PBR<<16) | (pc & 0xFFFF), &w->sim.mem);
-        uint8_t arg = 0;
-        if (op == 0xC2 || op == 0xE2)
-          arg = mem_debug_read(((uint32_t)cpu.PBR<<16) | ((pc + 1) & 0xFFFF), &w->sim.mem);
-        if (op == 0xC2) { /* REP */
-          if (arg & 0x20)
-            dis_m8 = false;
-          if (arg & 0x10)
-            dis_x8 = false;
-        } else if (op == 0xE2) { /* SEP */
-          if (arg & 0x20)
-            dis_m8 = true;
-          if (arg & 0x10)
-            dis_x8 = true;
-        } else if (op == 0xFB) { /* XCE — entering emulation resets widths */
-          if (cpu.P & 0x01) {    /* carry set = switching to emulation */
-            dis_m8 = true;
-            dis_x8 = true;
-          }
-        }
-      }
-      pc = (pc + bytes) & 0xFFFF;
-    }
-    pthread_mutex_unlock(&w->sim.state_lock);
-    for (int i = 0; i < DISASM_LINES; i++)
-      gtk_label_set_text(GTK_LABEL(w->disasm_labels[i]), lines[i]);
-
-  } /* end full_update disassembly */
+  /* Publish the disassembly from the same lock acquisition as the PC. */
+  for(int i=0;i<DISASM_LINES;i++)
+    if(strcmp(gtk_label_get_text(GTK_LABEL(w->disasm_labels[i])),lines[i]))
+      gtk_label_set_text(GTK_LABEL(w->disasm_labels[i]),lines[i]);
 
   /* --- VIA panels (skip when running at speed) --- */
   if (full_update) {
+    via_t via_copy[2]; bool enabled[2];
     pthread_mutex_lock(&w->sim.state_lock);
+    memcpy(via_copy,w->sim.via,sizeof via_copy);
+    memcpy(enabled,w->sim.via_enable,sizeof enabled);
+    pthread_mutex_unlock(&w->sim.state_lock);
     for (int vi = 0; vi < 2; vi++) {
-      bool via_en = (vi == 0) ? (w->profile.via1.enabled || w->cfg.via1_enable)
-                              : (w->profile.via2.enabled || w->cfg.via2_enable);
-      if (!via_en)
+      if (!enabled[vi])
         continue;
       via_ui_t *vu = &w->via_ui[vi];
-      via_t *v = &w->sim.via[vi];
+      via_t *v = &via_copy[vi];
 
       for (int p = 0; p < 2; p++) {
         uint8_t ddr = (p == 0) ? v->DDRA : v->DDRB;
@@ -2483,36 +2836,39 @@ gboolean sim_win_update(gpointer ud) {
       snprintf(buf, sizeof(buf), "T2:%04X", v->T2C);
       gtk_label_set_text(GTK_LABEL(vu->t2_lbl), buf);
       /* IFR: show set flags by name */
-      char ifr_str[32] = "IFR:";
+      char ifr_str[48] = "IFR:";
       if (v->IFR & 0x40)
         strcat(ifr_str, "T1 ");
       if (v->IFR & 0x20)
         strcat(ifr_str, "T2 ");
       if (v->IFR & 0x02)
         strcat(ifr_str, "CA1 ");
+      if (v->IFR & 0x01)
+        strcat(ifr_str, "CA2 ");
       if (v->IFR & 0x10)
         strcat(ifr_str, "CB1 ");
+      if (v->IFR & 0x08)
+        strcat(ifr_str, "CB2 ");
       if (v->IFR & 0x04)
         strcat(ifr_str, "SR ");
       if (!(v->IFR & 0x7F))
         strcat(ifr_str, "---");
       gtk_label_set_text(GTK_LABEL(vu->ifr_lbl), ifr_str);
+      via_control_refresh(vu, via_control_bits(v));
     }
 
     /* Update VIA snapshots after drawing so next tick detects new changes */
     for (int vi = 0; vi < 2; vi++) {
-      if (!w->sim.via_enable[vi])
+      if (!enabled[vi])
         continue;
-      via_t *v = &w->sim.via[vi];
+      via_t *v = &via_copy[vi];
       w->via_snap[vi].pa_out = via_get_pa_out(v);
       w->via_snap[vi].pb_out = via_get_pb_out(v);
       w->via_snap[vi].ddra = v->DDRA;
       w->via_snap[vi].ddrb = v->DDRB;
-      w->via_snap[vi].t1c = v->T1C;
-      w->via_snap[vi].t2c = v->T2C;
       w->via_snap[vi].ifr = v->IFR;
+      w->via_snap[vi].control = via_control_bits(v);
     }
-    pthread_mutex_unlock(&w->sim.state_lock);
   } /* end full_update VIA */
 
   update_acia_panel(w);
@@ -2561,6 +2917,14 @@ static gboolean on_close(GtkWindow *win, gpointer ud) {
   return FALSE; /* allow close */
 }
 
+bool sim_win_prepare_close(sim_win_t *w) {
+  return !w || w->closing || sd_ui_finish_ram(w);
+}
+static gboolean on_close_request(GtkWindow *win,gpointer ud) {
+  if(!sim_win_prepare_close(ud)) return TRUE;
+  return on_close(win,ud);
+}
+
 /* -----------------------------------------------------------------------
  * Profile editor context — shared between editor dialog and its callbacks
  */
@@ -2585,6 +2949,7 @@ typedef struct {
   GtkWidget *chk_acia, *e_acia;
   GtkWidget *chk_tx, *e_tx;
   GtkWidget *chk_rx, *e_rx;
+  GtkWidget *chk_status, *e_status;
   GtkWidget *chk_bank, *e_bank;
   GtkWidget *e_bwin, *e_bwsz, *spn_banks;
   /* LCD */
@@ -2593,6 +2958,7 @@ typedef struct {
   GtkWidget *spn_lcd_cols;
   GtkWidget *spn_lcd_rows;
   GtkWidget *chk_lcd_strict;
+  GtkWidget *dd_lcd_rom;
   GtkWidget *e_lcd_rs, *e_lcd_rw, *e_lcd_e;
   GtkWidget *e_lcd_d[8];
   GtkWidget *lcd_d03_row; /* D0-D3 row — hidden in 4-bit mode */
@@ -2600,6 +2966,7 @@ typedef struct {
   GtkWidget *chk_sd;
   GtkWidget *chk_sd_strict;
   GtkWidget *chk_sd_read_only;
+  GtkWidget *dd_sd_type;
   GtkWidget *e_sd_sck, *e_sd_mosi, *e_sd_miso, *e_sd_cs;
   GtkWidget *e_sd_image;
   /* CPU options */
@@ -2626,6 +2993,7 @@ static void ed_read_fields(EdCtx *ctx) {
   snprintf(p->description, sizeof(p->description), "%s", ds);
   p->is_global = gtk_check_button_get_active(GTK_CHECK_BUTTON(ctx->chk_global));
   p->cpu_type = (int)gtk_drop_down_get_selected(GTK_DROP_DOWN(ctx->dd_cpu));
+  p->allow_undoc=p->cpu_type==PROFILE_CPU_6502?0:p->cpu_type==PROFILE_CPU_6502U?1:-1;
   for (int i = 0; i < PROFILE_ROM_MAX; i++) {
     p->rom[i].enabled =
         gtk_check_button_get_active(GTK_CHECK_BUTTON(ctx->rom_enable[i]));
@@ -2674,6 +3042,7 @@ static void ed_read_fields(EdCtx *ctx) {
   RD_IO(acia, ctx->chk_acia, ctx->e_acia)
   RD_IO(simio_tx, ctx->chk_tx, ctx->e_tx)
   RD_IO(simio_rx, ctx->chk_rx, ctx->e_rx)
+  RD_IO(simio_status, ctx->chk_status, ctx->e_status)
   RD_IO(bank_reg, ctx->chk_bank, ctx->e_bank)
 #undef RD_IO
   p->bank_window = (uint16_t)strtoul(
@@ -2695,6 +3064,7 @@ static void ed_read_fields(EdCtx *ctx) {
       (int)gtk_spin_button_get_value(GTK_SPIN_BUTTON(ctx->spn_lcd_rows));
   p->lcd.strict =
       gtk_check_button_get_active(GTK_CHECK_BUTTON(ctx->chk_lcd_strict));
+  p->lcd.rom = gtk_drop_down_get_selected(GTK_DROP_DOWN(ctx->dd_lcd_rom)) == 1 ? LCD_ROM_A02 : LCD_ROM_A00;
   {
     const char *rs = gtk_entry_buffer_get_text(
         gtk_entry_get_buffer(GTK_ENTRY(ctx->e_lcd_rs)));
@@ -2724,6 +3094,10 @@ static void ed_read_fields(EdCtx *ctx) {
   /* SD card */
   if (ctx->chk_sd)
     p->sd.enabled = gtk_check_button_get_active(GTK_CHECK_BUTTON(ctx->chk_sd));
+  if (ctx->dd_sd_type) {
+    guint mode = gtk_drop_down_get_selected(GTK_DROP_DOWN(ctx->dd_sd_type));
+    if (mode <= SD_CARD_SDXC) p->sd.card_mode = (sd_card_mode_t)mode;
+  }
   if (ctx->chk_sd_read_only)
     p->sd.read_only =
         gtk_check_button_get_active(GTK_CHECK_BUTTON(ctx->chk_sd_read_only));
@@ -2750,11 +3124,249 @@ static void ed_read_fields(EdCtx *ctx) {
     p->sd.image_specified = true;
     const char *img = gtk_entry_buffer_get_text(
         gtk_entry_get_buffer(GTK_ENTRY(ctx->e_sd_image)));
-    if (img && img[0] && strcmp(img, "(none)") != 0)
+    if (img && img[0] && strcmp(img, "(none)") != 0) {
+      p->sd.ram_bytes=0;
       snprintf(p->sd.image_path, sizeof(p->sd.image_path), "%s", img);
+    }
     else
       p->sd.image_path[0] = '\0';
   }
+  if(!p->sd.enabled) p->sd.ram_bytes=0;
+}
+
+/* Clipboard actions deliberately operate on the editor's working copy. A
+ * confirmed import replaces the draft, not a live simulator or disk file. */
+static void profile_clipboard_message(GtkWindow *parent, const char *text) {
+  GtkAlertDialog *ad = gtk_alert_dialog_new("%s", text);
+  gtk_alert_dialog_show(ad, parent);
+  g_object_unref(ad);
+}
+
+static GtkWindow *profile_editor_from_button(GtkWidget *button) {
+  GtkRoot *root = gtk_widget_get_root(button);
+  if (!root || !GTK_IS_WINDOW(root) ||
+      !gtk_widget_get_visible(GTK_WIDGET(root)) ||
+      !g_object_get_data(G_OBJECT(root), "edctx"))
+    return NULL;
+  return GTK_WINDOW(root);
+}
+
+static void profile_export_confirmed(GObject *source, GAsyncResult *res, gpointer ud) {
+  GtkWidget *button = GTK_WIDGET(ud);
+  int choice = gtk_alert_dialog_choose_finish(GTK_ALERT_DIALOG(source), res, NULL);
+  GtkWindow *editor = profile_editor_from_button(button);
+  if (choice == 1 && editor) {
+    EdCtx *ctx = g_object_get_data(G_OBJECT(editor), "edctx");
+    simprofile_t profile = *ctx->prof;
+    EdCtx snapshot = *ctx;
+    snapshot.prof = &profile;
+    ed_read_fields(&snapshot);
+    char *text = simprofile_export_comments(&profile);
+    if (!text) {
+      profile_clipboard_message(editor, "Could not export profile. Check for line breaks in text fields.");
+    } else {
+      gdk_clipboard_set_text(gtk_widget_get_clipboard(button), text);
+      free(text);
+      profile_clipboard_message(editor,
+          "Profile copied to the clipboard. Paste the comment block into your main assembly source.");
+    }
+  }
+  g_object_unref(button);
+}
+
+static void on_profile_export(GtkButton *btn, gpointer ud) {
+  (void)ud;
+  GtkWindow *editor = profile_editor_from_button(GTK_WIDGET(btn));
+  if (!editor) return;
+  GtkAlertDialog *ad = gtk_alert_dialog_new(
+      "Export this profile as assembly comments?\n\n"
+      "This replaces the clipboard contents with all current profile settings, "
+      "including unsaved changes and local image/device paths. No file is exported. "
+      "Check those paths before sharing the block.");
+  const char *buttons[] = {"Cancel", "Copy to Clipboard", NULL};
+  gtk_alert_dialog_set_buttons(ad, buttons);
+  gtk_alert_dialog_set_cancel_button(ad, 0);
+  gtk_alert_dialog_set_default_button(ad, 0);
+  gtk_alert_dialog_choose(ad, editor, NULL, profile_export_confirmed, g_object_ref(btn));
+  g_object_unref(ad);
+}
+
+typedef struct {
+  simprofile_t candidate;
+  GtkWidget *button; /* retained; check its root before using editor context */
+} ProfileImportDraft;
+
+static void profile_import_draft_free(gpointer ud) {
+  ProfileImportDraft *draft = ud;
+  g_object_unref(draft->button);
+  g_free(draft);
+}
+
+static void profile_import_confirmed(GObject *source, GAsyncResult *res, gpointer ud) {
+  ProfileImportDraft *draft = ud;
+  int choice = gtk_alert_dialog_choose_finish(GTK_ALERT_DIALOG(source), res, NULL);
+  GtkWindow *editor = profile_editor_from_button(draft->button);
+  if (choice == 1 && editor) {
+    EdCtx *ctx = g_object_get_data(G_OBJECT(editor), "edctx");
+    /* Rebuild the editor from the accepted candidate so visible and hidden
+     * settings agree. The existing filepath is retained for Save/Apply. */
+    show_profile_editor(ctx->win, &draft->candidate, ctx->is_new);
+    gtk_window_destroy(editor);
+  }
+  profile_import_draft_free(draft);
+}
+
+static void profile_confirm_import(GtkWindow *editor,
+                                   const ProfileImportDraft *draft) {
+  ProfileImportDraft *copy = g_new(ProfileImportDraft, 1);
+  *copy = *draft;
+  g_object_ref(copy->button);
+  GtkAlertDialog *ad = gtk_alert_dialog_new(
+      "Overwrite the current profile?\n\n"
+      "Imported settings will replace the current profile editor values, including "
+      "any unsaved edits. Missing or rejected settings remain unchanged. "
+      "The existing profile file is not changed until you choose Save or Apply. "
+      "Review memory mappings, image paths and write permissions before applying.");
+  const char *buttons[] = {"Cancel", "OK", NULL};
+  gtk_alert_dialog_set_buttons(ad, buttons);
+  gtk_alert_dialog_set_cancel_button(ad, 0);
+  gtk_alert_dialog_set_default_button(ad, 0);
+  gtk_alert_dialog_choose(ad, editor, NULL, profile_import_confirmed, copy);
+  g_object_unref(ad);
+}
+
+typedef struct { GString *text; unsigned total; } ProfileImportErrors;
+
+static void profile_import_error(void *ud, unsigned line, const char *source,
+                                 const char *message) {
+  ProfileImportErrors *errors = ud;
+  errors->total++;
+  /* Bound error text from very large or adversarial clipboard contents. */
+  if (errors->total > 200) return;
+  if (line)
+    g_string_append_printf(errors->text, "Line %u: %s\n", line, message);
+  else
+    g_string_append_printf(errors->text, "%s\n", message);
+  if (source && *source)
+    g_string_append_printf(errors->text, "    %s\n", source);
+}
+
+static void profile_import_review_response(GtkDialog *dialog, int response, gpointer ud) {
+  ProfileImportDraft *draft = ud;
+  GtkWindow *editor = profile_editor_from_button(draft->button);
+  if (response == GTK_RESPONSE_ACCEPT && editor)
+    profile_confirm_import(editor, draft);
+  gtk_window_destroy(GTK_WINDOW(dialog));
+}
+
+static void profile_import_review(GtkWindow *editor, ProfileImportDraft *draft,
+                                  ProfileImportErrors *errors, bool partial) {
+  GtkWidget *dialog = gtk_dialog_new_with_buttons(
+      "Profile Import – Errors Found", editor,
+      GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT,
+      "Cancel", GTK_RESPONSE_CANCEL, NULL);
+  if (partial)
+    gtk_dialog_add_button(GTK_DIALOG(dialog), "Import All Except Errors", GTK_RESPONSE_ACCEPT);
+  gtk_dialog_set_default_response(GTK_DIALOG(dialog), GTK_RESPONSE_CANCEL);
+  gtk_window_set_default_size(GTK_WINDOW(dialog), 650, 420);
+  GtkWidget *area = gtk_dialog_get_content_area(GTK_DIALOG(dialog));
+  gtk_box_set_spacing(GTK_BOX(area), 8);
+  gtk_widget_set_margin_start(area, 12);
+  gtk_widget_set_margin_end(area, 12);
+  gtk_widget_set_margin_top(area, 12);
+  gtk_widget_set_margin_bottom(area, 12);
+  char *title = g_strdup_printf("%u validation error%s. %s", errors->total,
+      errors->total==1?"":"s", partial ?
+      "Import valid settings only, or cancel." : "This clipboard block cannot be imported.");
+  GtkWidget *label = gtk_label_new(title);
+  g_free(title);
+  gtk_label_set_wrap(GTK_LABEL(label), TRUE);
+  gtk_label_set_xalign(GTK_LABEL(label), 0);
+  gtk_box_append(GTK_BOX(area), label);
+  GtkWidget *scroll = gtk_scrolled_window_new();
+  gtk_widget_set_vexpand(scroll, TRUE);
+  GtkWidget *view = gtk_text_view_new();
+  gtk_text_view_set_editable(GTK_TEXT_VIEW(view), FALSE);
+  gtk_text_view_set_monospace(GTK_TEXT_VIEW(view), TRUE);
+  gtk_text_view_set_wrap_mode(GTK_TEXT_VIEW(view), GTK_WRAP_WORD_CHAR);
+  if (errors->total > 200)
+    g_string_append_printf(errors->text, "\n%u additional errors not shown.\n", errors->total-200);
+  gtk_text_buffer_set_text(gtk_text_view_get_buffer(GTK_TEXT_VIEW(view)),
+                           errors->text->str, -1);
+  gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), view);
+  gtk_box_append(GTK_BOX(area), scroll);
+  g_object_set_data_full(G_OBJECT(dialog), "profile-import-draft", draft,
+                        profile_import_draft_free);
+  g_signal_connect(dialog, "response", G_CALLBACK(profile_import_review_response), draft);
+  gtk_window_present(GTK_WINDOW(dialog));
+}
+
+static void profile_clipboard_read_done(GObject *source, GAsyncResult *res, gpointer ud) {
+  GtkWidget *button = GTK_WIDGET(ud);
+  GError *error = NULL;
+  char *text = gdk_clipboard_read_text_finish(GDK_CLIPBOARD(source), res, &error);
+  GtkWindow *editor = profile_editor_from_button(button);
+  if (!editor) goto done;
+  gtk_widget_set_sensitive(button, TRUE);
+  if (!text || !*text) {
+    profile_clipboard_message(editor, "The clipboard does not contain readable profile text.");
+    goto done;
+  }
+  EdCtx *ctx = g_object_get_data(G_OBJECT(editor), "edctx");
+  simprofile_t base = *ctx->prof;
+  EdCtx snapshot = *ctx;
+  snapshot.prof = &base;
+  ed_read_fields(&snapshot);
+  ProfileImportDraft *draft = g_new0(ProfileImportDraft, 1);
+  draft->button = g_object_ref(button);
+  ProfileImportErrors errors = {g_string_new(NULL), 0};
+  /* A relative image path is resolved against the current profile directory,
+   * or the project directory for a new profile. No files are opened here. */
+  char *path = NULL;
+  if (ctx->prof->filepath[0] && !strstr(ctx->prof->filepath, "_embedded.simprofile"))
+    path = g_canonicalize_filename(ctx->prof->filepath, NULL);
+  else {
+    const char *dir = base.is_global ? simprofile_global_dir() :
+        (ctx->win->project_dir[0] ? ctx->win->project_dir : simprofile_global_dir());
+    if (!dir || !*dir) {
+      profile_clipboard_message(editor, "Profile directory is unavailable or its path is too long. Choose a valid profile location first.");
+      profile_import_draft_free(draft);
+      g_string_free(errors.text, TRUE);
+      goto done;
+    }
+    char *joined = g_build_filename(dir, "clipboard.simprofile", NULL);
+    path = g_canonicalize_filename(joined, NULL);
+    g_free(joined);
+  }
+  simprofile_import_status_t status = simprofile_import_comments(
+      &base, &draft->candidate, text, path, profile_import_error, &errors);
+  g_free(path);
+  if (status == PROFILE_IMPORT_OK) {
+    profile_confirm_import(editor, draft);
+    profile_import_draft_free(draft);
+  } else {
+    /* Review owns the draft; fatal errors only offer Cancel. */
+    profile_import_review(editor, draft, &errors, status == PROFILE_IMPORT_PARTIAL);
+  }
+  g_string_free(errors.text, TRUE);
+done:
+  g_clear_error(&error);
+  g_free(text);
+  g_object_unref(button);
+}
+
+static void on_profile_import(GtkButton *btn, gpointer ud) {
+  (void)ud;
+  if (!profile_editor_from_button(GTK_WIDGET(btn))) return;
+  gtk_widget_set_sensitive(GTK_WIDGET(btn), FALSE);
+  gdk_clipboard_read_text_async(gtk_widget_get_clipboard(GTK_WIDGET(btn)), NULL,
+                               profile_clipboard_read_done, g_object_ref(btn));
+}
+
+static void profile_ed_ctx_free(gpointer ud) {
+  EdCtx *ctx = ud;
+  free(ctx->prof);
+  free(ctx);
 }
 
 static void on_profile_ed_save(GtkButton *b, gpointer ud) {
@@ -2790,6 +3402,11 @@ static bool profile_ed_save_and_apply(GtkWidget *dlg, void *ud) {
   simprofile_t *p = ctx->prof;
   sim_win_t *w = ctx->win;
 
+  if(!simprofile_console_status_valid(p)) {
+    GtkAlertDialog *error=gtk_alert_dialog_new("Console status address overlaps an enabled device or ROM. Choose a free address.");
+    gtk_alert_dialog_show(error,GTK_WINDOW(dlg));g_object_unref(error);return false;
+  }
+
   /* Determine save directory */
   const char *dir;
   if (p->is_global)
@@ -2799,28 +3416,14 @@ static bool profile_ed_save_and_apply(GtkWidget *dlg, void *ud) {
   else
     dir = simprofile_global_dir();
 
-  /* Ensure directories exist */
-  {
-    const char *home = getenv("HOME");
-    if (home) {
-      char caed[512];
-      snprintf(caed, sizeof(caed), "%s/.6502caed", home);
-      struct stat _st;
-      if (stat(caed, &_st) != 0)
-        SIM_MKDIR(caed);
-    }
-    struct stat _st2;
-    if (stat(dir, &_st2) != 0)
-      SIM_MKDIR(dir);
-  }
-
   /* Determine save path:
    * - Existing profile (filepath set): save back to the same file so
    *   edits persist across sessions and don't create duplicates.
    * - New profile (no filepath): derive filename from profile name. */
-  char path[768];
+  char path[PROFILE_PATH_CAP];
+  int path_len;
   if (p->filepath[0] && !strstr(p->filepath, "_embedded.simprofile")) {
-    snprintf(path, sizeof(path), "%s", p->filepath);
+    path_len = snprintf(path, sizeof(path), "%s", p->filepath);
   } else {
     char fname[128];
     int fi = 0;
@@ -2834,12 +3437,21 @@ static bool profile_ed_save_and_apply(GtkWidget *dlg, void *ud) {
     fname[fi] = 0;
     if (!fi)
       snprintf(fname, sizeof(fname), "profile");
-    snprintf(path, sizeof(path), "%s/%s.simprofile", dir, fname);
+    path_len = (dir && *dir) ? snprintf(path, sizeof(path), "%s/%s.simprofile", dir, fname) : -1;
   }
 
+  if (path_len < 0 || (size_t)path_len >= sizeof(path)) {
+    GtkAlertDialog *err = gtk_alert_dialog_new("Profile directory is unavailable or the file path exceeds 511 bytes. Choose a shorter path.");
+    gtk_alert_dialog_show(err, GTK_WINDOW(dlg));
+    g_object_unref(err);
+    return false;
+  }
+  errno = 0;
   if (!simprofile_save_as(p, path)) {
     GtkAlertDialog *err =
-        gtk_alert_dialog_new("Failed to save profile to:\n%s", path);
+        errno == ENAMETOOLONG || errno == ERANGE ?
+            gtk_alert_dialog_new("Profile path exceeds 511 bytes. Choose a shorter path.") :
+            gtk_alert_dialog_new("Failed to save profile to:\n%s", path);
     gtk_alert_dialog_show(err, GTK_WINDOW(dlg));
     g_object_unref(err);
     return false;
@@ -2879,9 +3491,10 @@ static void on_profile_ed_default(GtkButton *b, gpointer ud) {
   GtkWidget *dlg = GTK_WIDGET(ud);
   EdCtx *ctx = (EdCtx *)g_object_get_data(G_OBJECT(dlg), "edctx");
   ed_read_fields(ctx);
-  simprofile_set_default(
+  bool ok = simprofile_set_default(
       ctx->prof, ctx->win->project_dir[0] ? ctx->win->project_dir : NULL);
-  GtkAlertDialog *inf = gtk_alert_dialog_new("Profile set as default.");
+  GtkAlertDialog *inf = gtk_alert_dialog_new("%s", ok ? "Profile set as default." :
+      "Failed to set default profile. Check the profile directory, path length and write permissions.");
   gtk_alert_dialog_show(inf, GTK_WINDOW(dlg));
   g_object_unref(inf);
 }
@@ -3150,7 +3763,30 @@ typedef struct {
   GtkWidget *dialog;
   GtkWidget *path_entry;
   GtkWidget *dd_size;
+  GtkWidget *dd_format;
+  GtkWidget *label_entry;
+  GtkWidget *format_hint;
+  GtkWidget *create_button;
 } SdCreateCtx;
+
+static void sd_profile_format_changed(GObject *object, GParamSpec *pspec, gpointer ud) {
+  (void)object; (void)pspec;
+  SdCreateCtx *ctx = ud;
+  guint sel = gtk_drop_down_get_selected(GTK_DROP_DOWN(ctx->dd_size));
+  guint fmt = gtk_drop_down_get_selected(GTK_DROP_DOWN(ctx->dd_format));
+  uint64_t bytes = sel < SD_SIZE_COUNT ? sd_size_bytes((sd_size_id_t)sel) : 0;
+  bool large_raw = fmt == SD_IMAGE_RAW && bytes > SD_SDHC_MAX_BYTES;
+  bool valid = fmt <= SD_IMAGE_EXFAT && sd_card_size_supported(bytes, SD_CARD_AUTO) &&
+      sd_image_format_supported(bytes,(sd_image_format_t)fmt) && !large_raw;
+  const char *hint = large_raw ? "Raw creation above 32 GiB is disabled." :
+      !valid ? "Select another size or format." :
+      fmt == SD_IMAGE_EXFAT ? "Sparse MBR-partitioned exFAT; guest needs an exFAT driver." :
+      fmt == SD_IMAGE_RAW ? "Raw image, no filesystem; large images can take time." :
+      "Formatted volume without a partition table.";
+  gtk_label_set_text(GTK_LABEL(ctx->format_hint),hint);
+  gtk_widget_set_sensitive(ctx->label_entry,fmt != SD_IMAGE_RAW);
+  gtk_widget_set_sensitive(ctx->create_button,valid);
+}
 
 static void sd_create_ok_cb(GtkButton *b, gpointer ud) {
   (void)b;
@@ -3162,9 +3798,16 @@ static void sd_create_ok_cb(GtkButton *b, gpointer ud) {
     sel = SD_SIZE_32MB;
   if (!path || !path[0])
     return;
-  if (!sd_create(path, sd_size_bytes((sd_size_id_t)sel))) {
+  guint fmt = gtk_drop_down_get_selected(GTK_DROP_DOWN(ctx->dd_format));
+  uint64_t bytes = sd_size_bytes((sd_size_id_t)sel);
+  const char *label = gtk_entry_buffer_get_text(
+      gtk_entry_get_buffer(GTK_ENTRY(ctx->label_entry)));
+  if (fmt > SD_IMAGE_EXFAT || !sd_card_size_supported(bytes, SD_CARD_AUTO) ||
+      (fmt == SD_IMAGE_RAW && bytes > SD_SDHC_MAX_BYTES) ||
+      !sd_create_formatted(path,bytes,(sd_image_format_t)fmt,
+                           fmt == SD_IMAGE_RAW ? "NO NAME" : label)) {
     GtkAlertDialog *ad = gtk_alert_dialog_new(
-        "Failed to create image file:\n%s\n\nCheck path and disk space.", path);
+        "Failed to create image file:\n%s\n\nUse a new filename, compatible size and format, and a valid ASCII volume label. Check disk space and permissions.", path);
     gtk_alert_dialog_show(ad, GTK_WINDOW(ctx->dialog));
     g_object_unref(ad);
     return;
@@ -3219,16 +3862,29 @@ static void on_sd_create_clicked(GtkButton *btn, gpointer ud) {
   ctx->dd_size = dd;
   gtk_box_append(GTK_BOX(vbox), dd);
 
-  GtkWidget *warn_lbl =
-      gtk_label_new("⚠ Large images (≥1GB) may take time to create.");
-  gtk_widget_add_css_class(warn_lbl, "dim-label");
-  gtk_box_append(GTK_BOX(vbox), warn_lbl);
+  gtk_box_append(GTK_BOX(vbox),gtk_label_new("Format:"));
+  const char *formats[]={"Raw image","FAT12","FAT16","FAT32","exFAT (partitioned)",NULL};
+  ctx->dd_format=gtk_drop_down_new_from_strings(formats);
+  gtk_drop_down_set_selected(GTK_DROP_DOWN(ctx->dd_format),SD_IMAGE_RAW);
+  gtk_box_append(GTK_BOX(vbox),ctx->dd_format);
+  gtk_box_append(GTK_BOX(vbox),gtk_label_new("Volume label (up to 11 ASCII characters):"));
+  ctx->label_entry=gtk_entry_new();
+  gtk_entry_set_max_length(GTK_ENTRY(ctx->label_entry),11);
+  gtk_entry_buffer_set_text(gtk_entry_get_buffer(GTK_ENTRY(ctx->label_entry)),"6502CAED",-1);
+  gtk_box_append(GTK_BOX(vbox),ctx->label_entry);
+  ctx->format_hint=gtk_label_new("");
+  gtk_label_set_wrap(GTK_LABEL(ctx->format_hint),TRUE);
+  gtk_box_append(GTK_BOX(vbox),ctx->format_hint);
 
   GtkWidget *hbox = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
   gtk_widget_set_halign(hbox, GTK_ALIGN_END);
   GtkWidget *btn_cancel = gtk_button_new_with_label("Cancel");
   GtkWidget *btn_ok = gtk_button_new_with_label("Create");
   gtk_widget_add_css_class(btn_ok, "suggested-action");
+  ctx->create_button=btn_ok;
+  g_signal_connect(ctx->dd_size,"notify::selected",G_CALLBACK(sd_profile_format_changed),ctx);
+  g_signal_connect(ctx->dd_format,"notify::selected",G_CALLBACK(sd_profile_format_changed),ctx);
+  sd_profile_format_changed(NULL,NULL,ctx);
   g_signal_connect_swapped(btn_cancel, "clicked", G_CALLBACK(gtk_window_close),
                            dlg);
   g_signal_connect(btn_ok, "clicked", G_CALLBACK(sd_create_ok_cb), ctx);
@@ -3551,11 +4207,13 @@ static void show_profile_editor(sim_win_t *w, simprofile_t *prof, bool is_new) {
   GtkWidget *chk_acia, *e_acia;
   GtkWidget *chk_tx, *e_tx;
   GtkWidget *chk_rx, *e_rx;
+  GtkWidget *chk_status, *e_status;
   IO_ROW("VIA1", chk_via1, e_via1, via1);
   IO_ROW("VIA2", chk_via2, e_via2, via2);
   IO_ROW("ACIA", chk_acia, e_acia, acia);
   IO_ROW("Console TX", chk_tx, e_tx, simio_tx);
   IO_ROW("Console RX", chk_rx, e_rx, simio_rx);
+  IO_ROW("Console status (optional)", chk_status, e_status, simio_status);
 
   /* Banking */
   HEAD("Banking (6502/65C02 only)");
@@ -3578,7 +4236,7 @@ static void show_profile_editor(sim_win_t *w, simprofile_t *prof, bool is_new) {
   ROW2("Num Banks:", spn_banks);
 
   /* LCD Display — widget variables at function scope so ctx can see them */
-  GtkWidget *chk_lcd = NULL, *dd_lcd_bus = NULL;
+  GtkWidget *chk_lcd = NULL, *dd_lcd_bus = NULL, *dd_lcd_rom = NULL;
   GtkWidget *spn_lcd_cols = NULL, *spn_lcd_rows = NULL, *chk_lcd_strict = NULL;
   GtkWidget *e_lcd_rs = NULL, *e_lcd_rw = NULL, *e_lcd_e = NULL;
   GtkWidget *e_lcd_d[8] = {NULL};
@@ -3617,7 +4275,7 @@ static void show_profile_editor(sim_win_t *w, simprofile_t *prof, bool is_new) {
     gtk_grid_attach(GTK_GRID(grid), lcd_top, 0, row++, 4, 1);
 
     /* Geometry row */
-    spn_lcd_cols = gtk_spin_button_new_with_range(8, 40, 1);
+    spn_lcd_cols = gtk_spin_button_new_with_range(1, 40, 1);
     gtk_spin_button_set_value(GTK_SPIN_BUTTON(spn_lcd_cols), p->lcd.cols);
     spn_lcd_rows = gtk_spin_button_new_with_range(1, 4, 1);
     gtk_spin_button_set_value(GTK_SPIN_BUTTON(spn_lcd_rows), p->lcd.rows);
@@ -3631,6 +4289,11 @@ static void show_profile_editor(sim_win_t *w, simprofile_t *prof, bool is_new) {
     gtk_box_append(GTK_BOX(lcd_geom), spn_lcd_rows);
     gtk_box_append(GTK_BOX(lcd_geom), chk_lcd_strict);
     gtk_grid_attach(GTK_GRID(grid), lcd_geom, 0, row++, 4, 1);
+    dd_lcd_rom = gtk_drop_down_new_from_strings(
+        (const char *[]){"A00 (Japanese, approximate)", "A02 (European, approximate)", NULL});
+    gtk_drop_down_set_selected(GTK_DROP_DOWN(dd_lcd_rom), p->lcd.rom == LCD_ROM_A02 ? 1 : 0);
+    ROW2("Character ROM:", dd_lcd_rom);
+
 
     /* Control pins row: RS, RW, E — each with a pick button */
     PIN_ENTRY(rs);
@@ -3716,6 +4379,16 @@ static void show_profile_editor(sim_win_t *w, simprofile_t *prof, bool is_new) {
     gtk_box_append(GTK_BOX(sd_en_row), chk_sd_read_only);
     g_object_set_data(G_OBJECT(dlg), "sd_read_only", chk_sd_read_only);
     gtk_grid_attach(GTK_GRID(grid), sd_en_row, 0, row++, 4, 1);
+
+    GtkWidget *type_lbl = gtk_label_new("Card type:");
+    gtk_widget_set_halign(type_lbl, GTK_ALIGN_END);
+    gtk_grid_attach(GTK_GRID(grid), type_lbl, 0, row, 1, 1);
+    const char *types[] = {"Auto (by image size)", "SDSC", "SDHC (block addressed)", "SDXC", NULL};
+    GtkWidget *dd_sd_type = gtk_drop_down_new_from_strings(types);
+    gtk_drop_down_set_selected(GTK_DROP_DOWN(dd_sd_type),
+        p->sd.card_mode <= SD_CARD_SDXC ? (guint)p->sd.card_mode : SD_CARD_AUTO);
+    gtk_grid_attach(GTK_GRID(grid), dd_sd_type, 1, row++, 3, 1);
+    g_object_set_data(G_OBJECT(dlg), "sd_type", dd_sd_type);
 
     /* Pin rows with picker buttons — reuse make_pin_row like LCD */
     const char *sd_pnames[] = {"SCK:", "MOSI:", "MISO:", "CS:"};
@@ -3813,6 +4486,20 @@ static void show_profile_editor(sim_win_t *w, simprofile_t *prof, bool is_new) {
 #undef LABEL
 #undef IO_ROW
 
+  /* Clipboard actions have their own row to keep the dialog compact. */
+  GtkWidget *clipboard_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+  gtk_widget_set_margin_start(clipboard_row, 12);
+  gtk_widget_set_margin_end(clipboard_row, 12);
+  gtk_widget_set_margin_top(clipboard_row, 8);
+  GtkWidget *btn_import = gtk_button_new_with_label("Import from Clipboard…");
+  GtkWidget *btn_export = gtk_button_new_with_label("Export to Clipboard…");
+  gtk_widget_set_tooltip_text(btn_import, "Validate and import an assembly-comment profile");
+  gtk_widget_set_tooltip_text(btn_export, "Copy the current profile as assembly comments");
+  gtk_box_append(GTK_BOX(root), gtk_separator_new(GTK_ORIENTATION_HORIZONTAL));
+  gtk_box_append(GTK_BOX(root), clipboard_row);
+  gtk_box_append(GTK_BOX(clipboard_row), btn_import);
+  gtk_box_append(GTK_BOX(clipboard_row), btn_export);
+
   /* Button row */
   GtkWidget *btn_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
   gtk_widget_set_margin_start(btn_row, 12);
@@ -3867,6 +4554,8 @@ static void show_profile_editor(sim_win_t *w, simprofile_t *prof, bool is_new) {
   ctx->e_tx = e_tx;
   ctx->chk_rx = chk_rx;
   ctx->e_rx = e_rx;
+  ctx->chk_status=chk_status;
+  ctx->e_status=e_status;
   ctx->chk_bank = chk_bank;
   ctx->e_bank = e_bank;
   ctx->e_bwin = e_bwin;
@@ -3879,6 +4568,7 @@ static void show_profile_editor(sim_win_t *w, simprofile_t *prof, bool is_new) {
   ctx->spn_lcd_cols = spn_lcd_cols;
   ctx->spn_lcd_rows = spn_lcd_rows;
   ctx->chk_lcd_strict = chk_lcd_strict;
+  ctx->dd_lcd_rom = dd_lcd_rom;
   ctx->e_lcd_rs = e_lcd_rs;
   ctx->e_lcd_rw = e_lcd_rw;
   ctx->e_lcd_e = e_lcd_e;
@@ -3889,6 +4579,7 @@ static void show_profile_editor(sim_win_t *w, simprofile_t *prof, bool is_new) {
   ctx->chk_sd = NULL; /* set below in SD section */
   ctx->chk_sd_read_only =
       (GtkWidget *)g_object_get_data(G_OBJECT(dlg), "sd_read_only");
+  ctx->dd_sd_type = (GtkWidget *)g_object_get_data(G_OBJECT(dlg), "sd_type");
   ctx->chk_sd_strict = NULL;
   ctx->e_sd_sck = NULL;
   ctx->e_sd_mosi = NULL;
@@ -3905,7 +4596,9 @@ static void show_profile_editor(sim_win_t *w, simprofile_t *prof, bool is_new) {
   ctx->e_sd_miso = (GtkWidget *)g_object_get_data(G_OBJECT(dlg), "sd_miso");
   ctx->e_sd_cs = (GtkWidget *)g_object_get_data(G_OBJECT(dlg), "sd_cs");
   ctx->e_sd_image = (GtkWidget *)g_object_get_data(G_OBJECT(dlg), "sd_img");
-  g_object_set_data_full(G_OBJECT(dlg), "edctx", ctx, g_free);
+  g_object_set_data_full(G_OBJECT(dlg), "edctx", ctx, profile_ed_ctx_free);
+  g_signal_connect(btn_import, "clicked", G_CALLBACK(on_profile_import), NULL);
+  g_signal_connect(btn_export, "clicked", G_CALLBACK(on_profile_export), NULL);
 
   /* Helper to read all fields into profile */
   void (*read_fields)(EdCtx *ctx) = NULL; /* defined via lambda below */
@@ -3933,10 +4626,32 @@ static void show_profile_editor(sim_win_t *w, simprofile_t *prof, bool is_new) {
 /* ---------------------------------------------------------------------------
  * sim_win_create
  * ------------------------------------------------------------------------- */
-sim_win_t *sim_win_create(GtkWindow *parent, const simcfg_t *cfg,
-                          gboolean dark_mode) {
+sim_win_t *sim_win_create(GtkWindow *parent,const simcfg_t *cfg,
+                          gboolean dark_mode,const asm_image_t *image) {
   install_css();
 
+  /* Source settings take precedence at launch. Use a local configuration
+   * so the editor's saved preferences are not mutated. */
+  simcfg_t launch_cfg = *cfg;
+  simprofile_t source_profile;
+  bool have_source_profile = cfg->override_profile[0] &&
+      simprofile_load(&source_profile, cfg->override_profile);
+  if(cfg->override_profile[0] && !have_source_profile) {
+    GtkAlertDialog *ad=gtk_alert_dialog_new("Could not load the validated source profile; emulation was cancelled.");
+    gtk_alert_dialog_show(ad,parent);g_object_unref(ad);return NULL;
+  }
+  bool confirm_profile_sd_write = false;
+  if (have_source_profile) {
+    launch_cfg.cpu_type =
+        source_profile.cpu_type == PROFILE_CPU_65816 ? CPU_65816 :
+        source_profile.cpu_type == PROFILE_CPU_65C02 ? CPU_65C02 : CPU_6502;
+  }
+  if(launch_cfg.cpu_type!=cfg->cpu_type || !image) {
+    GtkAlertDialog *ad=gtk_alert_dialog_new("The source profile CPU does not match the assembled image.");
+    gtk_alert_dialog_show(ad,parent);g_object_unref(ad);return NULL;
+  }
+  cfg = &launch_cfg;
+  char load_error[512]={0};
   sim_win_t *w = g_new0(sim_win_t, 1);
   w->cfg = *cfg;
 
@@ -3949,9 +4664,8 @@ sim_win_t *sim_win_create(GtkWindow *parent, const simcfg_t *cfg,
   if (cfg->cpu_type == CPU_65816 && backing_size == 65536)
     backing_size = MEM_MAX_SIZE;
   if (!sim_init(&w->sim, cfg->cpu_type, backing_size)) {
-    g_warning("Simulator: unable to allocate memory");
-    g_free(w);
-    return NULL;
+    GtkAlertDialog *ad=gtk_alert_dialog_new("Simulator: invalid configured memory size or unable to allocate RAM.");
+    gtk_alert_dialog_show(ad,parent);g_object_unref(ad);g_free(w);return NULL;
   }
   /* Wire LCD tick callback */
   w->sim.tick_cb = lcd_tick_cb;
@@ -3968,6 +4682,8 @@ sim_win_t *sim_win_create(GtkWindow *parent, const simcfg_t *cfg,
   /* VIAs — init only; IO registration done by sim_apply_profile */
   via_init(&w->sim.via[0], via_irq_cb, w);
   via_init(&w->sim.via[1], via_irq_cb, w);
+  via_set_pb7_callback(&w->sim.via[0], via1_timer_pb7, w);
+  via_set_pb7_callback(&w->sim.via[1], via2_timer_pb7, w);
 
   /* Load default profile and apply IO map */
   {
@@ -3976,25 +4692,21 @@ sim_win_t *sim_win_create(GtkWindow *parent, const simcfg_t *cfg,
         simprofile_find_default(w->project_dir[0] ? w->project_dir : NULL);
 
     /* Override with embedded profile from source file if provided */
-    if (cfg->override_profile[0]) {
-      simprofile_t *ovr = calloc(1, sizeof(*ovr));
-      if (simprofile_load(ovr, cfg->override_profile)) {
+    if (have_source_profile) {
         free(found);
-        found = ovr;
-        found->sd.read_only = true; /* Source profiles never grant host write access. */
+        found = NULL;
+        prof = source_profile;
         /* Mark as embedded so UI can indicate it */
-        if (found->name[0] == '\0')
-          snprintf(found->name, sizeof(found->name), "[src]");
+        if (prof.name[0] == '\0')
+          snprintf(prof.name, sizeof(prof.name), "[src]");
         else {
-          char tmp[sizeof(found->name)];
-          snprintf(tmp, sizeof(tmp), "[src] %s", found->name);
-          snprintf(found->name, sizeof(found->name), "%s", tmp);
+          char tmp[sizeof(prof.name)];
+          snprintf(tmp, sizeof(tmp), "[src] %.*s",
+                   (int)sizeof(tmp) - 7, prof.name);
+          snprintf(prof.name, sizeof(prof.name), "%s", tmp);
         }
         /* Delete the temp file now that it's loaded */
         remove(cfg->override_profile);
-      } else {
-        free(ovr);
-      }
     }
     /* Override with last-used profile if it still exists on disk */
     else if (cfg->last_profile[0]) {
@@ -4006,76 +4718,76 @@ sim_win_t *sim_win_create(GtkWindow *parent, const simcfg_t *cfg,
         free(last); /* file gone — stick with default */
       }
     }
-    if (found) {
-      prof = *found;
-      free(found);
-    } else
-      simprofile_defaults(&prof);
-    /* Override CPU type from cfg */
-    if (cfg->cpu_type == CPU_65816)
-      prof.cpu_type = PROFILE_CPU_65816;
-    else if (cfg->cpu_type == CPU_65C02)
-      prof.cpu_type = PROFILE_CPU_65C02;
-    else
-      prof.cpu_type = PROFILE_CPU_6502;
+    if (!have_source_profile) {
+      if (found) {
+        prof = *found;
+        free(found);
+      } else {
+        simprofile_defaults(&prof);
+        /* Built-in fallback exposes the emulated ACIA without requesting a
+         * host connection. Explicit source/saved profiles default to auto. */
+        prof.acia_auto_connect = 0;
+      }
+      /* Without source comments retain the assembled/configured CPU and opcode preference. */
+      prof.allow_undoc=-1;
+      if (cfg->cpu_type == CPU_65816)
+        prof.cpu_type = PROFILE_CPU_65816;
+      else if (cfg->cpu_type == CPU_65C02)
+        prof.cpu_type = PROFILE_CPU_65C02;
+      else
+        prof.cpu_type = cfg->disasm_source_6502u ? PROFILE_CPU_6502U : PROFILE_CPU_6502;
+    }
+    if(!sim_assembly_profile_check(image,&prof,cfg->cpu_type,backing_size,
+         load_error,sizeof load_error)) {
+      GtkAlertDialog *ad=gtk_alert_dialog_new("Emulation cancelled: %s",load_error);
+      gtk_alert_dialog_show(ad,parent);g_object_unref(ad);sim_free(&w->sim);g_free(w);return NULL;
+    }
+    confirm_profile_sd_write = simprofile_prepare_sd_write(&prof,
+                                w->cfg.suppress_hardware_security_warnings);
     /* Initialise SD core before apply so timing is set correctly */
     spi_cfg_defaults(&w->sd_ui.cfg);
     sd_init(&w->sd_ui.sd, (uint64_t)sim_speed_hz(w->sim.speed), false);
     sim_apply_profile(w, &prof, cfg);
   }
 
-  /* ROM files — load binary directly into RAM backing store.
-   * We deliberately leave it as RAM (writable) so the stack at $0100-$01FF
-   * remains writable. The content is initialised from the binary file. */
-  for (int i = 0; i < SIMCFG_MAX_ROMS; i++) {
-    if (!cfg->roms[i].enabled || !cfg->roms[i].path[0])
-      continue;
-    if (w->sim.bank_enable && cfg->roms[i].bank) continue;
-    uint32_t load_addr = cfg->roms[i].load_addr;
-    if (cfg->cpu_type==CPU_65816 && load_addr<=0xffff && cfg->roms[i].bank<=255)
-      load_addr |= cfg->roms[i].bank<<16;
-    if (load_addr >= backing_size)
-      continue;
-    int loaded = mem_load_bin(&w->sim.mem, load_addr, cfg->roms[i].path);
-    if (loaded > 0) {
-      g_print("Simulator: loaded %d bytes at $%04X from %s\n", loaded,
-              load_addr, cfg->roms[i].path);
-    } else {
-      g_warning("Simulator: failed to load ROM %s", cfg->roms[i].path);
+  /* Slot zero is replaced by the assembled image. Other configured slots
+     remain independent ROMs; reject ambiguous overlaps or incomplete reads. */
+  bool loaded_ok=true;
+  if(cfg->cpu_type!=CPU_65816 && w->profile.bank_reg.enabled && !w->sim.bank_enable) {
+    snprintf(load_error,sizeof load_error,"Unable to allocate or configure the software bank window.");
+    loaded_ok=false;
+  }
+  for(int i=1;i<SIMCFG_MAX_ROMS && loaded_ok;i++) {
+    const simcfg_rom_t *r=&cfg->roms[i];
+    if(!r->enabled || !r->path[0]) continue;
+    if(w->sim.bank_enable && r->bank) continue; /* software-banked ROMs below */
+    uint32_t addr=r->load_addr;
+    if(cfg->cpu_type==CPU_65816 && addr<=0xffffu && r->bank<=255u)
+      addr|=r->bank<<16;
+    else if(r->bank!=0) {
+      snprintf(load_error,sizeof load_error,"Invalid bank for external ROM slot %d.",i);
+      loaded_ok=false;break;
+    }
+    loaded_ok=sim_load_external_rom(&w->sim,addr,r->path,image,load_error,sizeof load_error);
+  }
+  if(loaded_ok && w->sim.bank_enable && w->sim.bank_rom)
+    memcpy(w->sim.bank_rom,w->sim.mem.ram+w->sim.bank_window,w->sim.bank_window_size);
+  if(loaded_ok) loaded_ok=sim_reload_assembled(&w->sim,image,cfg->cpu_type,
+      reset_assembly_profile,w,load_error,sizeof load_error);
+  if(loaded_ok && w->sim.bank_enable) for(int i=1;i<SIMCFG_MAX_ROMS;i++) {
+    const simcfg_rom_t *r=&cfg->roms[i];
+    if(r->enabled && r->bank && r->path[0] &&
+       !sim_bank_load_file(&w->sim,r->bank,r->load_addr,r->path)) {
+      snprintf(load_error,sizeof load_error,"Cannot load software-banked ROM slot %d.",i);
+      loaded_ok=false;break;
     }
   }
-
-  /* Banking is loaded after the initial snapshot below. */
-
-  /* Snapshot mem.ram now that the assembled binary is fully loaded.
-   * rom_range_rd uses this as the immutable ROM image for rw_state=0 reads
-   * so that shadow writes to mem.ram don't corrupt ROM readback. */
-  sim_take_rom_snapshot(w);
-  if (w->sim.bank_enable && w->sim.bank_rom) {
-    memcpy(w->sim.bank_rom,w->sim.mem.ram+w->sim.bank_window,w->sim.bank_window_size);
-    for(int i=0;i<SIMCFG_MAX_ROMS;i++)
-      if(cfg->roms[i].enabled && cfg->roms[i].bank && cfg->roms[i].path[0] &&
-         !sim_bank_load_file(&w->sim,cfg->roms[i].bank,cfg->roms[i].load_addr,cfg->roms[i].path))
-        g_warning("Simulator: failed to load banked ROM %s",cfg->roms[i].path);
-  }
-
-  /* Reset CPU to fetch from RESET vector */
-  cpu_reset(&w->sim.cpu, mem_read, &w->sim.mem);
-  w->sim.address_breakpoint_stop = w->sim.skip_breakpoint_once = false;
-  w->sim.hit_breakpoint = false;
-  sim_update_irq(&w->sim);
-
-  /* on_rts=0: push sentinel (reset_vector-1) onto stack so that a top-level
-   * RTS returns cleanly to the reset vector instead of jumping to garbage */
-  if (w->sim.on_rts == 0) {
-    uint16_t rv = (uint16_t)(mem_read(0xFFFC, &w->sim.mem) |
-                             (mem_read(0xFFFD, &w->sim.mem) << 8));
-    uint16_t sentinel = rv - 1;
-    /* Push hi then lo (stack grows down) */
-    mem_write(0x0100 | w->sim.cpu.SP, (sentinel >> 8) & 0xFF, &w->sim.mem);
-    w->sim.cpu.SP = (w->sim.cpu.SP - 1) & 0xFF;
-    mem_write(0x0100 | w->sim.cpu.SP, sentinel & 0xFF, &w->sim.mem);
-    w->sim.cpu.SP = (w->sim.cpu.SP - 1) & 0xFF;
+  if(!loaded_ok) {
+    GtkAlertDialog *ad=gtk_alert_dialog_new("Emulation cancelled: %s",load_error);
+    gtk_alert_dialog_show(ad,parent);g_object_unref(ad);
+    acia_tcp_close(&w->sim.acia);sd_close(&w->sd_ui.sd);
+    if(w->sd_ui.diag_fp) fclose(w->sd_ui.diag_fp);
+    sim_free(&w->sim);g_free(w);return NULL;
   }
 
   /* --- GTK window --- */
@@ -4112,7 +4824,7 @@ sim_win_t *sim_win_create(GtkWindow *parent, const simcfg_t *cfg,
   g_signal_connect(win_keys, "key-pressed", G_CALLBACK(on_key_press), w);
   gtk_widget_add_controller(w->window, win_keys);
 
-  g_signal_connect(w->window, "close-request", G_CALLBACK(on_close), w);
+  g_signal_connect(w->window, "close-request", G_CALLBACK(on_close_request), w);
   g_signal_connect(w->window, "destroy", G_CALLBACK(on_close), w);
 
   /* --- Main vertical box --- */
@@ -4156,6 +4868,7 @@ sim_win_t *sim_win_create(GtkWindow *parent, const simcfg_t *cfg,
   gtk_box_append(GTK_BOX(toolbar), w->btn_stop);
   gtk_box_append(GTK_BOX(toolbar), w->btn_step);
   gtk_box_append(GTK_BOX(toolbar), w->btn_reset);
+  gtk_box_append(GTK_BOX(toolbar), build_hardware_reset_menu(w));
   gtk_box_append(GTK_BOX(toolbar), w->btn_reload);
 
   gtk_box_append(GTK_BOX(toolbar), gtk_separator_new(GTK_ORIENTATION_VERTICAL));
@@ -4262,7 +4975,7 @@ sim_win_t *sim_win_create(GtkWindow *parent, const simcfg_t *cfg,
   gtk_drop_down_set_selected(GTK_DROP_DOWN(w->dd_on_brk), (guint)cfg->on_brk);
   gtk_widget_set_tooltip_text(
       w->dd_on_brk,
-      "BRK: Normal=vector $FFFE, Halt=pause simulator (software breakpoint)");
+      "BRK: Normal=vector to handler; Halt=pause before BRK. Step or Run executes it once.");
   g_signal_connect(w->dd_on_brk, "notify::selected", G_CALLBACK(on_brk_changed),
                    w);
 
@@ -4312,10 +5025,15 @@ sim_win_t *sim_win_create(GtkWindow *parent, const simcfg_t *cfg,
   gtk_widget_add_css_class(w->tv, "terminal");
   gtk_widget_set_focusable(GTK_WIDGET(w->tv), TRUE);
 
-  /* Click on terminal grabs focus back to window so keys still work */
+  /* Console gets first chance at guest keys before GtkTextView bindings. */
+  GtkEventController *term_keys=gtk_event_controller_key_new();
+  gtk_event_controller_set_propagation_phase(term_keys,GTK_PHASE_CAPTURE);
+  g_signal_connect(term_keys,"key-pressed",G_CALLBACK(on_key_press),w);
+  gtk_widget_add_controller(w->tv,term_keys);
+  /* Click on terminal grabs focus so keys go to the console. */
   GtkGesture *click = gtk_gesture_click_new();
   g_signal_connect_swapped(click, "pressed", G_CALLBACK(gtk_widget_grab_focus),
-                           w->window);
+                           w->tv);
   gtk_widget_add_controller(GTK_WIDGET(w->tv), GTK_EVENT_CONTROLLER(click));
 
   GtkTextIter end_iter;
@@ -4328,6 +5046,30 @@ sim_win_t *sim_win_create(GtkWindow *parent, const simcfg_t *cfg,
   gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(term_scroll), w->tv);
   gtk_widget_set_vexpand(term_scroll, TRUE);
   gtk_widget_set_hexpand(term_scroll, TRUE);
+
+  GtkWidget *console_box=gtk_box_new(GTK_ORIENTATION_VERTICAL,2);
+  GtkWidget *console_header=gtk_box_new(GTK_ORIENTATION_HORIZONTAL,6);
+  gtk_box_append(GTK_BOX(console_header),gtk_label_new("Cursor:"));
+  w->cursor_mode_dropdown=gtk_drop_down_new_from_strings(
+      (const char *[]){"Automatic","Always visible","Always hidden",NULL});
+  gtk_drop_down_set_selected(GTK_DROP_DOWN(w->cursor_mode_dropdown),w->cfg.console_cursor_mode);
+  gtk_box_append(GTK_BOX(console_header),w->cursor_mode_dropdown);
+  w->console_wait_label=gtk_label_new("");
+  gtk_box_append(GTK_BOX(console_header),w->console_wait_label);
+  gtk_box_append(GTK_BOX(console_box),console_header);
+  GtkWidget *overlay=gtk_overlay_new();
+  gtk_overlay_set_child(GTK_OVERLAY(overlay),term_scroll);
+  w->cursor_overlay=gtk_drawing_area_new();
+  gtk_widget_set_can_target(w->cursor_overlay,FALSE);
+  gtk_widget_set_focusable(w->cursor_overlay,FALSE);
+  gtk_widget_set_halign(w->cursor_overlay,GTK_ALIGN_FILL);
+  gtk_widget_set_valign(w->cursor_overlay,GTK_ALIGN_FILL);
+  gtk_drawing_area_set_draw_func(GTK_DRAWING_AREA(w->cursor_overlay),terminal_cursor_draw,w,NULL);
+  gtk_overlay_add_overlay(GTK_OVERLAY(overlay),w->cursor_overlay);
+  gtk_widget_set_vexpand(overlay,TRUE);
+  gtk_widget_set_hexpand(overlay,TRUE);
+  gtk_box_append(GTK_BOX(console_box),overlay);
+  g_signal_connect(w->cursor_mode_dropdown,"notify::selected",G_CALLBACK(terminal_cursor_mode_changed),w);
 
   /* ---- Build middle column: LCD + SD stacked ---- */
   GtkWidget *col_mid = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
@@ -4375,7 +5117,7 @@ sim_win_t *sim_win_create(GtkWindow *parent, const simcfg_t *cfg,
   gtk_paned_set_resize_end_child(GTK_PANED(top_pane), FALSE);
   gtk_paned_set_shrink_start_child(GTK_PANED(top_pane), FALSE);
   gtk_paned_set_shrink_end_child(GTK_PANED(top_pane), FALSE);
-  gtk_paned_set_start_child(GTK_PANED(top_pane), term_scroll);
+  gtk_paned_set_start_child(GTK_PANED(top_pane), console_box);
   gtk_paned_set_end_child(GTK_PANED(top_pane), col_mid);
 
   /* ---- Stacked VIAs (left) + ACIA (right) ---- */
@@ -4459,7 +5201,13 @@ sim_win_t *sim_win_create(GtkWindow *parent, const simcfg_t *cfg,
   gtk_box_append(GTK_BOX(main_vbox), content_row);
 
   /* --- Start emulator thread (paused) --- */
-  sim_start(&w->sim);
+  if (!sim_start(&w->sim)) {
+    GtkAlertDialog *ad=gtk_alert_dialog_new("Could not start the emulator worker thread.");
+    gtk_alert_dialog_show(ad,parent);g_object_unref(ad);
+    on_close(GTK_WINDOW(w->window),w);
+    gtk_window_destroy(GTK_WINDOW(w->window));
+    return NULL;
+  }
 
   /* --- UI refresh timer --- */
   w->update_timer = g_timeout_add(UPDATE_INTERVAL_MS, sim_win_update, w);
@@ -4469,10 +5217,26 @@ sim_win_t *sim_win_create(GtkWindow *parent, const simcfg_t *cfg,
   /* Populate profile dropdown now window exists */
   profile_dd_rebuild(w);
 
+  if (!confirm_profile_sd_write || !sd_ui_confirm_source_write(w))
+    sim_win_request_profile_acia(w);
+  profile_ram_error(w);
+
   return w;
 }
 
+void sim_win_queue_assembly(sim_win_t *w,const asm_image_t *image,cpu_type_t cpu,
+    bool source_6502u,gpointer owner,GDestroyNotify release_owner) {
+  if(!w || w->closing || !image || !owner) {
+    if(owner && release_owner) release_owner(owner);
+    return;
+  }
+  w->pending_assembly=image;w->pending_cpu=cpu;w->pending_source_6502u=source_6502u;
+  g_object_set_data_full(G_OBJECT(w->window),"assembly-snapshot-owner",owner,release_owner);
+}
 GtkWidget *sim_win_get_window(sim_win_t *w) { return w->window; }
+void sim_win_set_hardware_security(sim_win_t *w, bool suppress) {
+  if (w && !w->closing) w->cfg.suppress_hardware_security_warnings = suppress;
+}
 void sim_win_set_disasm_undoc(sim_win_t *w, bool enabled) {
   if (!w || w->closing) return;
   w->cfg.disasm_undoc = enabled;
@@ -4493,8 +5257,7 @@ void sim_win_set_project_dir(sim_win_t *w, const char *dir) {
 void sim_win_destroy(sim_win_t *w) {
   if (!w)
     return;
-  on_close(GTK_WINDOW(w->window),w);
-  gtk_window_destroy(GTK_WINDOW(w->window));
+  gtk_window_close(GTK_WINDOW(w->window));
 }
 
 void sim_win_send_key(sim_win_t *w, char ch) { sim_term_write(&w->sim, ch); }

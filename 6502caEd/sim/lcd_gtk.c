@@ -2,6 +2,7 @@
 #include "lcd_gtk.h"
 #include "sim_gtk.h"
 #include "lcd_warning_gtk.h"
+#include "lcd_rom_gtk.h"
 #include <math.h>
 #include <string.h>
 #include <stdio.h>
@@ -94,8 +95,7 @@ void lcd_ui_via_changed(struct sim_win_t *w, int via_idx) {
      * pulse, while writes continue to latch on E falling edge as before.
      */
     if (!ui->e_last && e_now && rw) {
-        uint8_t result = rs ? lcd_read_data(&ui->lcd)
-                            : lcd_read_bf_ac(&ui->lcd);
+        uint8_t result = lcd_read_pins(&ui->lcd, rs, ui->cfg.bus_width);
         write_data_pins(w, result);
     }
 
@@ -111,13 +111,9 @@ void lcd_ui_via_changed(struct sim_win_t *w, int via_idx) {
 
         bool busy = false;
         uint64_t previous_warning = ui->lcd.warning_sequence;
-    uint8_t result = lcd_strobe(&ui->lcd, rs, rw, data, &busy);
-    lcd_warning_maybe_pause(w, previous_warning);
-
-        /* For read operations, leave the final value on the VIA input pins. */
-        if (rw) {
-            write_data_pins(w, result);
-        }
+        (void)lcd_strobe(&ui->lcd, rs, rw, data, &busy);
+        lcd_warning_maybe_pause(w, previous_warning);
+        /* Keep the value driven at E rising until the next read. */
     }
     ui->e_last = e_now;
 }
@@ -143,9 +139,10 @@ static void draw_lcd(GtkDrawingArea *area, cairo_t *cr,
     int pw = popout ? LCD_PIX_W_POP : LCD_PIX_W;
     int ph = popout ? LCD_PIX_H_POP : LCD_PIX_H;
 
-    /* Character cell size: 5 pixels wide + gaps, 8 rows + gaps */
+    /* Character cell: five columns and eight or eleven dot rows. */
     int cell_w = 5 * (pw + LCD_GAP_X) - LCD_GAP_X + LCD_CELL_PAD_X;
-    int cell_h = 8 * (ph + LCD_GAP_Y) - LCD_GAP_Y + LCD_CELL_PAD_Y;
+    int dots = lcd_dot_rows(lcd);
+    int cell_h = dots * (ph + LCD_GAP_Y) - LCD_GAP_Y + LCD_CELL_PAD_Y;
 
     int total_w = LCD_MARGIN * 2 + cols * cell_w;
     int total_h = LCD_MARGIN * 2 + rows * cell_h;
@@ -173,27 +170,15 @@ static void draw_lcd(GtkDrawingArea *area, cairo_t *cr,
     /* Draw each character */
     for (int row = 0; row < rows; row++) {
         for (int col = 0; col < cols; col++) {
-            uint8_t ch = lcd_get_char(lcd, col, row);
-            uint8_t pixels[8];
-            lcd_get_bitmap(lcd, ch, pixels);
-
-            bool cursor = lcd_cursor_at(lcd, col, row);
-            bool blink  = cursor && lcd_blink_on(lcd);
+            uint8_t pixels[LCD_DOT_ROWS_MAX];
+            lcd_get_cell(lcd, col, row, pixels);
 
             int cx = LCD_MARGIN + col * cell_w;
             int cy = LCD_MARGIN + row * cell_h;
 
-            for (int py = 0; py < 8; py++) {
+            for (int py = 0; py < dots; py++) {
                 for (int px = 0; px < 5; px++) {
-                    bool on;
-                    if (blink)
-                        on = true; /* blink: all pixels on */
-                    else
-                        on = (pixels[py] >> (4 - px)) & 1;
-
-                    /* Cursor underline on row 7 */
-                    if (cursor && !blink && py == 7)
-                        on = true;
+                    bool on = (pixels[py] >> (4-px)) & 1;
 
                     double r = (on ? LCD_ON_R : LCD_OFF_R) * light;
                     double g = (on ? LCD_ON_G : LCD_OFF_G) * light;
@@ -240,10 +225,13 @@ static void on_popout_clicked(GtkButton *btn, gpointer ud) {
     if (gtk_widget_has_css_class(w->window, "dark"))
         gtk_widget_add_css_class(win, "dark");
 
+    pthread_mutex_lock(&w->sim.state_lock);
     int cols = ui->lcd.cols;
     int rows = ui->lcd.rows;
+    int dots = lcd_dot_rows(&ui->lcd);
+    pthread_mutex_unlock(&w->sim.state_lock);
     int cell_w = 5 * (LCD_PIX_W_POP + LCD_GAP_X) - LCD_GAP_X + LCD_CELL_PAD_X;
-    int cell_h = 8 * (LCD_PIX_H_POP + LCD_GAP_Y) - LCD_GAP_Y + LCD_CELL_PAD_Y;
+    int cell_h = dots * (LCD_PIX_H_POP + LCD_GAP_Y) - LCD_GAP_Y + LCD_CELL_PAD_Y;
     int tw = LCD_MARGIN * 2 + cols * cell_w;
     int th = LCD_MARGIN * 2 + rows * cell_h;
 
@@ -266,8 +254,10 @@ static void on_popout_clicked(GtkButton *btn, gpointer ud) {
 static void on_strict_toggled(GtkCheckButton *btn, gpointer ud) {
     struct sim_win_t *w = (struct sim_win_t *)ud;
     bool strict = gtk_check_button_get_active(btn);
+    pthread_mutex_lock(&w->sim.state_lock);
     w->lcd_ui.cfg.strict = strict;
     lcd_set_strict(&w->lcd_ui.lcd, strict);
+    pthread_mutex_unlock(&w->sim.state_lock);
 }
 
 /* -------------------------------------------------------------------------
@@ -279,7 +269,9 @@ GtkWidget *lcd_ui_create(struct sim_win_t *w) {
 
     /* Initialise LCD core */
     lcd_init(&ui->lcd, cfg->cols, cfg->rows, ui->lcd.cpu_hz ? ui->lcd.cpu_hz : 1000000);
+    lcd_set_rom(&ui->lcd, cfg->rom);
     lcd_set_strict(&ui->lcd, cfg->strict);
+    ui->lcd.is_4bit_iface = (cfg->bus_width == 4);
     ui->e_last = false;
 
     /* Outer panel */
@@ -324,7 +316,7 @@ GtkWidget *lcd_ui_create(struct sim_win_t *w) {
 
     /* Drawing area */
     int cell_w = 5 * (LCD_PIX_W + LCD_GAP_X) - LCD_GAP_X + LCD_CELL_PAD_X;
-    int cell_h = 8 * (LCD_PIX_H + LCD_GAP_Y) - LCD_GAP_Y + LCD_CELL_PAD_Y;
+    int cell_h = lcd_dot_rows(&ui->lcd) * (LCD_PIX_H + LCD_GAP_Y) - LCD_GAP_Y + LCD_CELL_PAD_Y;
     int tw = LCD_MARGIN * 2 + cfg->cols * cell_w;
     int th = LCD_MARGIN * 2 + cfg->rows * cell_h;
 
@@ -335,6 +327,7 @@ GtkWidget *lcd_ui_create(struct sim_win_t *w) {
     gtk_box_append(GTK_BOX(panel), da);
     ui->drawing = da;
 
+    lcd_rom_controls(w, panel);
     lcd_warning_controls(w, panel);
     return panel;
 }
@@ -343,17 +336,43 @@ GtkWidget *lcd_ui_create(struct sim_win_t *w) {
  * Public API
  * ------------------------------------------------------------------------- */
 void lcd_ui_update(struct sim_win_t *w) {
-    lcd_warning_refresh(w);
-    lcd_ui_t *ui = &w->lcd_ui;
-    if (!ui->cfg.enabled) return;
-
-    /* Redraw embedded panel */
-    if (ui->drawing)
-        gtk_widget_queue_draw(ui->drawing);
-
-    /* Redraw pop-out if open */
-    if (ui->popout_drawing)
-        gtk_widget_queue_draw(ui->popout_drawing);
+  lcd_warning_refresh(w);
+  lcd_ui_t *ui = &w->lcd_ui;
+  pthread_mutex_lock(&w->sim.state_lock);
+  bool enabled = ui->cfg.enabled;
+  int cols = ui->lcd.cols, rows = ui->lcd.rows, dots = lcd_dot_rows(&ui->lcd);
+  bool custom = ui->lcd.custom_rom;
+  lcd_rom_t rom = ui->lcd.rom;
+  int bus = ui->cfg.bus_width;
+  bool strict = ui->cfg.strict;
+  pthread_mutex_unlock(&w->sim.state_lock);
+  if (!enabled) return;
+  GtkWidget *areas[] = { ui->drawing, ui->popout_drawing };
+  for (int i=0;i<2;i++) {
+    if (!areas[i]) continue;
+    int pw = i ? LCD_PIX_W_POP : LCD_PIX_W;
+    int ph = i ? LCD_PIX_H_POP : LCD_PIX_H;
+    int tw = LCD_MARGIN*2 + cols*(5*(pw+LCD_GAP_X)-LCD_GAP_X+LCD_CELL_PAD_X);
+    int th = LCD_MARGIN*2 + rows*(dots*(ph+LCD_GAP_Y)-LCD_GAP_Y+LCD_CELL_PAD_Y);
+    int oldw, oldh;
+    gtk_widget_get_size_request(areas[i], &oldw, &oldh);
+    if (oldw != tw || oldh != th) {
+      gtk_widget_set_size_request(areas[i], tw, th);
+      gtk_drawing_area_set_content_width(GTK_DRAWING_AREA(areas[i]), tw);
+      gtk_drawing_area_set_content_height(GTK_DRAWING_AREA(areas[i]), th);
+      if (i && ui->popout_win)
+        gtk_window_set_default_size(GTK_WINDOW(ui->popout_win),tw,th);
+    }
+    gtk_widget_queue_draw(areas[i]);
+  }
+  if (ui->lbl_mode) {
+    char mode[96];
+    snprintf(mode,sizeof(mode),"%dx%d  %d-bit  %s  %s  %s",cols,rows,bus,
+             dots==11?"5x10":"5x8", custom?"Custom ROM":rom==LCD_ROM_A02?"A02 approx.":"A00 approx.",
+             strict?"Strict":"Permissive");
+    if (strcmp(gtk_label_get_text(GTK_LABEL(ui->lbl_mode)),mode))
+      gtk_label_set_text(GTK_LABEL(ui->lbl_mode),mode);
+  }
 }
 
 void lcd_ui_reset(struct sim_win_t *w) {
@@ -365,8 +384,16 @@ void lcd_ui_apply_cfg(struct sim_win_t *w, const lcd_cfg_t *cfg) {
     lcd_ui_t *ui = &w->lcd_ui;
     ui->cfg = *cfg;
     lcd_init(&ui->lcd, cfg->cols, cfg->rows, ui->lcd.cpu_hz);
+    lcd_set_rom(&ui->lcd, cfg->rom);
     lcd_set_strict(&ui->lcd, cfg->strict);
+    ui->lcd.is_4bit_iface = (cfg->bus_width == 4);
     ui->e_last = false;
+  if (ui->btn_strict) {
+    g_signal_handlers_block_by_func(ui->btn_strict,G_CALLBACK(on_strict_toggled),w);
+    gtk_check_button_set_active(GTK_CHECK_BUTTON(ui->btn_strict),cfg->strict);
+    g_signal_handlers_unblock_by_func(ui->btn_strict,G_CALLBACK(on_strict_toggled),w);
+  }
+
 
     /* Update mode label */
     if (ui->lbl_mode) {
