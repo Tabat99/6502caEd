@@ -1,0 +1,2981 @@
+<!DOCTYPE html>
+<html xmlns="http://www.w3.org/1999/xhtml" lang xml:lang>
+<head>
+  <meta charset="utf-8" />
+  <meta name="generator" content="pandoc" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=yes" />
+  <title>6502caEd Help</title>
+  <style>
+code{white-space: pre-wrap;}
+span.smallcaps{font-variant: small-caps;}
+div.columns{display: flex; gap: min(4vw, 1.5em);}
+div.column{flex: auto; overflow-x: auto;}
+div.hanging-indent{margin-left: 1.5em; text-indent: -1.5em;}
+
+ul.task-list[class]{list-style: none;}
+ul.task-list li input[type="checkbox"] {
+font-size: inherit;
+width: 0.8em;
+margin: 0 0.8em 0.2em -1.6em;
+vertical-align: middle;
+}
+.display.math{display: block; text-align: center; margin: 0.5rem auto;}
+
+pre > code.sourceCode { white-space: pre; position: relative; }
+pre > code.sourceCode > span { line-height: 1.25; }
+pre > code.sourceCode > span:empty { height: 1.2em; }
+.sourceCode { overflow: visible; }
+code.sourceCode > span { color: inherit; text-decoration: inherit; }
+div.sourceCode { margin: 1em 0; }
+pre.sourceCode { margin: 0; }
+@media screen {
+div.sourceCode { overflow: auto; }
+}
+@media print {
+pre > code.sourceCode { white-space: pre-wrap; }
+pre > code.sourceCode > span { text-indent: -5em; padding-left: 5em; }
+}
+pre.numberSource code
+{ counter-reset: source-line 0; }
+pre.numberSource code > span
+{ position: relative; left: -4em; counter-increment: source-line; }
+pre.numberSource code > span > a:first-child::before
+{ content: counter(source-line);
+position: relative; left: -1em; text-align: right; vertical-align: baseline;
+border: none; display: inline-block;
+-webkit-touch-callout: none; -webkit-user-select: none;
+-khtml-user-select: none; -moz-user-select: none;
+-ms-user-select: none; user-select: none;
+padding: 0 4px; width: 4em;
+color: #aaaaaa;
+}
+pre.numberSource { margin-left: 3em; border-left: 1px solid #aaaaaa; padding-left: 4px; }
+div.sourceCode
+{ }
+@media screen {
+pre > code.sourceCode > span > a:first-child::before { text-decoration: underline; }
+}
+code span.al { color: #ff0000; font-weight: bold; } 
+code span.an { color: #60a0b0; font-weight: bold; font-style: italic; } 
+code span.at { color: #7d9029; } 
+code span.bn { color: #40a070; } 
+code span.bu { color: #008000; } 
+code span.cf { color: #007020; font-weight: bold; } 
+code span.ch { color: #4070a0; } 
+code span.cn { color: #880000; } 
+code span.co { color: #60a0b0; font-style: italic; } 
+code span.cv { color: #60a0b0; font-weight: bold; font-style: italic; } 
+code span.do { color: #ba2121; font-style: italic; } 
+code span.dt { color: #902000; } 
+code span.dv { color: #40a070; } 
+code span.er { color: #ff0000; font-weight: bold; } 
+code span.ex { } 
+code span.fl { color: #40a070; } 
+code span.fu { color: #06287e; } 
+code span.im { color: #008000; font-weight: bold; } 
+code span.in { color: #60a0b0; font-weight: bold; font-style: italic; } 
+code span.kw { color: #007020; font-weight: bold; } 
+code span.op { color: #666666; } 
+code span.ot { color: #007020; } 
+code span.pp { color: #bc7a00; } 
+code span.sc { color: #4070a0; } 
+code span.ss { color: #bb6688; } 
+code span.st { color: #4070a0; } 
+code span.va { color: #19177c; } 
+code span.vs { color: #4070a0; } 
+code span.wa { color: #60a0b0; font-weight: bold; font-style: italic; } 
+</style>
+  <style type="text/css">
+
+body {
+background-color: #1e1e1e;
+color: #d4d4d4;
+font-family: 'Segoe UI', Ubuntu, sans-serif;
+font-size: 15px;
+line-height: 1.7;
+max-width: 920px;
+margin: 0 auto;
+padding: 2em 2.5em;
+}
+
+h1 {
+color: #4fc3f7;
+font-size: 2em;
+border-bottom: 2px solid #4fc3f7;
+padding-bottom: 0.3em;
+margin-top: 0.5em;
+}
+h2 {
+color: #fbc377;
+font-size: 1.5em;
+border-bottom: 1px solid #3a3a3a;
+padding-bottom: 0.2em;
+margin-top: 2em;
+}
+h3 {
+color: #a5d6a7;
+font-size: 1.15em;
+margin-top: 1.5em;
+}
+h4 {
+color: #ffb74d;
+font-size: 1em;
+margin-top: 1.2em;
+}
+
+a {
+color: #4fc3f7;
+text-decoration: none;
+}
+a:hover {
+text-decoration: underline;
+color: #81d4fa;
+}
+
+code {
+background-color: #252526;
+color: #ffb74d;
+font-family: 'Cascadia Code', 'Fira Code', 'Consolas', monospace;
+font-size: 0.9em;
+padding: 0.1em 0.45em;
+border-radius: 3px;
+border: 1px solid #333;
+}
+
+pre {
+background-color: #252526;
+border-left: 3px solid #4fc3f7;
+border-radius: 4px;
+padding: 1em 1.2em;
+overflow-x: auto;
+margin: 1em 0;
+}
+pre code {
+background: none;
+border: none;
+padding: 0;
+color: #d4d4d4;
+font-size: 0.92em;
+}
+
+
+code span.pp {
+color: #b48ead;
+font-style: normal;
+font-weight: normal;
+}
+
+code span.bu {
+color: #4fc3f7;
+}
+
+code span.co {
+color: #6a9955;
+font-style: italic;
+}
+
+code span.bn,
+code span.dv {
+color: #ffb74d;
+}
+
+code span.st {
+color: #ce9178;
+}
+
+code span.op {
+color: #d4d4d4;
+}
+
+code span.fu {
+color: #dcdcaa;
+}
+
+code span.va {
+color: #9cdcfe;
+}
+
+
+code span.er {
+color: #d4d4d4;
+font-weight: normal;
+text-decoration: none;
+border: none;
+}
+
+code span.al {
+color: #6a9955;
+font-weight: normal;
+}
+
+table {
+border-collapse: collapse;
+width: 100%;
+margin: 1em 0;
+font-size: 0.95em;
+}
+thead tr {
+background-color: #252526;
+}
+th {
+color: #4fc3f7;
+font-weight: 600;
+padding: 0.55em 1em;
+text-align: left;
+border-bottom: 2px solid #4fc3f7;
+}
+td {
+padding: 0.45em 1em;
+border-bottom: 1px solid #2e2e2e;
+vertical-align: top;
+}
+
+td:first-child {
+color: #a5d6a7;
+white-space: nowrap;
+}
+tr:hover td {
+background-color: #232323;
+}
+
+hr {
+border: none;
+border-top: 1px solid #3a3a3a;
+margin: 2em 0;
+}
+
+ul,
+ol {
+padding-left: 1.8em;
+}
+li {
+margin: 0.3em 0;
+}
+
+ul:first-of-type {
+background-color: #252526;
+border-left: 3px solid #ce93d8;
+border-radius: 4px;
+padding: 0.8em 0.8em 0.8em 2.2em;
+margin: 1em 0;
+}
+
+strong {
+color: #ffffff;
+font-weight: 600;
+}
+em {
+color: #b0bec5;
+font-style: italic;
+}
+
+blockquote {
+border-left: 3px solid #ffb74d;
+background-color: #252526;
+margin: 1em 0;
+padding: 0.6em 1em;
+border-radius: 0 4px 4px 0;
+color: #ffb74d;
+}
+
+body>p:last-child {
+margin-top: 3em;
+color: #555;
+font-size: 0.85em;
+border-top: 1px solid #2a2a2a;
+padding-top: 1em;
+}
+</style>
+</head>
+<body>
+<header id="title-block-header">
+<h1 class="title">6502caEd Help</h1>
+</header>
+<nav id="TOC" role="doc-toc">
+<ul>
+<li><a href="#introduction" id="toc-introduction">Introduction</a></li>
+<li><a href="#getting-started" id="toc-getting-started">Getting
+Started</a></li>
+<li><a href="#the-gtk-editor" id="toc-the-gtk-editor">The GTK
+Editor</a></li>
+<li><a href="#the-tui-editor" id="toc-the-tui-editor">The TUI
+Editor</a></li>
+<li><a href="#editing" id="toc-editing">Editing</a></li>
+<li><a href="#assembly" id="toc-assembly">Assembly</a></li>
+<li><a href="#include-manager" id="toc-include-manager">Include
+Manager</a></li>
+<li><a href="#find-and-replace" id="toc-find-and-replace">Find and
+Replace</a></li>
+<li><a href="#memory-map" id="toc-memory-map">Memory Map</a></li>
+<li><a href="#directives-reference" id="toc-directives-reference">Directives Reference</a></li>
+<li><a href="#expression-syntax" id="toc-expression-syntax">Expression
+Syntax</a></li>
+<li><a href="#addressing-modes" id="toc-addressing-modes">Addressing
+Modes</a></li>
+<li><a href="#support" id="toc-support">65816 Support</a></li>
+<li><a href="#code-folding" id="toc-code-folding">Code Folding</a></li>
+<li><a href="#memory-viewer-1" id="toc-memory-viewer-1">Memory
+Viewer</a></li>
+<li><a href="#simulator" id="toc-simulator">Simulator</a></li>
+<li><a href="#configuration-files" id="toc-configuration-files">Configuration Files</a></li>
+<li><a href="#keyboard-shortcuts-gtk" id="toc-keyboard-shortcuts-gtk">Keyboard Shortcuts — GTK</a></li>
+<li><a href="#keyboard-shortcuts-tui" id="toc-keyboard-shortcuts-tui">Keyboard Shortcuts — TUI</a></li>
+<li><a href="#installation" id="toc-installation">Installation</a></li>
+<li><a href="#verification-and-release-notes" id="toc-verification-and-release-notes">Verification and release
+notes</a></li>
+</ul>
+</nav>
+<p><em>MJD 2026</em></p>
+<p>A 6502/65C02/65816 assembler and editor available in two interfaces:
+a GTK graphical editor and a TUI (terminal) editor. Both share the same
+assembler core.</p>
+<hr />
+<blockquote>
+<p><strong>Developer examples and tests:</strong> Commands and paths
+referring to <code>tests/</code> below require the archived development
+regression suite restored to its original project locations. They are
+not required to use the installed application.</p>
+</blockquote>
+<h2 id="introduction">Introduction</h2>
+<p>The 6502caEd suite is designed for writing 6502-based assembly
+programs, released for general use.</p>
+<p>It consists of:</p>
+<ul>
+<li><strong>Core assembler</strong> — command-line assembler, also used
+by both editors</li>
+<li><strong>TUI editor</strong> — terminal-based editor with the
+assembler built in</li>
+<li><strong>GTK editor</strong> — full graphical editor with the
+assembler built in</li>
+</ul>
+<p>All three share the assembler core. Output agrees for the same source
+and settings within the supported interface; the terminal editor still
+uses the legacy 64 KiB assembly API.</p>
+<p>The entire suite supports:</p>
+<ul>
+<li>6502 instruction set</li>
+<li>6502 undocumented instruction set (all encodings; unstable
+operations use a representative model)</li>
+<li>WDC 65C02 instruction set</li>
+<li>WDC 65816 instruction set</li>
+</ul>
+<p>Both editors feature customisable colour coding for instructions,
+labels, definitions, the memory viewer, and assembler output.</p>
+<hr />
+<h2 id="getting-started">Getting Started</h2>
+<h3 id="opening-a-file">Opening a File</h3>
+<p><strong>GTK:</strong> Use <strong>File → Open</strong> (Ctrl+O) or
+drag a file onto the editor window. In the Open dialog, use Ctrl-click
+or Shift-click to select multiple source files; each opens in its own
+tab. An already-open file is focused rather than duplicated. The first
+new file can reuse an empty, unmodified untitled tab. Recent files are
+listed under <strong>File → Open Recent</strong>. Choose <strong>Clear
+history</strong> below the divider and confirm to remove all recent
+entries (Cancel leaves history unchanged). Right-click an individual
+entry and choose <strong>Clear from history</strong> to remove just that
+entry immediately, without confirmation. Neither action deletes files on
+disk or closes open tabs.</p>
+<p><strong>TUI:</strong> Press <strong>F10</strong> to open the menu
+bar, navigate to <strong>File → Open</strong>, or press
+<strong>Ctrl+O</strong> directly.</p>
+<h3 id="your-first-assembly">Your First Assembly</h3>
+<p>Create a new file (<strong>Ctrl+N</strong>) and write some code. The
+<code>.cpu</code> directive selects the target processor
+(<code>6502</code>, <code>6502u</code>, <code>65c02</code>, or
+<code>65816</code>):</p>
+<div class="sourceCode" id="cb1"><pre class="sourceCode asm"><code class="sourceCode fasm"><span id="cb1-1"><a href="#cb1-1" aria-hidden="true" tabindex="-1"></a>    .cpu <span class="dv">6502</span></span>
+<span id="cb1-2"><a href="#cb1-2" aria-hidden="true" tabindex="-1"></a>    .<span class="bu">org</span> <span class="op">$</span><span class="bn">0800</span></span>
+<span id="cb1-3"><a href="#cb1-3" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb1-4"><a href="#cb1-4" aria-hidden="true" tabindex="-1"></a><span class="fu">start:</span></span>
+<span id="cb1-5"><a href="#cb1-5" aria-hidden="true" tabindex="-1"></a>    LDA <span class="op">#$</span><span class="bn">01</span></span>
+<span id="cb1-6"><a href="#cb1-6" aria-hidden="true" tabindex="-1"></a>    STA <span class="op">$</span><span class="bn">00</span></span>
+<span id="cb1-7"><a href="#cb1-7" aria-hidden="true" tabindex="-1"></a>    BRK</span></code></pre></div>
+<p>Press <strong>F5</strong> to check for errors, or <strong>F9</strong>
+to assemble and produce a binary. Errors and warnings appear in the
+Problems panel.</p>
+<h3 id="saving">Saving</h3>
+<ul>
+<li><strong>Ctrl+S</strong> — Save</li>
+<li><strong>Ctrl+Shift+S</strong> — Save As</li>
+</ul>
+<hr />
+<h2 id="the-gtk-editor">The GTK Editor</h2>
+<p>The GTK editor is the full graphical interface. It supports multiple
+tabs, syntax highlighting, find/replace with scope, a memory viewer, an
+include manager, and code folding.</p>
+<h3 id="window-layout">Window Layout</h3>
+<ul>
+<li><strong>Menu bar</strong> — File, Edit, View, Assembly, Preferences,
+Help</li>
+<li><strong>Tab bar</strong> — one tab per open file; click × to
+close</li>
+<li><strong>Editor area</strong> — main editing area with line numbers
+and syntax colouring</li>
+<li><strong>Problems panel</strong> — shows assembler errors and
+warnings (toggle with <strong>F8</strong>)</li>
+</ul>
+<h3 id="tabs">Tabs</h3>
+<p>Open multiple files simultaneously using tabs. Switch between them by
+clicking the tab labels. Each tab maintains its own undo history, fold
+state, and cursor position.</p>
+<p>The GTK tab strip wraps onto additional rows when the window is too
+narrow. Long names are shortened visually (hover over a tab to see its
+full path), a blue underline marks the selected tab, and a bullet (•)
+marks unsaved changes. If many tabs are open, scroll the tab strip
+vertically; it uses at most roughly one third of the window height,
+without forcing fullscreen mode.</p>
+<ul>
+<li>Click <strong>+</strong> at the right to create a new tab, or the
+small <strong>×</strong> on a tab to close it.</li>
+<li>Drag a tab’s filename onto another tab to change its order. The new
+order is used when restoring the session.</li>
+<li>Right-click a named tab and choose <strong>Open Containing
+Folder</strong> to open its directory without switching to it.</li>
+</ul>
+<p><strong>File → Tabs</strong> contains:</p>
+<table>
+<colgroup>
+<col style="width: 50%" />
+<col style="width: 50%" />
+</colgroup>
+<thead>
+<tr class="header">
+<th>Command</th>
+<th>Purpose</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>Close Current (Ctrl+W)</td>
+<td>Close the selected tab.</td>
+</tr>
+<tr class="even">
+<td>Close All to Left / Right</td>
+<td>Close tabs before or after the selected tab.</td>
+</tr>
+<tr class="odd">
+<td>Close All but Current</td>
+<td>Keep only the selected tab.</td>
+</tr>
+<tr class="even">
+<td>Close All</td>
+<td>Close every tab, leaving an empty untitled tab.</td>
+</tr>
+<tr class="odd">
+<td>Reopen Closed Tab (Ctrl+Shift+T)</td>
+<td>Reopen the most recently closed file and restore its cursor
+position.</td>
+</tr>
+</tbody>
+</table>
+<p>Closing modified tabs asks whether to Save, Discard or Cancel. Group
+closes ask for all decisions before removing tabs; cancelling leaves
+every tab open, though any saves already approved remain saved. A failed
+or cancelled Save As also leaves the tabs open. Close a tab’s Memory
+Viewer before closing that tab. Up to 16 file-backed closures are
+remembered for the current application session; reopening reads the
+saved file from disk, not discarded edits.</p>
+<p>When you click an entry in the Problems panel, the editor
+automatically switches to the correct tab (or opens the file if not
+already open) and jumps to the relevant line.</p>
+<h3 id="syntax-highlighting">Syntax Highlighting</h3>
+<p>The editor colours code automatically:</p>
+<ul>
+<li><strong>Instructions</strong> — highlighted in the instruction
+colour</li>
+<li><strong>Directives</strong> — <code>.org</code>, <code>.byte</code>,
+<code>.macro</code>, <code>.pragma</code>, <code>.halt</code> etc.</li>
+<li><strong>Labels</strong> — definitions and references</li>
+<li><strong>Comments</strong> — <code>;</code> or <code>//</code> to end
+of line</li>
+<li><strong>Numbers</strong> — decimal, <code>$hex</code>,
+<code>&amp;hex</code>, <code>%binary</code></li>
+<li><strong>Strings</strong> — double-quoted</li>
+</ul>
+<p>Colours are customisable via the <code>.colours</code> config file
+(see <a href="#configuration-files">Configuration Files</a>).</p>
+<h3 id="live-error-checking">Live Error Checking</h3>
+<p>Both editors run a background assembly check as you type. Errors and
+warnings appear as inline underlines and in the Problems panel within 50
+ms of you stopping typing. The line currently being edited is suppressed
+to avoid false errors mid-keystroke; errors reappear as soon as the
+cursor moves off that line.</p>
+<h3 id="zoom">Zoom</h3>
+<ul>
+<li><strong>Ctrl++</strong> or <strong>Ctrl+=</strong> — Zoom in</li>
+<li><strong>Ctrl+-</strong> — Zoom out</li>
+<li><strong>Ctrl+0</strong> — Reset zoom</li>
+</ul>
+<p>Hold <strong>Ctrl</strong> and scroll the mouse wheel to zoom.</p>
+<h3 id="dark-and-light-mode">Dark and Light Mode</h3>
+<p>Toggle between dark and light themes with
+<strong>Ctrl+Shift+L</strong> or via <strong>Preferences → Dark
+mode</strong>.</p>
+<hr />
+<h2 id="the-tui-editor">The TUI Editor</h2>
+<p>The TUI editor runs entirely in the terminal using ncurses. Launched
+with:</p>
+<pre><code>6502caEd [filename]</code></pre>
+<h3 id="navigation">Navigation</h3>
+<ul>
+<li><strong>F1</strong> — Open the menu bar</li>
+<li><strong>Arrow keys</strong> — Move cursor</li>
+<li><strong>Ctrl+Arrow</strong> — Move by word</li>
+<li><strong>Home / End</strong> — Start/end of line</li>
+<li><strong>Ctrl+Home / Ctrl+End</strong> — Start/end of file</li>
+<li><strong>Page Up / Page Down</strong> — Scroll by page</li>
+</ul>
+<h3 id="status-bar">Status Bar</h3>
+<p>The bottom of the screen shows the current file name, line/column
+position, and status messages (errors, save confirmations, search
+results).</p>
+<hr />
+<h2 id="editing">Editing</h2>
+<h3 id="selection">Selection</h3>
+<p>Click and drag, or hold <strong>Shift</strong> and press arrow keys,
+to select text. <strong>Backspace</strong>, <strong>Delete</strong>, or
+typing any character while a selection is active replaces the selection
+— standard editor behaviour.</p>
+<h3 id="undo-and-redo">Undo and Redo</h3>
+<ul>
+<li><strong>Ctrl+Z</strong> — Undo</li>
+<li><strong>Ctrl+Y</strong> (or <strong>Ctrl+Shift+Z</strong> in GTK) —
+Redo</li>
+</ul>
+<p>Undo history is maintained per file and persists while the file is
+open.</p>
+<h3 id="cut-copy-paste">Cut, Copy, Paste</h3>
+<ul>
+<li><strong>Ctrl+X</strong> — Cut selection</li>
+<li><strong>Ctrl+C</strong> — Copy selection</li>
+<li><strong>Ctrl+V</strong> — Paste</li>
+</ul>
+<p>Right-clicking in the GTK editor shows a context menu with Cut, Copy,
+Copy without Comments, and Paste. These work correctly with the current
+text selection.</p>
+<h3 id="comments">Comments</h3>
+<p>Toggle line comments with:</p>
+<ul>
+<li><strong>GTK:</strong> Ctrl+/ (toggles the comment marker on the
+current or selected lines)</li>
+<li><strong>TUI:</strong> Ctrl+K, then C to comment or U to
+uncomment</li>
+</ul>
+<p>The comment marker (<code>;</code> or <code>//</code>) is
+configurable in <strong>Preferences → Comment marker</strong>.</p>
+<h3 id="comment-alignment">Comment Alignment</h3>
+<p>When <strong>Keep comment column aligned</strong> is enabled, inline
+comments are automatically aligned to a fixed column. The target column
+is set via <strong>Preferences → Comment align column</strong> (default:
+column 40).</p>
+<h3 id="auto-indent">Auto Indent</h3>
+<p>When enabled (<strong>Preferences → Auto indent</strong>,
+Ctrl+Shift+I), pressing Enter automatically indents the new line to
+match the current line’s indentation.</p>
+<h3 id="tab-width">Tab Width</h3>
+<p>Set the tab stop width via <strong>Preferences → Tab width</strong>
+(Ctrl+Alt+T).</p>
+<h3 id="format-layout">Format Layout</h3>
+<p><strong>Edit → Format layout</strong> re-formats the current file:
+aligns operands, normalises spacing, and optionally aligns comments.</p>
+<h3 id="case-conversion">Case Conversion</h3>
+<p><strong>Edit → Auto formatter → Upper case / Lower case</strong>
+converts the selected text or current line to upper or lower case.</p>
+<h3 id="duplicate-line-removal">Duplicate Line Removal</h3>
+<p><strong>Edit → Remove duplicate lines</strong> removes any lines that
+are exact duplicates of earlier lines in the file.</p>
+<h3 id="unicode-replacement">Unicode Replacement</h3>
+<p><strong>Edit → Replace common Unicode</strong> replaces typographic
+characters (smart quotes, dashes, etc.) with their ASCII
+equivalents.</p>
+<hr />
+<h2 id="assembly">Assembly</h2>
+<h3 id="checking-vs-assembling">Checking vs Assembling</h3>
+<p>There are two assembly actions:</p>
+<ul>
+<li><p><strong>F5 — Check:</strong> runs the full assembler pipeline,
+reports all errors and warnings, but writes no binary output. Use this
+while editing to validate your code quickly.</p></li>
+<li><p><strong>F9 — Assemble:</strong> runs the full assembler pipeline
+and, on success, offers to save the binary output.</p></li>
+</ul>
+<h3 id="project-assembly-gtk-multiple-tabs">Project Assembly (GTK,
+multiple tabs)</h3>
+<p>When more than one file is open, pressing <strong>F9</strong>
+presents a choice:</p>
+<ul>
+<li><strong>Assemble Project</strong> — finds the project root file (the
+file that includes all others, even if it is not currently open as a
+tab) and assembles from there. This is the correct choice for multi-file
+projects.</li>
+<li><strong>Assemble This Tab</strong> — assembles only the current
+tab’s content, ignoring other files.</li>
+</ul>
+<p>The project root is located automatically using the Include Manager’s
+root detection (see <a href="#include-manager">Include Manager</a>).</p>
+<h3 id="errors-and-warnings">Errors and Warnings</h3>
+<p>Errors prevent binary output. Warnings are informational and do not
+stop assembly. Both appear in the Problems panel (<strong>F8</strong>)
+and as inline underlines in the editor. Diagnostic highlighting uses the
+original source position, including inside conditional expressions after
+define substitution. Missing tokens at the end of a line retain the
+gutter marker without colouring the next line.</p>
+<p>Clicking an entry in the Problems panel jumps directly to the
+relevant line, switching tabs or opening the file if necessary.</p>
+<h3 id="binary-output">Binary Output</h3>
+<p>After successful assembly, you are prompted to save the binary:</p>
+<ul>
+<li><strong>Assembled range</strong> — only the bytes that were
+written</li>
+<li><strong>Specify range</strong> — enter a custom start/end
+address</li>
+<li><strong>Entire 64KB</strong> — the full 64KB address space</li>
+<li><strong>16K page</strong> — a 16KB region (shown when
+applicable)</li>
+</ul>
+<p>The default binary extension is configurable via <strong>Assembly →
+Default extensions → Binary extension</strong>.</p>
+<h3 id="banked-assembly-core-p10h.1">65816 banked assembly core
+(P10h.1)</h3>
+<p>The new C API <code>asm_assemble_image</code> accepts a preprocessed
+65816 source and produces a sparse image covering
+<code>$000000</code>–<code>$FFFFFF</code>. Its legacy counterpart,
+<code>asm_assemble</code>, still produces a 64 KiB buffer. The CLI uses
+the sparse API (P10h.2), as do GTK assembly, binary export and Memory
+Viewer (P10h.3). GTK Memory Map also supports all 256 banks (P10h.4).
+GTK Assemble &amp; Emulate and Reload ROM also accept sparse 24-bit
+images (P10h.5). Banked TUI assembly remains limited to the legacy
+interface.</p>
+<p>Banked-source rules for the CLI and callers of the new API:</p>
+<ul>
+<li>Use a separate <code>.org $018000</code> (or <code>ORG</code> /
+<code>*=</code>) to select an absolute 24-bit address. Start a new
+origin before emitting across a bank boundary. Labels must be inside the
+selected bank and separate from origin directives.</li>
+<li>Labels and anonymous labels retain their entire address; listings
+and exported symbol files display six hexadecimal digits.</li>
+<li>Where available, a memory operand resolving above $FFFF selects
+absolute long or absolute long,X automatically. Unsupported long modes
+are errors. Explicit masking (e.g. <code>label &amp; $FFFF</code>)
+selects a 16-bit address; the programmer is responsible for the runtime
+data bank.</li>
+<li>Short JMP/JSR and relative branches (including BRL/PER) require a
+target in the same program bank. Use full 24-bit target expressions or
+labels in nonzero banks, JML/JSL for inter-bank transfers, and RTL to
+return from JSL. Relative offsets wrap within the program bank; emitted
+instructions must not cross its physical end.</li>
+<li>Layout expressions (origin, reserve/alignment counts, binary import
+offsets and lengths) must resolve at their declaration, as must REP/SEP
+operands needed for width tracking. This applies to all CPU families.
+EQU constants in instruction/data operands may refer forward to other
+EQU constants or address labels; circular dependencies are
+diagnosed.</li>
+<li>Only banks receiving bytes are allocated. Each allocated bank
+contains 64 KiB of data plus two 64 KiB byte masks (written and
+explicit). Unallocated banks read as zero/unwritten. Guard and overlap
+tracking use full addresses.</li>
+<li>6502 and 65C02 retain 16-bit output addressing.</li>
+</ul>
+<p>For C callers: initialize an <code>asm_image_t</code> with zeroes or
+<code>asm_image_init</code>, call <code>asm_assemble_image</code>,
+inspect its inclusive ranges and <code>has_bytes</code> flag and use
+<code>asm_image_read</code>. Release with <code>asm_image_free</code>.
+Failed assemblies clear the image. Calls must be serialized as with the
+legacy assembler. The older parse-only helper is not the banked assembly
+API.</p>
+<p>Automated verification: <code>bash tests/run_p10h1_tests.sh</code>
+from the source root.</p>
+<h3 id="output-file-protection-p10h.6">Output file protection
+(P10h.6)</h3>
+<p>The CLI and GTK assembly retain the main source, expanded include
+files (including nested includes) and imported binary paths from the
+successful assembly. Saving a binary over one of these inputs is
+rejected, including existing hard-link or symbolic-link aliases. CLI
+listing and symbol file destinations are checked too. Assembly errors do
+not truncate existing listing or symbol files. This protects against
+accidental overwrite of assembly inputs; it does not restrict deliberate
+exports to other files or provide a filesystem sandbox.</p>
+<p>CLI source and include files must be readable regular files; the
+assembler rejects disk-loaded source files larger than 16 MiB (the
+existing preprocessor expansion limit). Binary imports also require
+regular files and reject overlong filenames, failed seeks and incomplete
+reads rather than assembling a partial or unintended file.</p>
+<h3 id="cli-binary-export-p10h.2">65816 CLI binary export (P10h.2)</h3>
+<p>Use the command-line assembler <code>6502ca-cli</code> with the 65816
+selected (<code>.cpu 65816</code>, source comment-profile CPU, or
+<code>--cpu 65816</code>).</p>
+<table>
+<colgroup>
+<col style="width: 50%" />
+<col style="width: 50%" />
+</colgroup>
+<thead>
+<tr class="header">
+<th>Option</th>
+<th>Raw binary layout</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>Default</td>
+<td>From bank 0 to the end of the last occupied bank; at least 64
+KiB</td>
+</tr>
+<tr class="even">
+<td><code>--start expr --end expr</code></td>
+<td>Inclusive physical addresses; labels and expressions are
+accepted</td>
+</tr>
+<tr class="odd">
+<td><code>--assembled</code></td>
+<td>First through last emitted byte; requires at least one byte</td>
+</tr>
+<tr class="even">
+<td><code>--full</code></td>
+<td>Full address space: 16 MiB for the 65816, 64 KiB for the
+6502/65C02</td>
+</tr>
+<tr class="odd">
+<td><code>--bank number</code></td>
+<td>One complete 64 KiB bank; 65816 only, numbers 0–255</td>
+</tr>
+</tbody>
+</table>
+<p>If only <code>--start</code> is supplied, the end defaults to the end
+of the last occupied bank, or the bank containing the selected start if
+higher. If only <code>--end</code> is supplied, the start is zero. The
+three named modes are mutually exclusive and cannot be combined with
+explicit start/end options. Holes and unwritten banks are zero-filled
+without allocating a flat 16 MiB image. Raw binaries do not include a
+load address; offset zero corresponds to the selected start and the CLI
+prints the address range. It warns if the selected output omits any
+emitted bytes. Completely empty banks can be exported explicitly.
+Listing and symbol addresses use six hex digits for 65816.</p>
+<p>Examples (from the source root, using the installed CLI):</p>
+<div class="sourceCode" id="cb3"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb3-1"><a href="#cb3-1" aria-hidden="true" tabindex="-1"></a><span class="ex">6502ca-cli</span> tests/asm/test_p10h2_banked.asm <span class="at">--nolist</span> <span class="at">-o</span> all.bin</span>
+<span id="cb3-2"><a href="#cb3-2" aria-hidden="true" tabindex="-1"></a><span class="ex">6502ca-cli</span> tests/asm/test_p10h2_banked.asm <span class="at">--nolist</span> <span class="at">--bank</span> 1 <span class="at">-o</span> bank1.bin</span>
+<span id="cb3-3"><a href="#cb3-3" aria-hidden="true" tabindex="-1"></a><span class="ex">6502ca-cli</span> tests/asm/test_p10h2_banked.asm <span class="at">--nolist</span> <span class="at">--start</span> <span class="st">&#39;$018000&#39;</span> <span class="at">--end</span> <span class="st">&#39;$018000&#39;</span> <span class="at">-o</span> routine.bin</span></code></pre></div>
+<p>Expected sizes: 192 KiB, 64 KiB and one byte (<code>6B</code>),
+respectively. Bank numbers accept decimal or hexadecimal using
+<code>$</code>, <code>&amp;</code> or <code>0x</code> prefixes; quote
+dollar-prefixed values in POSIX shells. Existing bank-zero programs
+retain their 64 KiB default output. Protection directives
+(<code>.halt</code>, <code>.alert</code>) are active in the CLI. Choose
+output files distinct from source and include files; existing outputs
+may be replaced. A write failure may leave incomplete binary output.</p>
+<p>Automated verification: <code>bash tests/run_p10h2_tests.sh</code>.
+GTK Save Binary now also accepts 24-bit ranges for 65816: assembled
+range, specified inclusive range, all 16 MiB, bank 00 only (64 KiB), or
+16 KiB from the assembly start (clamped at the address-space end). Holes
+export as zeroes. Selecting a shorter range intentionally omits bytes
+outside it. Use hexadecimal addresses (e.g. <code>018000</code> or
+<code>01:8000</code>). GTK Assemble &amp; Emulate loads all written
+banks directly from the assembled image; exporting a binary is not
+required.</p>
+<h3 id="memory-viewer">Memory Viewer</h3>
+<p>After assembly, <strong>Assembly → Memory Viewer</strong> (Ctrl+M)
+opens a hex viewer showing the assembled memory image for that source
+tab. For 65816, all 256 banks are selectable; for 6502/65C02 the viewer
+remains 64 KiB. See the Memory Viewer section below for navigation and
+editing.</p>
+<h3 id="allow-undocumented-opcodes">Allow Undocumented Opcodes</h3>
+<p><strong>Assembly → Allow undocumented opcodes</strong> enables
+support for undocumented 6502 instructions (e.g. LAX, SAX, DCP).
+Disabled by default. Changing the option refreshes the editor assembly
+checks automatically; the 6502 disassembler also honours the option. All
+256 NMOS encodings are recognised by the simulator and (with the option
+enabled) disassembler. The assembler supports ANC, ANC2, ALR, ARR, XAA,
+AXS, AHX, TAS, SHY, SHX, LAS, USBC and JAM/KIL in addition to the
+existing families and canonical unofficial NOP forms. Use EQUB for
+alternate encodings without a distinct mnemonic. Unstable operations use
+a deterministic representative model, not chip-specific electrical
+behaviour. XAA uses an internal $EE mask; immediate LAX loads its
+operand. Masked stores model high-byte corruption when crossing a page.
+The shared 65C02 core follows WDC W65C02S reserved NOP lengths and
+nominal cycles; other CMOS variants can differ.</p>
+<p>A source comment-profile can explicitly set <code>cpu = 6502</code>
+and <code>allow_undoc = 1</code> (enable) or <code>0</code> (disable).
+It overrides the menu preference during assembly and initial emulation.
+The key is invalid for CMOS 65C02 and 65816, even with value 0; omit it
+for these CPUs. See <strong>Help → Source Profile Guide</strong>.</p>
+<h3 id="jump-to-definition">Jump to Definition</h3>
+<p>Place the cursor on a label and press <strong>Ctrl+F12</strong> to
+jump to where that label is defined.</p>
+<h3 id="find-references">Find References</h3>
+<p>Place the cursor on a label and press <strong>Shift+F11</strong>
+(GTK) or <strong>Ctrl+F11</strong> (TUI) to list all references to that
+label in the current file.</p>
+<h3 id="jump-history">Jump History</h3>
+<ul>
+<li><strong>F12</strong> — Jump forward in navigation history</li>
+<li><strong>Shift+F12</strong> — Jump back in navigation history</li>
+</ul>
+<hr />
+<h2 id="include-manager">Include Manager</h2>
+<p><strong>Assembly → Includes Manager</strong> (Ctrl+I) shows the
+complete include tree for the current project — all files brought in via
+<code>.include</code> directives, their nesting relationships, and
+whether each file is currently open in the editor.</p>
+<h3 id="root-detection">Root Detection</h3>
+<p>The include manager automatically finds the project root file. It
+first checks open tabs, then scans sibling
+<code>.asm</code>/<code>.s</code> files on disk to find which file
+includes the current one. This means the tree is correctly rooted on
+<code>os_init.asm</code> (for example) even if that file is not open as
+a tab.</p>
+<h3 id="opening-files">Opening Files</h3>
+<p>Double-clicking any file in the tree opens it in the editor. If the
+file is already open in a tab, that tab is activated instead of opening
+a duplicate.</p>
+<h3 id="open-file-highlighting">Open File Highlighting</h3>
+<p>Files that are currently open as tabs are highlighted in the tree so
+you can see at a glance which project files you have loaded.</p>
+<hr />
+<h2 id="find-and-replace">Find and Replace</h2>
+<p>Open the find bar with <strong>Ctrl+F</strong> (Find) or
+<strong>Ctrl+H</strong> (Find and Replace).</p>
+<h3 id="scope">Scope</h3>
+<p>The find bar includes a <strong>scope selector</strong> that controls
+which files are searched:</p>
+<table>
+<colgroup>
+<col style="width: 35%" />
+<col style="width: 65%" />
+</colgroup>
+<thead>
+<tr class="header">
+<th>Scope</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td><strong>This Tab</strong></td>
+<td>Search only the currently active editor tab</td>
+</tr>
+<tr class="even">
+<td><strong>All Tabs</strong></td>
+<td>Search across every open tab</td>
+</tr>
+<tr class="odd">
+<td><strong>All Linked Files</strong></td>
+<td>Search the current file and all files reachable via
+<code>.include</code> from the project root</td>
+</tr>
+</tbody>
+</table>
+<p>The scope selector applies to both Find (Prev/Next) and Replace
+All.</p>
+<ul>
+<li><strong>Find with scope &gt; This Tab:</strong> when the search
+reaches the end of the current tab, it continues automatically in the
+next tab.</li>
+<li><strong>Replace All with All Linked Files:</strong> files that are
+open as tabs are modified in their live buffers; files not open are
+modified on disk directly.</li>
+</ul>
+<h3 id="find-options">Find Options</h3>
+<ul>
+<li><strong>Match case</strong> — toggles case-sensitive matching</li>
+<li><strong>Prev / Next</strong> — step through matches</li>
+<li><strong>Enter</strong> — find next; <strong>Shift+Enter</strong> —
+find previous</li>
+</ul>
+<h3 id="replace">Replace</h3>
+<ul>
+<li><strong>Replace</strong> — replace the current match and
+advance</li>
+<li><strong>Replace All</strong> — replace all matches in the current
+scope</li>
+</ul>
+<hr />
+<h2 id="memory-map">Memory Map</h2>
+<p>After a successful assembly, click <strong>Memory Map</strong> in the
+GTK assembly listing. The map shows the immutable assembly snapshot (not
+live simulator RAM or later Memory Viewer edits). The 6502/65C02 show
+one 64 KiB map; 65816 shows an overview of all 256 banks plus a detailed
+map of the selected bank.</p>
+<h3 id="banks-and-detailed-map">Banks and detailed map</h3>
+<ul>
+<li>For 65816, click a bank in the 16×16 overview or choose it from the
+bank drop-down. Every bank is selectable, including empty banks. The
+first occupied bank is selected initially.</li>
+<li>The detailed map displays 256 rows of 256 bytes (one row per page).
+Addresses are four hexadecimal digits for 6502/65C02 and six for
+65816.</li>
+<li><strong>Blue</strong> — bytes marked explicit by the assembler
+(code/data after an origin); <strong>Amber</strong> — other emitted
+bytes, such as <code>.res</code> fill or bytes emitted before the first
+origin; <strong>Dark</strong> — unwritten. An explicit zero byte is
+blue, not empty. A bank with any explicit byte is blue in the overview;
+a bank containing only other emitted bytes is amber. These colours use
+the assembler’s written/explicit masks. When a later emission overwrites
+an address, the colour reflects the final emission; for example, a later
+<code>.res</code> fill replaces an earlier blue code/data byte with
+amber. They do not classify contents as executable ROM or RAM.</li>
+<li>Click an address in the detailed grid or enter a hexadecimal address
+and press Enter. The selection shows the byte value and category. A
+65816 address may be entered as <code>018000</code> or
+<code>01:8000</code>.</li>
+</ul>
+<h3 id="usage-and-range-table">Usage and range table</h3>
+<p>The summary shows occupied banks, written bytes, explicit versus
+other emitted bytes, percentage of the CPU address space used, and
+contiguous physical ranges. The bank summary shows the same byte
+categories for the selected 64 KiB bank. Counts include
+reservations/fill and explicitly written zeroes, but not holes between
+ranges.</p>
+<p>The range table lists inclusive start/end addresses and byte counts
+within the selected bank (up to the first 256 ranges). Counts remain
+exact even if the list is capped. Adjacent written addresses across a
+bank boundary count as one physical range overall, but appear separately
+in each bank.</p>
+<h3 id="open-in-memory-viewer">Open in Memory Viewer</h3>
+<p>Click <strong>Open in Memory Viewer</strong> to inspect the selected
+address in an independent, read-only viewer of that exact assembly
+snapshot. It remains valid if you close the listing, change tabs,
+reassemble or close the source. The normal <strong>Assembly → Memory
+Viewer</strong> (Ctrl+M) is still editable and belongs to the active
+source tab.</p>
+<p>Multi-bank assembly can be mapped, exported or loaded into the
+emulator.</p>
+<hr />
+<h2 id="directives-reference">Directives Reference</h2>
+<p>Directives are case-insensitive. The leading <code>.</code> is
+optional for most.</p>
+<h3 id="origin-and-cpu">Origin and CPU</h3>
+<table>
+<colgroup>
+<col style="width: 45%" />
+<col style="width: 54%" />
+</colgroup>
+<thead>
+<tr class="header">
+<th>Directive</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td><code>.cpu 6502</code></td>
+<td>Select NMOS 6502 CPU type.</td>
+</tr>
+<tr class="even">
+<td><code>.cpu 6502u</code></td>
+<td>Select NMOS 6502 with undocumented instructions.</td>
+</tr>
+<tr class="odd">
+<td><code>.cpu 65c02</code></td>
+<td>Select CMOS 65C02 CPU type.</td>
+</tr>
+<tr class="even">
+<td><code>.cpu 65816</code></td>
+<td>Select CMOS 65816 (aka <code>65c816</code>) type.</td>
+</tr>
+<tr class="odd">
+<td><code>.longa on/off</code></td>
+<td>16-bit / 8-bit accumulator immediate mode (65816 only).</td>
+</tr>
+<tr class="even">
+<td><code>.longi on/off</code></td>
+<td>16-bit / 8-bit index register immediate mode (65816 only).</td>
+</tr>
+<tr class="odd">
+<td><code>.org $addr</code></td>
+<td>Set the program counter to <code>$addr</code>. Also <code>*=</code>
+or <code>.pc=</code>.</td>
+</tr>
+</tbody>
+</table>
+<h3 id="data">Data</h3>
+<table style="width:100%;">
+<colgroup>
+<col style="width: 33%" />
+<col style="width: 27%" />
+<col style="width: 39%" />
+</colgroup>
+<thead>
+<tr class="header">
+<th>Directive</th>
+<th>Example</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td><code>.byte</code></td>
+<td><code>.byte $01, $02, &quot;hello&quot;</code></td>
+<td>Define one or more bytes. Accepts numbers, strings,
+expressions.</td>
+</tr>
+<tr class="even">
+<td><code>.word</code></td>
+<td><code>.word $1234, label</code></td>
+<td>Define 16-bit little-endian words.</td>
+</tr>
+<tr class="odd">
+<td><code>.dword</code></td>
+<td><code>.dword $12345678</code></td>
+<td>Define 32-bit little-endian doublewords.</td>
+</tr>
+<tr class="even">
+<td><code>.res</code></td>
+<td><code>.res 256, $00</code></td>
+<td>Reserve N bytes, filled with optional value (default 0).</td>
+</tr>
+<tr class="odd">
+<td><code>.align</code></td>
+<td><code>.align 256</code></td>
+<td>Advance PC to the next multiple of N.</td>
+</tr>
+<tr class="even">
+<td><code>.incbin</code></td>
+<td><code>.incbin &quot;file.bin&quot;</code></td>
+<td>Include raw binary file. Optional offset and length:
+<code>.incbin &quot;f.bin&quot;, 0, 128</code></td>
+</tr>
+</tbody>
+</table>
+<h3 id="guard-directives">Guard Directives</h3>
+<p>Guard directives let you define address ranges that trigger an error
+or warning when the assembler tries to write a byte there. This is
+useful for catching accidental writes into reserved or ROM-mapped
+regions.</p>
+<div class="sourceCode" id="cb4"><pre class="sourceCode asm"><code class="sourceCode fasm"><span id="cb4-1"><a href="#cb4-1" aria-hidden="true" tabindex="-1"></a>.halt  <span class="op">$</span>C000<span class="op">-$</span>CFFF <span class="st">&quot;write to OS ROM: $%s&quot;</span></span>
+<span id="cb4-2"><a href="#cb4-2" aria-hidden="true" tabindex="-1"></a>.alert <span class="op">$</span><span class="bn">0200</span><span class="op">-$</span><span class="bn">02FF</span> <span class="st">&quot;caution: write to page 2: $%s&quot;</span></span>
+<span id="cb4-3"><a href="#cb4-3" aria-hidden="true" tabindex="-1"></a>.unhalt  <span class="op">$</span>C000         <span class="co">; remove the halt guard starting at $C000</span></span>
+<span id="cb4-4"><a href="#cb4-4" aria-hidden="true" tabindex="-1"></a>.unalert <span class="op">$</span><span class="bn">0200</span>         <span class="co">; remove the alert guard starting at $0200</span></span></code></pre></div>
+<ul>
+<li><strong><code>.halt</code></strong> — emits an
+<strong>error</strong> (halts assembly) if a byte is written to the
+specified range</li>
+<li><strong><code>.alert</code></strong> — emits a
+<strong>warning</strong> (assembly continues) if a byte is written to
+the specified range</li>
+<li><strong><code>.unhalt</code> / <code>.unalert</code></strong> —
+remove a guard by its start address (either keyword removes either
+type)</li>
+</ul>
+<p>The address range is <code>start-end</code> (inclusive). A single
+address with no <code>-end</code> guards a single byte.</p>
+<p><strong>Message format specifiers:</strong></p>
+<table>
+<thead>
+<tr class="header">
+<th>Specifier</th>
+<th>Expands to</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td><code>%s</code></td>
+<td>4-digit hex of the actual write address</td>
+</tr>
+<tr class="even">
+<td><code>%r</code></td>
+<td>Range as <code>XXXX-YYYY</code></td>
+</tr>
+</tbody>
+</table>
+<p>Guards only fire during an explicit <strong>F5 check</strong> or
+<strong>F9 assemble</strong> — they are silent during the live
+background syntax check. Each guard range emits at most 5 diagnostics
+before suppressing further hits with a <code>...</code> message.</p>
+<h3 id="include-guards">Include Guards</h3>
+<p>Use <code>.pragma once</code> at the top of any file that may be
+included more than once. The preprocessor ensures the file’s content is
+only assembled once per build, no matter how many times it appears in
+<code>.include</code> chains:</p>
+<div class="sourceCode" id="cb5"><pre class="sourceCode asm"><code class="sourceCode fasm"><span id="cb5-1"><a href="#cb5-1" aria-hidden="true" tabindex="-1"></a><span class="co">; definitions.asm</span></span>
+<span id="cb5-2"><a href="#cb5-2" aria-hidden="true" tabindex="-1"></a>.pragma once</span>
+<span id="cb5-3"><a href="#cb5-3" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb5-4"><a href="#cb5-4" aria-hidden="true" tabindex="-1"></a>MY_CONST <span class="op">=</span> <span class="op">$</span><span class="bn">1234</span></span>
+<span id="cb5-5"><a href="#cb5-5" aria-hidden="true" tabindex="-1"></a>OTHER    <span class="op">=</span> <span class="op">$</span><span class="bn">5678</span></span></code></pre></div>
+<p>This is the preferred alternative to the <code>.ifndef</code> /
+<code>.def</code> / <code>.endif</code> guard pattern, which causes the
+editor to grey out the file contents. <code>.pragma once</code> has no
+visual side-effects.</p>
+<p><code>#pragma once</code> (C-style prefix) is also accepted.</p>
+<h3 id="symbols">Symbols</h3>
+<div class="sourceCode" id="cb6"><pre class="sourceCode asm"><code class="sourceCode fasm"><span id="cb6-1"><a href="#cb6-1" aria-hidden="true" tabindex="-1"></a>NAME <span class="op">=</span> value        <span class="co">; define a constant (EQU-style)</span></span>
+<span id="cb6-2"><a href="#cb6-2" aria-hidden="true" tabindex="-1"></a>NAME <span class="op">.=</span> value       <span class="co">; define only if not already defined</span></span></code></pre></div>
+<p>For instruction/data operands, forward constant chains and references
+to later address labels are supported:</p>
+<div class="sourceCode" id="cb7"><pre class="sourceCode asm"><code class="sourceCode fasm"><span id="cb7-1"><a href="#cb7-1" aria-hidden="true" tabindex="-1"></a>answer <span class="op">=</span> base <span class="op">+</span> <span class="dv">2</span></span>
+<span id="cb7-2"><a href="#cb7-2" aria-hidden="true" tabindex="-1"></a>base <span class="op">=</span> <span class="dv">40</span></span>
+<span id="cb7-3"><a href="#cb7-3" aria-hidden="true" tabindex="-1"></a>LDA <span class="op">#</span>answer</span></code></pre></div>
+<p>Constants are resolved against the converged layout in their
+declaration scope. Circular definitions, undefined references, duplicate
+symbols and excessive dependency depth produce errors. Values must be in
+the range 0..$FFFFFF. Layout-changing operands such as
+<code>.org</code>, <code>.res</code>, <code>.align</code> and
+binary-import offsets/lengths still require values known at the point of
+use; the assembler does not solve circular address/size equations.</p>
+<p>The current program counter can be captured as a symbol:</p>
+<div class="sourceCode" id="cb8"><pre class="sourceCode asm"><code class="sourceCode fasm"><span id="cb8-1"><a href="#cb8-1" aria-hidden="true" tabindex="-1"></a>block_start <span class="op">=</span> <span class="op">*</span>     <span class="co">; * = current PC</span></span>
+<span id="cb8-2"><a href="#cb8-2" aria-hidden="true" tabindex="-1"></a>block_end   <span class="op">=</span> <span class="op">*</span></span>
+<span id="cb8-3"><a href="#cb8-3" aria-hidden="true" tabindex="-1"></a>block_size  <span class="op">=</span> block_end <span class="op">-</span> block_start</span></code></pre></div>
+<h3 id="definitions-preprocessor-symbols">Definitions (Preprocessor
+Symbols)</h3>
+<p>Preprocessor symbols are handled before assembly and used mainly to
+drive conditional assembly. For compatibility, a numeric definition also
+emits an assembler-visible constant (<code>NAME = value</code>). Both
+<code>#</code> and <code>.</code> prefixes work identically for all
+preprocessor directives, and all keywords are case-insensitive.</p>
+<div class="sourceCode" id="cb9"><pre class="sourceCode asm"><code class="sourceCode fasm"><span id="cb9-1"><a href="#cb9-1" aria-hidden="true" tabindex="-1"></a>.def NAME value      <span class="co">; define NAME with a text value</span></span>
+<span id="cb9-2"><a href="#cb9-2" aria-hidden="true" tabindex="-1"></a>.def NAME            <span class="co">; define NAME with value 1 (true flag)</span></span>
+<span id="cb9-3"><a href="#cb9-3" aria-hidden="true" tabindex="-1"></a>#def NAME value      <span class="co">; identical — # and . are interchangeable</span></span>
+<span id="cb9-4"><a href="#cb9-4" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb9-5"><a href="#cb9-5" aria-hidden="true" tabindex="-1"></a>.define NAME value   <span class="co">; longer spelling, same effect</span></span>
+<span id="cb9-6"><a href="#cb9-6" aria-hidden="true" tabindex="-1"></a>#define NAME value   <span class="co">; identical</span></span>
+<span id="cb9-7"><a href="#cb9-7" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb9-8"><a href="#cb9-8" aria-hidden="true" tabindex="-1"></a>.undef NAME          <span class="co">; remove a definition</span></span>
+<span id="cb9-9"><a href="#cb9-9" aria-hidden="true" tabindex="-1"></a>#undef NAME          <span class="co">; identical</span></span></code></pre></div>
+<p>Notes: - <code>cpu</code> is a reserved name — use <code>.cpu</code>
+to set it, not <code>.def cpu</code>. - Redefining the same name is an
+error; the first definition wins. - <code>.undef</code> removes the
+preprocessor definition for later conditionals and <code>$NAME</code>
+substitutions, not the assembler-visible constant. Use unique names
+rather than redefining an assembler constant after <code>.undef</code>.
+- Preprocessor definitions are processed in source order, including
+those in invoked macros and included files. - A <code>.def</code>
+without a value defaults to <code>1</code>.</p>
+<h3 id="conditionals">Conditionals</h3>
+<p>All conditional directives accept either a <code>.</code> or
+<code>#</code> prefix. All keywords are case-insensitive.</p>
+<h4 id="existence-tests">Existence tests</h4>
+<div class="sourceCode" id="cb10"><pre class="sourceCode asm"><code class="sourceCode fasm"><span id="cb10-1"><a href="#cb10-1" aria-hidden="true" tabindex="-1"></a>.ifdef  NAME         <span class="co">; assemble block if NAME has been .def&#39;d</span></span>
+<span id="cb10-2"><a href="#cb10-2" aria-hidden="true" tabindex="-1"></a>.ifndef NAME         <span class="co">; assemble block if NAME has NOT been .def&#39;d</span></span></code></pre></div>
+<h4 id="expression-test">Expression test</h4>
+<div class="sourceCode" id="cb11"><pre class="sourceCode asm"><code class="sourceCode fasm"><span id="cb11-1"><a href="#cb11-1" aria-hidden="true" tabindex="-1"></a>.<span class="pp">if</span> expression       <span class="co">; assemble block if expression evaluates to non-zero</span></span></code></pre></div>
+<h4 id="chaining-and-else">Chaining and else</h4>
+<div class="sourceCode" id="cb12"><pre class="sourceCode asm"><code class="sourceCode fasm"><span id="cb12-1"><a href="#cb12-1" aria-hidden="true" tabindex="-1"></a>.elif  expression    <span class="co">; else-if</span></span>
+<span id="cb12-2"><a href="#cb12-2" aria-hidden="true" tabindex="-1"></a>.<span class="pp">else</span>                <span class="co">; unconditional else branch</span></span></code></pre></div>
+<h4 id="closing">Closing</h4>
+<div class="sourceCode" id="cb13"><pre class="sourceCode asm"><code class="sourceCode fasm"><span id="cb13-1"><a href="#cb13-1" aria-hidden="true" tabindex="-1"></a>.endif               <span class="co">; end the conditional block</span></span></code></pre></div>
+<h4 id="full-example">Full example</h4>
+<div class="sourceCode" id="cb14"><pre class="sourceCode asm"><code class="sourceCode fasm"><span id="cb14-1"><a href="#cb14-1" aria-hidden="true" tabindex="-1"></a>.def PLATFORM <span class="dv">2</span></span>
+<span id="cb14-2"><a href="#cb14-2" aria-hidden="true" tabindex="-1"></a>.def DEBUG</span>
+<span id="cb14-3"><a href="#cb14-3" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb14-4"><a href="#cb14-4" aria-hidden="true" tabindex="-1"></a>.ifdef DEBUG</span>
+<span id="cb14-5"><a href="#cb14-5" aria-hidden="true" tabindex="-1"></a>    <span class="bu">nop</span>             <span class="co">; only assembled when DEBUG is defined</span></span>
+<span id="cb14-6"><a href="#cb14-6" aria-hidden="true" tabindex="-1"></a>.endif</span>
+<span id="cb14-7"><a href="#cb14-7" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb14-8"><a href="#cb14-8" aria-hidden="true" tabindex="-1"></a>.<span class="pp">if</span> PLATFORM <span class="op">==</span> <span class="dv">1</span></span>
+<span id="cb14-9"><a href="#cb14-9" aria-hidden="true" tabindex="-1"></a>    lda <span class="op">#$</span><span class="bn">01</span></span>
+<span id="cb14-10"><a href="#cb14-10" aria-hidden="true" tabindex="-1"></a>.elif PLATFORM <span class="op">==</span> <span class="dv">2</span></span>
+<span id="cb14-11"><a href="#cb14-11" aria-hidden="true" tabindex="-1"></a>    lda <span class="op">#$</span><span class="bn">02</span></span>
+<span id="cb14-12"><a href="#cb14-12" aria-hidden="true" tabindex="-1"></a>.<span class="pp">else</span></span>
+<span id="cb14-13"><a href="#cb14-13" aria-hidden="true" tabindex="-1"></a>    lda <span class="op">#$</span>FF</span>
+<span id="cb14-14"><a href="#cb14-14" aria-hidden="true" tabindex="-1"></a>.endif</span></code></pre></div>
+<h4 id="rules-and-errors">Rules and errors</h4>
+<ul>
+<li><code>.elif</code> / <code>.else</code> after a <code>.else</code>
+is an error.</li>
+<li><code>.elif</code> / <code>.else</code> / <code>.endif</code> with
+no matching <code>.if</code> is an error.</li>
+<li>Nesting is supported up to 64 levels.</li>
+</ul>
+<h3 id="conditional-expressions">Conditional Expressions</h3>
+<p><code>.if</code> and <code>.elif</code> evaluate a full numeric
+expression.</p>
+<h4 id="defined-function"><code>defined()</code> function</h4>
+<div class="sourceCode" id="cb15"><pre class="sourceCode asm"><code class="sourceCode fasm"><span id="cb15-1"><a href="#cb15-1" aria-hidden="true" tabindex="-1"></a>.<span class="pp">if</span> <span class="op">defined(</span>NAME<span class="op">)</span>    <span class="co">; 1 if NAME has been .def&#39;d, 0 otherwise</span></span>
+<span id="cb15-2"><a href="#cb15-2" aria-hidden="true" tabindex="-1"></a>.<span class="pp">if</span> <span class="op">!defined(</span>NAME<span class="op">)</span>   <span class="co">; inverse</span></span></code></pre></div>
+<h4 id="operators-highest-precedence-first">Operators (highest
+precedence first)</h4>
+<table>
+<thead>
+<tr class="header">
+<th>Operator</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td><code>!</code> <code>~</code> <code>-</code> <code>+</code></td>
+<td>Unary logical NOT, bitwise NOT, negate, identity</td>
+</tr>
+<tr class="even">
+<td><code>&lt;</code> <code>&gt;</code></td>
+<td>Unary low byte / high byte</td>
+</tr>
+<tr class="odd">
+<td><code>*</code> <code>/</code> <code>%</code></td>
+<td>Multiply, divide, modulo</td>
+</tr>
+<tr class="even">
+<td><code>+</code> <code>-</code></td>
+<td>Add, subtract</td>
+</tr>
+<tr class="odd">
+<td><code>&lt;&lt;</code> <code>&gt;&gt;</code></td>
+<td>Shift left, shift right</td>
+</tr>
+<tr class="even">
+<td><code>&amp;</code></td>
+<td>Bitwise AND</td>
+</tr>
+<tr class="odd">
+<td><code>^</code></td>
+<td>Bitwise XOR</td>
+</tr>
+<tr class="even">
+<td><code>\|</code></td>
+<td>Bitwise OR</td>
+</tr>
+<tr class="odd">
+<td><code>==</code> <code>!=</code> <code>&lt;</code> <code>&gt;</code>
+<code>&lt;=</code> <code>&gt;=</code></td>
+<td>Comparison (result 0 or 1)</td>
+</tr>
+<tr class="even">
+<td><code>&amp;&amp;</code></td>
+<td>Logical AND</td>
+</tr>
+<tr class="odd">
+<td><code>\|\|</code></td>
+<td>Logical OR</td>
+</tr>
+</tbody>
+</table>
+<p>Natural-language aliases: <code>.or</code>, <code>.and</code>,
+<code>.not</code> (also without dot).</p>
+<h4 id="cpu-type-in-conditionals">CPU type in conditionals</h4>
+<table>
+<thead>
+<tr class="header">
+<th><code>.cpu</code> setting</th>
+<th><code>cpu</code> value</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td><code>6502</code></td>
+<td><code>6502</code></td>
+</tr>
+<tr class="even">
+<td><code>6502u</code></td>
+<td><code>6502u</code></td>
+</tr>
+<tr class="odd">
+<td><code>65c02</code></td>
+<td><code>6503</code></td>
+</tr>
+<tr class="even">
+<td><code>65816</code></td>
+<td><code>65816</code></td>
+</tr>
+</tbody>
+</table>
+<div class="sourceCode" id="cb16"><pre class="sourceCode asm"><code class="sourceCode fasm"><span id="cb16-1"><a href="#cb16-1" aria-hidden="true" tabindex="-1"></a>.cpu <span class="dv">65</span><span class="er">c02</span></span>
+<span id="cb16-2"><a href="#cb16-2" aria-hidden="true" tabindex="-1"></a>.<span class="pp">if</span> cpu <span class="op">==</span> <span class="dv">6503</span>      <span class="co">; 65C02 uses numeric value 6503</span></span>
+<span id="cb16-3"><a href="#cb16-3" aria-hidden="true" tabindex="-1"></a>    stz <span class="op">$</span><span class="bn">00</span></span>
+<span id="cb16-4"><a href="#cb16-4" aria-hidden="true" tabindex="-1"></a>.endif</span></code></pre></div>
+<h3 id="procedures-and-scopes">Procedures and Scopes</h3>
+<div class="sourceCode" id="cb17"><pre class="sourceCode asm"><code class="sourceCode fasm"><span id="cb17-1"><a href="#cb17-1" aria-hidden="true" tabindex="-1"></a>.<span class="bu">proc</span> name          <span class="co">; begin procedure — labels inside are local to name</span></span>
+<span id="cb17-2"><a href="#cb17-2" aria-hidden="true" tabindex="-1"></a>    <span class="fu">local_label:</span>    <span class="co">; accessible as name::local_label from outside</span></span>
+<span id="cb17-3"><a href="#cb17-3" aria-hidden="true" tabindex="-1"></a>.endproc</span>
+<span id="cb17-4"><a href="#cb17-4" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb17-5"><a href="#cb17-5" aria-hidden="true" tabindex="-1"></a>.scope name         <span class="co">; select an enclosing namespace for @local labels</span></span>
+<span id="cb17-6"><a href="#cb17-6" aria-hidden="true" tabindex="-1"></a>.endscope</span></code></pre></div>
+<h3 id="local-labels">Local Labels</h3>
+<p>Labels beginning with <code>@</code> are local to the surrounding
+<code>.proc</code>, nearest named <code>.scope</code>, or the preceding
+global label. Leaving a nested scope restores the enclosing local-label
+context. Ordinary labels in a procedure can be referenced externally as
+<code>procedure::label</code>; ordinary labels in a named scope outside
+a procedure remain global.</p>
+<div class="sourceCode" id="cb18"><pre class="sourceCode asm"><code class="sourceCode fasm"><span id="cb18-1"><a href="#cb18-1" aria-hidden="true" tabindex="-1"></a>.<span class="bu">proc</span> myroutine</span>
+<span id="cb18-2"><a href="#cb18-2" aria-hidden="true" tabindex="-1"></a>@loop<span class="op">:</span></span>
+<span id="cb18-3"><a href="#cb18-3" aria-hidden="true" tabindex="-1"></a>    DEX</span>
+<span id="cb18-4"><a href="#cb18-4" aria-hidden="true" tabindex="-1"></a>    BNE <span class="fu">@</span><span class="er">l</span>oop</span>
+<span id="cb18-5"><a href="#cb18-5" aria-hidden="true" tabindex="-1"></a>.endproc</span></code></pre></div>
+<h3 id="macros">Macros</h3>
+<div class="sourceCode" id="cb19"><pre class="sourceCode asm"><code class="sourceCode fasm"><span id="cb19-1"><a href="#cb19-1" aria-hidden="true" tabindex="-1"></a>.<span class="pp">macro</span> MYMACRO arg1<span class="op">,</span> arg2</span>
+<span id="cb19-2"><a href="#cb19-2" aria-hidden="true" tabindex="-1"></a>    LDA arg1</span>
+<span id="cb19-3"><a href="#cb19-3" aria-hidden="true" tabindex="-1"></a>    STA arg2</span>
+<span id="cb19-4"><a href="#cb19-4" aria-hidden="true" tabindex="-1"></a>.endmacro</span>
+<span id="cb19-5"><a href="#cb19-5" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb19-6"><a href="#cb19-6" aria-hidden="true" tabindex="-1"></a>    MYMACRO <span class="op">$</span><span class="bn">10</span><span class="op">,</span> <span class="op">$</span><span class="bn">20</span>    <span class="co">; invoke macro</span></span></code></pre></div>
+<h3 id="repeat">Repeat</h3>
+<div class="sourceCode" id="cb20"><pre class="sourceCode asm"><code class="sourceCode fasm"><span id="cb20-1"><a href="#cb20-1" aria-hidden="true" tabindex="-1"></a>.<span class="pp">repeat</span> <span class="dv">4</span></span>
+<span id="cb20-2"><a href="#cb20-2" aria-hidden="true" tabindex="-1"></a>    <span class="bu">NOP</span></span>
+<span id="cb20-3"><a href="#cb20-3" aria-hidden="true" tabindex="-1"></a>.endrepeat</span></code></pre></div>
+<p>Repeats the enclosed block N times (N must be a resolved preprocessor
+integer, 0–65536). Repeats may be nested and may invoke macros. Each
+iteration is preprocessed in source order; a zero-count repeat does not
+read its includes. Macro bodies are processed when called, not when
+defined. Conditionals and macro/repeat blocks must be balanced within
+their file or expanded body.</p>
+<h3 id="include">Include</h3>
+<div class="sourceCode" id="cb21"><pre class="sourceCode asm"><code class="sourceCode fasm"><span id="cb21-1"><a href="#cb21-1" aria-hidden="true" tabindex="-1"></a>.<span class="bu">include</span> <span class="st">&quot;filename.asm&quot;</span>     <span class="co">; include relative to the current file&#39;s directory</span></span></code></pre></div>
+<p>Includes another source file. The path is resolved relative to the
+directory of the <strong>current</strong> file.</p>
+<div class="sourceCode" id="cb22"><pre class="sourceCode asm"><code class="sourceCode fasm"><span id="cb22-1"><a href="#cb22-1" aria-hidden="true" tabindex="-1"></a>.includeroot <span class="st">&quot;directory/&quot;</span>   <span class="co">; set the root include search directory (root file only)</span></span></code></pre></div>
+<p><code>.includeroot</code> sets a base directory that subsequent
+<code>.include</code> directives will search when the path has no
+directory separator. May only appear in the root file.</p>
+<p>For multi-file projects, place <code>.pragma once</code> at the top
+of each included file so it is safe to include from multiple places
+without double-assembling:</p>
+<div class="sourceCode" id="cb23"><pre class="sourceCode asm"><code class="sourceCode fasm"><span id="cb23-1"><a href="#cb23-1" aria-hidden="true" tabindex="-1"></a><span class="co">; io.asm</span></span>
+<span id="cb23-2"><a href="#cb23-2" aria-hidden="true" tabindex="-1"></a>.pragma once</span>
+<span id="cb23-3"><a href="#cb23-3" aria-hidden="true" tabindex="-1"></a>.<span class="bu">include</span> <span class="st">&quot;definitions.asm&quot;</span></span>
+<span id="cb23-4"><a href="#cb23-4" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb23-5"><a href="#cb23-5" aria-hidden="true" tabindex="-1"></a><span class="co">; ... io routines ...</span></span></code></pre></div>
+<p>Binary imports (<code>.incbin &quot;file.bin&quot;, offset, length</code>) also
+resolve relative to the current source file. The offset and length must
+be nonnegative resolved integers within the file; excess arguments or
+invalid slices are rejected. A reserve fill must be a byte (0–255).
+Includes are expanded only when their directive is active. For
+example:</p>
+<div class="sourceCode" id="cb24"><pre class="sourceCode asm"><code class="sourceCode fasm"><span id="cb24-1"><a href="#cb24-1" aria-hidden="true" tabindex="-1"></a>.<span class="pp">if</span> cpu <span class="op">==</span> <span class="dv">6502</span></span>
+<span id="cb24-2"><a href="#cb24-2" aria-hidden="true" tabindex="-1"></a>    .<span class="bu">include</span> <span class="st">&quot;nmos.asm&quot;</span></span>
+<span id="cb24-3"><a href="#cb24-3" aria-hidden="true" tabindex="-1"></a>.<span class="pp">else</span></span>
+<span id="cb24-4"><a href="#cb24-4" aria-hidden="true" tabindex="-1"></a>    .<span class="bu">include</span> <span class="st">&quot;other.asm&quot;</span></span>
+<span id="cb24-5"><a href="#cb24-5" aria-hidden="true" tabindex="-1"></a>.endif</span></code></pre></div>
+<p>Only the selected file needs to exist. Both <code>#include</code> and
+<code>.include</code> work. An include within a macro is resolved
+relative to the <strong>invoking</strong> file. Errors in included
+source identify that file and line; errors in generated macro statements
+identify the invocation line. <code>.pragma once</code> takes effect
+only when it is reached in an active branch. In maintainable sources,
+keep conditionals balanced in each file rather than spanning an include
+boundary.</p>
+<h3 id="assertions-and-diagnostics">Assertions and Diagnostics</h3>
+<div class="sourceCode" id="cb25"><pre class="sourceCode asm"><code class="sourceCode fasm"><span id="cb25-1"><a href="#cb25-1" aria-hidden="true" tabindex="-1"></a>.<span class="pp">assert</span> condition<span class="op">,</span> <span class="st">&quot;message&quot;</span>    <span class="co">; halt assembly with message if condition is false</span></span>
+<span id="cb25-2"><a href="#cb25-2" aria-hidden="true" tabindex="-1"></a>.<span class="pp">assert</span> condition<span class="op">,</span> warning<span class="op">,</span> <span class="st">&quot;message&quot;</span> <span class="co">; warn if condition is false</span></span>
+<span id="cb25-3"><a href="#cb25-3" aria-hidden="true" tabindex="-1"></a>.error <span class="st">&quot;message&quot;</span>                <span class="co">; always emit an error</span></span>
+<span id="cb25-4"><a href="#cb25-4" aria-hidden="true" tabindex="-1"></a>.warning <span class="st">&quot;message&quot;</span>              <span class="co">; always emit a warning</span></span></code></pre></div>
+<hr />
+<h2 id="expression-syntax">Expression Syntax</h2>
+<p>Expressions can appear anywhere a value is expected.</p>
+<h3 id="number-literals">Number Literals</h3>
+<table>
+<thead>
+<tr class="header">
+<th>Format</th>
+<th>Example</th>
+<th>Notes</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>Decimal</td>
+<td><code>255</code></td>
+<td>Plain integer</td>
+</tr>
+<tr class="even">
+<td>Hex</td>
+<td><code>$FF</code> or <code>&amp;FF</code></td>
+<td>Both forms accepted</td>
+</tr>
+<tr class="odd">
+<td>Binary</td>
+<td><code>%11001100</code></td>
+<td></td>
+</tr>
+<tr class="even">
+<td>Character</td>
+<td><code>&#39;A&#39;</code></td>
+<td>ASCII value of character</td>
+</tr>
+</tbody>
+</table>
+<h3 id="operators">Operators</h3>
+<table>
+<thead>
+<tr class="header">
+<th>Operator</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td><code>+</code> <code>-</code> <code>*</code> <code>/</code></td>
+<td>Arithmetic</td>
+</tr>
+<tr class="even">
+<td><code>%</code></td>
+<td>Modulo</td>
+</tr>
+<tr class="odd">
+<td><code>&lt;&lt;</code> <code>&gt;&gt;</code></td>
+<td>Bit shift left / right</td>
+</tr>
+<tr class="even">
+<td><code>&amp;</code> <code>\|</code> <code>^</code></td>
+<td>Bitwise AND, OR, XOR</td>
+</tr>
+<tr class="odd">
+<td><code>~</code></td>
+<td>Bitwise NOT (unary)</td>
+</tr>
+<tr class="even">
+<td><code>==</code> <code>!=</code> <code>&lt;</code> <code>&gt;</code>
+<code>&lt;=</code> <code>&gt;=</code></td>
+<td>Comparison (result is 0 or 1)</td>
+</tr>
+<tr class="odd">
+<td><code>&amp;&amp;</code> <code>\|\|</code> <code>!</code></td>
+<td>Logical AND, OR, NOT</td>
+</tr>
+<tr class="even">
+<td><code>(</code> <code>)</code></td>
+<td>Grouping</td>
+</tr>
+</tbody>
+</table>
+<h3 id="special-symbols">Special Symbols</h3>
+<table>
+<thead>
+<tr class="header">
+<th>Symbol</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td><code>*</code> or <code>.</code></td>
+<td>Current program counter</td>
+</tr>
+<tr class="even">
+<td><code>&lt;expr</code></td>
+<td>Low byte of expression (bits 0–7)</td>
+</tr>
+<tr class="odd">
+<td><code>&gt;expr</code></td>
+<td>High byte of expression (bits 8–15)</td>
+</tr>
+<tr class="even">
+<td><code>.lobyte(expr)</code></td>
+<td>Low byte of expression</td>
+</tr>
+<tr class="odd">
+<td><code>.hibyte(expr)</code></td>
+<td>High byte of expression</td>
+</tr>
+<tr class="even">
+<td><code>.bankbyte(expr)</code></td>
+<td>Bank byte (bits 16–23)</td>
+</tr>
+</tbody>
+</table>
+<h3 id="examples">Examples</h3>
+<div class="sourceCode" id="cb26"><pre class="sourceCode asm"><code class="sourceCode fasm"><span id="cb26-1"><a href="#cb26-1" aria-hidden="true" tabindex="-1"></a>block_start <span class="op">=</span> <span class="op">*</span>             <span class="co">; capture current PC</span></span>
+<span id="cb26-2"><a href="#cb26-2" aria-hidden="true" tabindex="-1"></a>LDA <span class="op">#&lt;</span>address               <span class="co">; low byte of address</span></span>
+<span id="cb26-3"><a href="#cb26-3" aria-hidden="true" tabindex="-1"></a>LDA <span class="op">#&gt;</span>address               <span class="co">; high byte of address</span></span>
+<span id="cb26-4"><a href="#cb26-4" aria-hidden="true" tabindex="-1"></a>LDA <span class="op">#(</span>end<span class="op">-</span>start<span class="op">)</span>            <span class="co">; length of a region</span></span>
+<span id="cb26-5"><a href="#cb26-5" aria-hidden="true" tabindex="-1"></a>patch_target <span class="op">=</span> <span class="op">*</span> <span class="op">+</span> <span class="dv">1</span>        <span class="co">; address of next instruction&#39;s operand byte</span></span></code></pre></div>
+<hr />
+<h2 id="addressing-modes">Addressing Modes</h2>
+<h3 id="modes">6502 Modes</h3>
+<table>
+<thead>
+<tr class="header">
+<th>Mode</th>
+<th>Syntax</th>
+<th>Example</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>Implied</td>
+<td>—</td>
+<td><code>CLC</code></td>
+</tr>
+<tr class="even">
+<td>Accumulator</td>
+<td><code>A</code></td>
+<td><code>LSR A</code> or just <code>LSR</code></td>
+</tr>
+<tr class="odd">
+<td>Immediate</td>
+<td><code>#value</code></td>
+<td><code>LDA #$FF</code></td>
+</tr>
+<tr class="even">
+<td>Zero page</td>
+<td><code>$addr</code> (0..255)</td>
+<td><code>LDA $10</code></td>
+</tr>
+<tr class="odd">
+<td>Zero page, X</td>
+<td><code>$addr,X</code></td>
+<td><code>LDA $10,X</code></td>
+</tr>
+<tr class="even">
+<td>Zero page, Y</td>
+<td><code>$addr,Y</code></td>
+<td><code>LDX $10,Y</code></td>
+</tr>
+<tr class="odd">
+<td>Absolute</td>
+<td><code>$addr</code> (256+)</td>
+<td><code>LDA $1000</code></td>
+</tr>
+<tr class="even">
+<td>Absolute, X</td>
+<td><code>$addr,X</code></td>
+<td><code>LDA $1000,X</code></td>
+</tr>
+<tr class="odd">
+<td>Absolute, Y</td>
+<td><code>$addr,Y</code></td>
+<td><code>LDA $1000,Y</code></td>
+</tr>
+<tr class="even">
+<td>Indirect</td>
+<td><code>($addr)</code></td>
+<td><code>JMP ($FFFC)</code></td>
+</tr>
+<tr class="odd">
+<td>(Indirect, X)</td>
+<td><code>($addr,X)</code></td>
+<td><code>LDA ($10,X)</code></td>
+</tr>
+<tr class="even">
+<td>(Indirect), Y</td>
+<td><code>($addr),Y</code></td>
+<td><code>LDA ($10),Y</code></td>
+</tr>
+<tr class="odd">
+<td>Relative</td>
+<td>label</td>
+<td><code>BNE loop</code></td>
+</tr>
+</tbody>
+</table>
+<h3 id="c02-additional-modes">65C02 Additional Modes</h3>
+<table>
+<thead>
+<tr class="header">
+<th>Mode</th>
+<th>Syntax</th>
+<th>Example</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>Zero page indirect</td>
+<td><code>($addr)</code></td>
+<td><code>LDA ($10)</code></td>
+</tr>
+<tr class="even">
+<td>Absolute indexed indirect</td>
+<td><code>($addr,X)</code></td>
+<td><code>JMP ($1000,X)</code></td>
+</tr>
+<tr class="odd">
+<td>Relative (always)</td>
+<td>label</td>
+<td><code>BRA target</code></td>
+</tr>
+</tbody>
+</table>
+<h3 id="additional-modes">65816 Additional Modes</h3>
+<table>
+<thead>
+<tr class="header">
+<th>Mode</th>
+<th>Syntax</th>
+<th>Example</th>
+<th>Notes</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>Absolute long</td>
+<td><code>$AABBCC</code></td>
+<td><code>LDA $018000</code></td>
+<td>24-bit address</td>
+</tr>
+<tr class="even">
+<td>Absolute long, X</td>
+<td><code>$AABBCC,X</code></td>
+<td><code>LDA $018000,X</code></td>
+<td></td>
+</tr>
+<tr class="odd">
+<td>Direct page indirect long</td>
+<td><code>[$dp]</code></td>
+<td><code>LDA [$20]</code></td>
+<td></td>
+</tr>
+<tr class="even">
+<td>Direct page indirect long, Y</td>
+<td><code>[$dp],Y</code></td>
+<td><code>LDA [$20],Y</code></td>
+<td></td>
+</tr>
+<tr class="odd">
+<td>Stack relative</td>
+<td><code>offset,S</code></td>
+<td><code>LDA 3,S</code></td>
+<td></td>
+</tr>
+<tr class="even">
+<td>Stack relative indirect, Y</td>
+<td><code>(offset,S),Y</code></td>
+<td><code>LDA (3,S),Y</code></td>
+<td></td>
+</tr>
+<tr class="odd">
+<td>Long relative</td>
+<td>label</td>
+<td><code>BRL target</code></td>
+<td>16-bit relative</td>
+</tr>
+<tr class="even">
+<td>Block move</td>
+<td><code>src,dst</code></td>
+<td><code>MVN $01,$02</code></td>
+<td>Integer bank numbers 0–255</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2 id="support">65816 Support</h2>
+<p>Enable 65816 mode with <code>.cpu 65816</code>. The 65816 is fully
+backwards-compatible with 6502 and 65C02.</p>
+<h3 id="native-mode">Native Mode</h3>
+<div class="sourceCode" id="cb27"><pre class="sourceCode asm"><code class="sourceCode fasm"><span id="cb27-1"><a href="#cb27-1" aria-hidden="true" tabindex="-1"></a>    <span class="bu">CLC</span></span>
+<span id="cb27-2"><a href="#cb27-2" aria-hidden="true" tabindex="-1"></a>    XCE             <span class="co">; switch to native mode</span></span>
+<span id="cb27-3"><a href="#cb27-3" aria-hidden="true" tabindex="-1"></a>    <span class="bu">REP</span> #$30        <span class="co">; 16-bit accumulator and index registers</span></span></code></pre></div>
+<h3 id="register-width">Register Width</h3>
+<table>
+<thead>
+<tr class="header">
+<th>Instruction</th>
+<th>Effect</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td><code>REP #$20</code></td>
+<td>M=0 — accumulator is 16-bit</td>
+</tr>
+<tr class="even">
+<td><code>SEP #$20</code></td>
+<td>M=1 — accumulator is 8-bit (default)</td>
+</tr>
+<tr class="odd">
+<td><code>REP #$10</code></td>
+<td>X=0 — index registers are 16-bit</td>
+</tr>
+<tr class="even">
+<td><code>SEP #$10</code></td>
+<td>X=1 — index registers are 8-bit (default)</td>
+</tr>
+<tr class="odd">
+<td><code>REP #$30</code></td>
+<td>Both 16-bit</td>
+</tr>
+<tr class="even">
+<td><code>SEP #$30</code></td>
+<td>Both 8-bit</td>
+</tr>
+</tbody>
+</table>
+<p>The assembler tracks <code>REP</code>/<code>SEP</code> integer
+expressions and source-order <code>CLC</code>/<code>SEC</code> followed
+by <code>XCE</code>. At reset it assumes emulation mode, where REP
+cannot widen registers. Define mask constants before use. For
+example:</p>
+<div class="sourceCode" id="cb28"><pre class="sourceCode asm"><code class="sourceCode fasm"><span id="cb28-1"><a href="#cb28-1" aria-hidden="true" tabindex="-1"></a>    WIDE <span class="op">=</span> <span class="op">$</span><span class="bn">30</span></span>
+<span id="cb28-2"><a href="#cb28-2" aria-hidden="true" tabindex="-1"></a>    <span class="bu">CLC</span></span>
+<span id="cb28-3"><a href="#cb28-3" aria-hidden="true" tabindex="-1"></a>    XCE</span>
+<span id="cb28-4"><a href="#cb28-4" aria-hidden="true" tabindex="-1"></a>    <span class="bu">REP</span> #WIDE</span>
+<span id="cb28-5"><a href="#cb28-5" aria-hidden="true" tabindex="-1"></a>    LDA <span class="op">#$</span><span class="bn">1234</span></span>
+<span id="cb28-6"><a href="#cb28-6" aria-hidden="true" tabindex="-1"></a>    SEC</span>
+<span id="cb28-7"><a href="#cb28-7" aria-hidden="true" tabindex="-1"></a>    XCE</span>
+<span id="cb28-8"><a href="#cb28-8" aria-hidden="true" tabindex="-1"></a>    LDA <span class="op">#$</span><span class="bn">12</span></span></code></pre></div>
+<p>This is source-order tracking, not control-flow analysis. Use
+<code>.longa on/off</code> and <code>.longi on/off</code> to assert
+runtime widths after control-flow joins, calls, or status changes that
+cannot be inferred (such as PLP). Unknown immediate widths after
+ambiguous mode/status changes produce an error rather than silently
+emitting the wrong number of bytes. A directive enabling a 16-bit width
+also asserts native mode; it does not change the CPU at runtime.</p>
+<p><code>BRK #$42</code> explicitly emits the two-byte BRK/signature
+instruction on all CPUs. Bare <code>BRK</code> continues to emit one
+byte for existing programs; supply a padding or signature byte manually
+if needed. The disassembler presents both bytes because RTI resumes
+after the signature. BRL and PER accept any 16-bit target within the
+current program bank, including bank-offset wraparound.</p>
+<h3 id="long-addressing">Long Addressing</h3>
+<div class="sourceCode" id="cb29"><pre class="sourceCode asm"><code class="sourceCode fasm"><span id="cb29-1"><a href="#cb29-1" aria-hidden="true" tabindex="-1"></a>    LDA <span class="op">$</span><span class="bn">018000</span>         <span class="co">; 24-bit address: bank 1, offset $8000</span></span>
+<span id="cb29-2"><a href="#cb29-2" aria-hidden="true" tabindex="-1"></a>    JSL <span class="op">$</span><span class="bn">019000</span>         <span class="co">; call subroutine in bank 1</span></span>
+<span id="cb29-3"><a href="#cb29-3" aria-hidden="true" tabindex="-1"></a>    RTL                 <span class="co">; return from long subroutine</span></span>
+<span id="cb29-4"><a href="#cb29-4" aria-hidden="true" tabindex="-1"></a>    BRL far_label       <span class="co">; ±32KB relative branch</span></span></code></pre></div>
+<h3 id="block-move">Block Move</h3>
+<div class="sourceCode" id="cb30"><pre class="sourceCode asm"><code class="sourceCode fasm"><span id="cb30-1"><a href="#cb30-1" aria-hidden="true" tabindex="-1"></a>    <span class="bu">CLC</span></span>
+<span id="cb30-2"><a href="#cb30-2" aria-hidden="true" tabindex="-1"></a>    XCE</span>
+<span id="cb30-3"><a href="#cb30-3" aria-hidden="true" tabindex="-1"></a>    <span class="bu">REP</span> #$30</span>
+<span id="cb30-4"><a href="#cb30-4" aria-hidden="true" tabindex="-1"></a>    LDA <span class="op">#$</span><span class="bn">00FF</span>          <span class="co">; count-1</span></span>
+<span id="cb30-5"><a href="#cb30-5" aria-hidden="true" tabindex="-1"></a>    LDX <span class="op">#$</span><span class="bn">2000</span>          <span class="co">; source offset</span></span>
+<span id="cb30-6"><a href="#cb30-6" aria-hidden="true" tabindex="-1"></a>    LDY <span class="op">#$</span><span class="bn">1000</span>          <span class="co">; destination offset</span></span>
+<span id="cb30-7"><a href="#cb30-7" aria-hidden="true" tabindex="-1"></a>    MVN <span class="op">$</span><span class="bn">02</span><span class="op">,$</span><span class="bn">01</span>         <span class="co">; move bank $02 → bank $01</span></span></code></pre></div>
+<hr />
+<h2 id="code-folding">Code Folding</h2>
+<p>Code folding hides blocks of comment lines or macro definitions,
+replacing them with a summary line. The file is always saved in fully
+unfolded form.</p>
+<h3 id="what-can-be-folded">What Can Be Folded</h3>
+<ul>
+<li><strong>Comment blocks</strong> — consecutive comment-only lines
+(<code>;</code> or <code>//</code>)</li>
+<li><strong>Macro definitions</strong> — from <code>.macro</code> to
+<code>.endmacro</code></li>
+</ul>
+<h3 id="toggling">Toggling</h3>
+<p><strong>GTK:</strong> Click the line number of a fold-start line, or
+press <strong>Ctrl+]</strong> with the cursor on that line.</p>
+<p><strong>TUI:</strong> Press <strong>Ctrl+]</strong> with the cursor
+on the first line of a foldable block.</p>
+<h3 id="enabledisable-all">Enable/Disable All</h3>
+<p><strong>GTK — Preferences → Fold:</strong></p>
+<ul>
+<li><strong>Fold Comments</strong> / <strong>Unfold
+Comments</strong></li>
+<li><strong>Fold Macros</strong> / <strong>Unfold Macros</strong></li>
+</ul>
+<hr />
+<h2 id="memory-viewer-1">Memory Viewer</h2>
+<p><strong>Assembly → Memory Viewer</strong> (Ctrl+M) opens the last
+successfully assembled image for the active source tab. Each tab has its
+own image and viewer. 6502/65C02 use four-digit addresses; 65816 uses
+six-digit physical addresses from <code>000000</code> through
+<code>FFFFFF</code>.</p>
+<h3 id="navigation-1">Navigation</h3>
+<ul>
+<li><strong>Bank</strong> (65816 only) — select one of the 256 banks; an
+asterisk marks a bank occupied when the viewer opened. Unallocated banks
+display zeroes.</li>
+<li><strong>F1</strong>, hexadecimal address, <strong>Enter</strong> —
+go to the address (e.g. <code>018000</code> for bank 01, address
+8000).</li>
+<li><strong>Left / Right</strong> — move one byte; <strong>Up /
+Down</strong> — move one row or instruction.</li>
+<li><strong>Page Up / Page Down</strong> — move 256 bytes.</li>
+<li><strong>Ctrl+Home / Ctrl+End</strong> — jump to the lowest/highest
+physical address.</li>
+<li>65816 navigation crosses banks and stops at the ends of the 24-bit
+address space.</li>
+</ul>
+<h3 id="display-and-editing">Display and editing</h3>
+<p><strong>Tab</strong> cycles HEX, DISASM, ASCII and BYTES.
+<strong>End</strong> toggles hex/ASCII entry outside disassembly; click
+a byte to select it. The disassembly shows up to four instruction bytes
+for the 65816. Unwritten bytes and incomplete instructions are displayed
+as raw bytes in disassembly. The 65816 <strong>16-bit A</strong> and
+<strong>16-bit X/Y</strong> controls set static disassembly assumptions;
+they do not track runtime changes to M/X/E.</p>
+<p>On closing an edited viewer choose Keep or Discard. Keep updates only
+that tab’s in-memory image, not source files or the existing listing’s
+binary export snapshot. Reassembly replaces that image with newly
+assembled bytes. Close the viewer before closing or reassembling its
+source tab.</p>
+<p>The Memory Map and assembled-ROM loading support all 256 banks. The
+assembler snapshot, not separately edited Memory Viewer bytes, is
+loaded. —</p>
+<h2 id="simulator">Simulator</h2>
+<p>The GTK editor includes an integrated 6502/65C02/65816 simulator. Use
+<strong>Assembly → Assemble &amp; Emulate</strong> to assemble the
+source and open the emulator. Editor F5 checks source; simulator F5
+starts or resumes execution. See <strong>Help → Emulated
+Hardware</strong> for the supported CPU families and peripheral
+capabilities and <strong>Help → Source Profile Guide</strong> for
+configuration examples.</p>
+<h3 id="toolbar">Toolbar</h3>
+<table>
+<colgroup>
+<col style="width: 50%" />
+<col style="width: 50%" />
+</colgroup>
+<thead>
+<tr class="header">
+<th>Control</th>
+<th>Action</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>Run (F5)</td>
+<td>Start or resume execution</td>
+</tr>
+<tr class="even">
+<td>Stop (F6)</td>
+<td>Pause execution, including a blocked console read</td>
+</tr>
+<tr class="odd">
+<td>Step (F7)</td>
+<td>Execute one instruction; stepping past a breakpoint is
+supported</td>
+</tr>
+<tr class="even">
+<td>Reset (Ctrl+R)</td>
+<td>Reset the CPU, clear the console and leave execution paused</td>
+</tr>
+<tr class="odd">
+<td>Reset Hardware</td>
+<td>Pause and reset All, VIA1, VIA2, ACIA or SD Card independently;
+preserve CPU state and RAM/ROM</td>
+</tr>
+<tr class="even">
+<td>Reload ROM</td>
+<td>Reload the latest successfully assembled binary and reset the CPU
+without closing the simulator</td>
+</tr>
+<tr class="odd">
+<td>Speed</td>
+<td>Fixed Hz, kHz or MHz, or MAX</td>
+</tr>
+<tr class="even">
+<td>$DB=STP</td>
+<td>Optional halt interpretation of $DB for 6502 only</td>
+</tr>
+</tbody>
+</table>
+<p>Speed menu: <strong>MHz</strong> offers 1, 2, 4, 6, 8, 10, 12 and 16;
+<strong>KHz</strong> and <strong>Hz</strong> offer 1, 2, 4, 8, 16, 32,
+64, 128, 256 and 512 in each unit. MAX is uncapped. Fixed speeds are
+targets; high clock rates and complex peripherals depend on host
+performance. High-speed graphical refresh can be reduced to keep the
+interface responsive. For exact hardware bus timing, verify on a real
+target.</p>
+<h3 id="debugger">Debugger</h3>
+<ul>
+<li><strong>Breakpoints:</strong> enter a hexadecimal address,
+optionally prefixed with <code>$</code> or <code>0x</code>. For 65816, a
+24-bit address or bank:offset (e.g. <code>02:C020</code>) is supported.
+A four-digit address refers to bank zero. Duplicate, invalid and
+out-of-range addresses are rejected; up to 32 may be active. Switching
+to a 16-bit-address CPU removes breakpoints outside bank zero.
+Breakpoints stop before the instruction; Step or Run can proceed once
+without immediately re-hitting the same address.</li>
+<li><strong>Register display:</strong> PC, registers, cycle total and
+disassembly use a consistent instruction-boundary snapshot. In 65816
+native mode the flags are N,V,M,X,D,I,Z,C; E, DBR and D are also
+displayed for the 65816. Registers are read-only. The forward
+disassembly is a linear preview, not predicted execution. It follows
+known REP, SEP and XCE width changes and stops if subsequent widths
+cannot be determined (e.g. native PLP).</li>
+<li><strong>Memory panel:</strong> 128 bytes per page, with hex/ASCII.
+Readable peripheral registers can be inspected without acknowledging
+interrupts or consuming received data; peripheral bytes are read-only,
+unreadable bytes show <code>--</code>. While paused, RAM or ROM backing
+bytes can be edited, then committed with Write. Edits target the actual
+active bank and mapping, not an I/O callback; ROM edits patch the
+in-memory snapshot, not the source file. Navigation, Run, Step, Reset,
+Reload ROM and profile changes discard uncommitted edits. Bank switching
+may replace the active bank’s working bytes; debugger changes do not
+save a bank image to disk.</li>
+<li><strong>Step:</strong> requests one instruction (or interrupt/wait
+event), including its cycles. If the instruction waits for console
+input, the register display holds the pre-instruction snapshot and
+disassembly indicates the wait. Type a key to finish it, or Stop to
+release the blocked read. Further Run/Step requests are ignored until
+the current step finishes. A fresh Run or Step cancels any outstanding
+throttle delay from a previous run, including at 1 Hz.</li>
+<li><strong>Reload ROM:</strong> first assemble the edited source
+successfully in the editor, then click Reload ROM. It uses the latest
+successful assembly, not unsaved/unassembled changes, clears pending
+console input/output, preserves breakpoints, and leaves execution
+paused. Reload validates the latest assembly against the active CPU and
+hardware profile before changing live memory. Reset and Reload restore
+ROM-control state before fetching the reset vector. Neither injects a
+synthetic subroutine frame.</li>
+</ul>
+<h3 id="loading-banked-programs-p10h.5">Loading banked programs
+(P10h.5)</h3>
+<p>For a 65816 program, use <strong>Assembly → Assemble &amp;
+Emulate</strong>, or <strong>Emulate</strong> from a successful assembly
+listing. All written physical addresses from bank 00 through FF are
+loaded directly into RAM/ROM backing storage without creating temporary
+binary files. Reset fetches the normal bank-zero vector at
+<code>00FFFC–00FFFD</code>; include that vector or provide it in an
+independent external ROM. Code can use JSL/RTL, JML and long data
+addressing to access other banks. The default 65816 backing size is 16
+MiB; a non-default configured smaller size must cover every emitted
+address.</p>
+<p>The active profile controls ROM overlays and writable RAM as before.
+Peripheral registers (VIA, ACIA, console, ROM control) are currently
+mapped in bank zero; profile ROM ranges may select a specific bank or
+all banks. The loader rejects assembly bytes targeting device registers,
+unmapped or aliased memory, an incompatible CPU or insufficient backing
+memory. It also rejects overlapping profile ROM ranges, ambiguous
+peripheral mappings (except an intentionally shared console TX/RX), and
+physical external ROM file overlaps. A <code>.res</code> byte, including
+zero fill, counts as written. Reload also revalidates independently
+loaded physical ROMs against the current hardware map. If a manual map
+change places a register or alias over such a ROM, reload is refused
+until the conflict is resolved; the previous image remains in memory and
+emulation remains paused.</p>
+<p>The assembled image replaces configured ROM slot 0. Additional
+enabled physical ROM file slots load separately, must be readable
+regular files, and must not overlap the assembly, one another or device
+registers. Legacy 6502/65C02 software-banked ROM slots still use the
+configured bank window.</p>
+<p>After a successful 65816 reload, newly assembled bytes are loaded,
+addresses owned by the previous assembly but no longer emitted are
+cleared to zero, and unrelated RAM and independently loaded ROM contents
+are preserved. A 6502/65C02 reload retains its usual bank-zero RAM
+reset, excluding the independent ROM and hardware addresses. The
+immutable ROM readback snapshot is refreshed without copying unrelated
+runtime shadow writes into ROM.</p>
+<p>Reload does not reapply a source profile: the profile or settings
+selected inside the emulator remain active. If the latest assembly is
+incompatible, a diagnostic identifies the conflicting address or CPU and
+the existing image is retained, paused. Assemble &amp; Emulate opens a
+new simulator using the source comment-profile precedence and hardware
+security approvals.</p>
+<p>Verification: <code>bash tests/run_p10h5_tests.sh</code>. The manual
+example <code>tests/asm/test_p10h5_banked.asm</code> prints PASS after
+executing across banks.</p>
+<p>At high speeds, registers and the short disassembly remain
+synchronised; some peripheral rendering is reduced and unchanged memory
+cells are not repainted. CPU speed remains a target, dependent on host
+performance.</p>
+<p>Run <code>bash tests/run_p12_tests.sh</code> from the application
+directory to check debugger behaviour headlessly. See the manual
+debugger examples under <code>tests/asm/test_p12_*.asm</code>.</p>
+<h3 id="cpu-functional-correctness-p13">CPU functional correctness
+(P13)</h3>
+<p>The P13 headless suite checks binary ADC/SBC for every eight-bit
+operand pair and carry input, all valid two-digit BCD combinations,
+sampled sixteen-bit arithmetic/logic, WDC-style 65C02 SBC across all
+byte inputs, memory addressing, branches, status restoration, bank
+boundaries and stack behaviour. It checks results and flags
+independently of the CPU core helpers. It does not simulate or certify
+every hardware bus phase.</p>
+<p>The 6502 and 65C02 synthesize the B bit when saving status; PLP and
+RTI do not restore it as a physical processor flag. The WDC CMOS decimal
+SBC correction for invalid digits is different from that on NMOS and
+65816; use valid decimal digits for portable assembly. The 65816
+indexed-indirect JSR uses the full stack address for its intermediate
+pushes in emulation mode, then restores the stack pointer’s page-one
+invariant. Native status display uses NVMXDIZC.</p>
+<p>Run <code>bash tests/run_p13_tests.sh</code> for the built-in CPU
+tests. Optional external reference adapters are documented in
+<code>tests/P13_reference_tests.md</code>. The 65816 reference adapter
+normalizes only the initial emulation-mode stack page and M/X bits,
+reporting these adjustments. Final stack and memory remain independently
+checked. Native-mode reference initialization is unchanged. They accept
+locally obtained SingleStepTests JSON and Klaus Dormann functional-test
+binaries, and do not download or bundle third-party data. The external
+adapter reports differences, not just pass counts. The supplied local
+suite is not a claim of complete cross-validation against these external
+corpora.</p>
+<h3 id="assembler-correctness-p14">Assembler correctness (P14)</h3>
+<p>Run <code>bash tests/run_p14_tests.sh</code> for exact-byte and
+error-handling checks of expressions, addressing and branch limits,
+binary imports, scopes, macros, assertions and malformed inputs. The
+assembler rejects unresolved layout expressions rather than silently
+generating incorrect addresses. The parsed statement limit is 262,144
+per assembly, including colon-separated statements. P14b adds forward
+EQU dependencies and source-order conditional includes, macro/repeat
+expansion, and bounded preprocessing. Run
+<code>bash tests/run_p14b_tests.sh</code> for its regressions. P14c adds
+an independently specified opcode encoding matrix and an optional live
+comparison with 64tass. Run
+<code>bash tests/run_p14c_tests.sh --golden-only</code> for standalone
+checks; use <code>--require-external</code> to require the installed
+reference assembler. Direct-page-only indexed stores (STY zp,X, STX zp,Y
+and undocumented SAX zp,Y) are sized correctly even with forward
+references. One-byte address operands, including indirect and
+stack-relative offsets, must be nonnegative and at most 255; signed
+immediate literals still work.</p>
+<p>See <code>tests/P14_assembler_tests.md</code>,
+<code>tests/P14b_preprocessor_tests.md</code> and
+<code>tests/P14c_differential_tests.md</code> for coverage, dialect
+differences and remaining limitations.</p>
+<h3 id="cpu-cycle-accounting">CPU cycle accounting</h3>
+<p>The cycle counter reports emulated processor cycles, not elapsed host
+time. P11 regression tests cover all 256 opcode encodings for NMOS 6502,
+WDC 65C02 and both 65816 modes, including register-width and direct-page
+penalties, taken branches and page crossings, decimal arithmetic and
+interrupt cycles.</p>
+<ul>
+<li>WDC 65C02 decimal ADC/SBC adds one cycle; NMOS and 65816 do not.
+Absolute,X shifts/rotates take six cycles, or seven on crossing a page;
+INC/DEC absolute,X always takes seven. Indirect JMP takes six cycles on
+65C02.</li>
+<li>65816 wide memory/immediate operands add one cycle (memory RMW adds
+two); unaligned direct-page addressing adds one. Indexed reads with a
+page-cross penalty add one if the index is 16-bit or the address crosses
+a page, not both. Branch page penalties apply in emulation mode
+only.</li>
+<li>NMOS and 65816 emulation-mode memory read-modify-write instructions
+write the original byte before writing the result. The 65C02 reads the
+operand twice instead; 65816 native mode has an internal modify cycle,
+and a 16-bit RMW writes the result’s high byte before its low byte.</li>
+<li>A CPU Reset from the toolbar starts the cycle counter at zero. A
+reset-line event handled by the core contributes seven cycles to the
+existing total.</li>
+</ul>
+<p>This is instruction-level timing with selected operand bus accesses,
+not pin-level emulation. Addressing dummy accesses, exact interrupt
+sampling, WAI wake phase and bus/peripheral interactions within a single
+instruction are not fully modelled. Peripheral timers advance after each
+CPU instruction. Verify cycle-exact I/O on the intended hardware.</p>
+<p>From the application directory, run
+<code>bash tests/run_p11_tests.sh</code> for the headless regression
+tests. The <code>tests/asm/test_p11_*.asm</code> programs can also be
+assembled and single-stepped to compare the displayed cumulative cycle
+count with each instruction’s comment. Stop stepping when the program
+reaches <code>done</code>.</p>
+<h3 id="simulator-profiles">Simulator Profiles</h3>
+<p>Profiles define CPU, optional fixed clock, ROM ranges and controls,
+device enables and addresses, LCD and SD wiring and banking. Saved
+profiles use <code>.simprofile</code> files in
+<code>~/.6502caed/profiles/</code> (global) or the project directory.
+Use the gear next to the profile selector to edit, <strong>+</strong> to
+create a profile, and the delete button to remove one.</p>
+<ul>
+<li><strong>Export to Clipboard…</strong> copies a complete assembly
+comment-profile, after warning that it replaces the clipboard and may
+contain local device/image paths. No file is created.</li>
+<li><strong>Import from Clipboard…</strong> validates a complete
+comment-profile, reports erroneous lines and allows Cancel or Import All
+Except Errors. Confirm the overwrite of the editor draft. Save or Apply
+is required to affect the saved profile or simulator.</li>
+<li>Console TX/RX are independently enabled; an optional Console status
+register can be enabled at a free address. Other I/O ranges must also be
+mapped without overlap.</li>
+</ul>
+<h3 id="embedded-profiles-in-source-files">Embedded Profiles in Source
+Files</h3>
+<p>A single comment block in the main assembly source overrides the
+selected saved/default profile at <strong>Assemble &amp;
+Emulate</strong>. Unspecified fields inherit. A manually selected
+profile or hardware change in the running emulator takes precedence for
+that session; a fresh Assemble &amp; Emulate reapplies the source. The
+<code>.cpu</code> directive controls assembly; <code>cpu</code> in the
+profile controls the initial emulated CPU. Keep them consistent.</p>
+<div class="sourceCode" id="cb31"><pre class="sourceCode asm"><code class="sourceCode fasm"><span id="cb31-1"><a href="#cb31-1" aria-hidden="true" tabindex="-1"></a><span class="co">;[profile]</span></span>
+<span id="cb31-2"><a href="#cb31-2" aria-hidden="true" tabindex="-1"></a><span class="co">;name = Console board</span></span>
+<span id="cb31-3"><a href="#cb31-3" aria-hidden="true" tabindex="-1"></a><span class="co">;cpu = 6502</span></span>
+<span id="cb31-4"><a href="#cb31-4" aria-hidden="true" tabindex="-1"></a><span class="co">;speed = 2 MHz</span></span>
+<span id="cb31-5"><a href="#cb31-5" aria-hidden="true" tabindex="-1"></a><span class="co">;[io]</span></span>
+<span id="cb31-6"><a href="#cb31-6" aria-hidden="true" tabindex="-1"></a><span class="co">;via1_enable = 0</span></span>
+<span id="cb31-7"><a href="#cb31-7" aria-hidden="true" tabindex="-1"></a><span class="co">;via2_enable = 0</span></span>
+<span id="cb31-8"><a href="#cb31-8" aria-hidden="true" tabindex="-1"></a><span class="co">;acia_enable = 0</span></span>
+<span id="cb31-9"><a href="#cb31-9" aria-hidden="true" tabindex="-1"></a><span class="co">;simio_tx_enable = 1</span></span>
+<span id="cb31-10"><a href="#cb31-10" aria-hidden="true" tabindex="-1"></a><span class="co">;simio_tx_addr = 9030</span></span>
+<span id="cb31-11"><a href="#cb31-11" aria-hidden="true" tabindex="-1"></a><span class="co">;simio_rx_enable = 1</span></span>
+<span id="cb31-12"><a href="#cb31-12" aria-hidden="true" tabindex="-1"></a><span class="co">;simio_rx_addr = 9031</span></span>
+<span id="cb31-13"><a href="#cb31-13" aria-hidden="true" tabindex="-1"></a><span class="co">;simio_status_enable = 1</span></span>
+<span id="cb31-14"><a href="#cb31-14" aria-hidden="true" tabindex="-1"></a><span class="co">;simio_status_addr = 9032</span></span>
+<span id="cb31-15"><a href="#cb31-15" aria-hidden="true" tabindex="-1"></a><span class="co">;[lcd]</span></span>
+<span id="cb31-16"><a href="#cb31-16" aria-hidden="true" tabindex="-1"></a><span class="co">;enabled = 0</span></span>
+<span id="cb31-17"><a href="#cb31-17" aria-hidden="true" tabindex="-1"></a><span class="co">;[sd]</span></span>
+<span id="cb31-18"><a href="#cb31-18" aria-hidden="true" tabindex="-1"></a><span class="co">;enabled = 0</span></span>
+<span id="cb31-19"><a href="#cb31-19" aria-hidden="true" tabindex="-1"></a><span class="co">;[/profile]</span></span></code></pre></div>
+<p>Saved profile file paths (absolute, including the filename) are
+limited to 511 bytes. Longer paths are rejected rather than truncated.
+If a global default cannot be saved, the built-in default remains usable
+without a saved file.</p>
+<p>Keep one opening and closing marker and one key/value per comment
+line. An explicit CPU applies to assembly and initial emulation; a
+conflicting .cpu family is an error. On NMOS 6502, allow_undoc = 1 or 0
+overrides the normal opcode setting. Omit that key for 65C02 and 65816.
+Addresses are hexadecimal without the assembly <code>$</code> prefix;
+speeds and TCP ports use decimal units. Unsupported fixed speeds are
+rejected. MAX is a runtime menu option, not a source-profile clock. See
+<a href="../6502caEd-Source-Profile-Guide.md">Source Profile Guide</a>
+for the complete field reference.</p>
+<h3 id="hardware-security-warnings">Hardware Security Warnings</h3>
+<p>By default an automatically requested writable disk SD image or ACIA
+TCP listener/physical serial device requires permission. Declining SD
+write access leaves the image read-only; declining ACIA keeps it
+disconnected. Disabled devices do not request permission.</p>
+<p><strong>Preferences → Suppress hardware security warnings</strong> is
+off by default. The setting persists in personal application settings
+and cannot be set by a source profile. When ticked, these host-access
+requests are allowed without asking; use only trusted code and profiles.
+Wipe, Format, and discarding unsaved temporary RAM cards still require
+confirmation. Invalid settings and actual host connection errors are not
+suppressed.</p>
+<h3 id="simulator-console-and-cursor">Simulator Console and Cursor</h3>
+<p>The emulator console is separate from the ACIA. Click its text area
+to enter keyboard characters; the guest prints by writing to console TX.
+The following addresses are examples and may be configured in the
+profile.</p>
+<table>
+<colgroup>
+<col style="width: 33%" />
+<col style="width: 33%" />
+<col style="width: 33%" />
+</colgroup>
+<thead>
+<tr class="header">
+<th>Address</th>
+<th>Operation</th>
+<th>Meaning</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td><code>$9030</code></td>
+<td>Write</td>
+<td>Output one character</td>
+</tr>
+<tr class="even">
+<td><code>$9031</code></td>
+<td>Read</td>
+<td>Blocks while running if no keyboard character is available</td>
+</tr>
+<tr class="odd">
+<td><code>$9032</code></td>
+<td>Read/peek (optional)</td>
+<td>Bit 0: RX character available; bit 1: TX queue has space; bits 2–7
+zero</td>
+</tr>
+</tbody>
+</table>
+<p>Status mapping is disabled in old profiles; enable it at an unused
+address (only bank zero is mapped). Writes to status are ignored, and
+status reads do not remove a key. Poll bit 0 before RX to avoid
+blocking.</p>
+<div class="sourceCode" id="cb32"><pre class="sourceCode asm"><code class="sourceCode fasm"><span id="cb32-1"><a href="#cb32-1" aria-hidden="true" tabindex="-1"></a>CONSOLE_RX     <span class="op">=</span> <span class="op">$</span><span class="bn">9031</span></span>
+<span id="cb32-2"><a href="#cb32-2" aria-hidden="true" tabindex="-1"></a>CONSOLE_STATUS <span class="op">=</span> <span class="op">$</span><span class="bn">9032</span></span>
+<span id="cb32-3"><a href="#cb32-3" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb32-4"><a href="#cb32-4" aria-hidden="true" tabindex="-1"></a><span class="fu">poll_key:</span></span>
+<span id="cb32-5"><a href="#cb32-5" aria-hidden="true" tabindex="-1"></a>    lda CONSOLE_STATUS</span>
+<span id="cb32-6"><a href="#cb32-6" aria-hidden="true" tabindex="-1"></a>    <span class="bu">and</span> <span class="op">#$</span><span class="bn">01</span></span>
+<span id="cb32-7"><a href="#cb32-7" aria-hidden="true" tabindex="-1"></a>    beq no_key</span>
+<span id="cb32-8"><a href="#cb32-8" aria-hidden="true" tabindex="-1"></a>    lda CONSOLE_RX     <span class="co">; character in A; process it here</span></span>
+<span id="cb32-9"><a href="#cb32-9" aria-hidden="true" tabindex="-1"></a><span class="fu">no_key:</span></span>
+<span id="cb32-10"><a href="#cb32-10" aria-hidden="true" tabindex="-1"></a>    <span class="co">; continue other tasks</span></span></code></pre></div>
+<p>Choose <strong>Cursor: Automatic</strong> (default), <strong>Always
+visible</strong> or <strong>Always hidden</strong> above the console.
+The saved setting is independent of profiles. Automatic blinks at the
+output position when a blocking RX is waiting; the label <strong>Waiting
+for input</strong> indicates this state. It hides when paused.</p>
+<p>A polling program can request a blinking cursor or hide it by sending
+the following bytes to console TX (not ACIA):</p>
+<table>
+<thead>
+<tr class="header">
+<th>Sequence</th>
+<th>Effect in Automatic mode</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>ESC [ ? 2 5 h</td>
+<td>Show cursor</td>
+</tr>
+<tr class="even">
+<td>ESC [ ? 2 5 l</td>
+<td>Hide cursor</td>
+</tr>
+</tbody>
+</table>
+<p>For example, send the six bytes below using a zero-terminated string
+output routine.</p>
+<div class="sourceCode" id="cb33"><pre class="sourceCode asm"><code class="sourceCode fasm"><span id="cb33-1"><a href="#cb33-1" aria-hidden="true" tabindex="-1"></a><span class="fu">cursor_show:</span></span>
+<span id="cb33-2"><a href="#cb33-2" aria-hidden="true" tabindex="-1"></a>    EQUB <span class="dv">27</span></span>
+<span id="cb33-3"><a href="#cb33-3" aria-hidden="true" tabindex="-1"></a>    EQUS <span class="st">&quot;[?25h&quot;</span></span>
+<span id="cb33-4"><a href="#cb33-4" aria-hidden="true" tabindex="-1"></a>    EQUB <span class="dv">0</span></span>
+<span id="cb33-5"><a href="#cb33-5" aria-hidden="true" tabindex="-1"></a><span class="fu">cursor_hide:</span></span>
+<span id="cb33-6"><a href="#cb33-6" aria-hidden="true" tabindex="-1"></a>    EQUB <span class="dv">27</span></span>
+<span id="cb33-7"><a href="#cb33-7" aria-hidden="true" tabindex="-1"></a>    EQUS <span class="st">&quot;[?25l&quot;</span></span>
+<span id="cb33-8"><a href="#cb33-8" aria-hidden="true" tabindex="-1"></a>    EQUB <span class="dv">0</span></span></code></pre></div>
+<p>The trailing zero is a string terminator, not part of the escape
+sequence. The two sequences are consumed rather than displayed. Manual
+cursor settings override guest commands. Reset, Reload ROM and changing
+profile restore automatic guest behaviour. This is not a general
+ANSI/VT100 emulator.</p>
+<p>The archived developer regression suite includes
+<code>tests/asm/test_console_cursor_p09.asm</code> for blocking input
+and explicit cursor show/hide while polling. The source checkout
+provides <code>help/acia_terminal.asm</code> for full-duplex
+console/ACIA communication.</p>
+<h3 id="via-panels">VIA Panels</h3>
+<p>Each enabled VIA occupies 16 registers. Port A and B rows show input
+and output bits; click an input bit to toggle it. T1/T2 timers, IFR/IER,
+CA1/CA2/CB1/CB2 controls and logical shift-register behaviour are
+supported. Output control pins are driven by the configured PCR/ACR mode
+rather than by a manual input click. Supported modes include T1
+one-shot/free-running and PB7 output, T2 timed/PB6 pulse count, input
+latching, handshake/pulse/fixed outputs, and eight shift modes.
+Electrical and bus-phase timing is approximate.</p>
+<h3 id="acia-panel">ACIA Panel</h3>
+<p>Select Generic 6551, W65C51S or W65C51N. Generic/S model buffered
+transmission, baud-paced reception and receive overrun. N models its
+distinctive transmit fault (optional), no parity and no TX IRQ. The
+guest configures the four registers (default DATA=$9020, STATUS=$9021,
+COMMAND=$9022, CONTROL=$9023). Reading the status acknowledges
+interrupts and reading DATA consumes the receive byte. Poll TDRE/RDRF
+appropriately. The internal receive clock must be enabled in CONTROL bit
+4.</p>
+<p>Use <strong>Connection settings</strong> to select TCP or a native
+serial device. TCP listens on numeric IPv4: <code>127.0.0.1</code> (this
+computer), a specific local interface address, or <code>0.0.0.0</code>
+(all IPv4 interfaces). Default port: 6551. <strong>Connect /
+Listen</strong> opens the selected resource. <strong>Force
+Disconnect</strong> drops a TCP client while retaining the listener, or
+closes a serial device. <strong>Stop Listening</strong> closes the TCP
+listener and client. The status distinguishes Not listening, Listening —
+awaiting connection, Connected and Connection failed. Incoming TCP
+connections are accepted while the CPU runs.</p>
+<p>Profile fields include <code>acia_enable</code>,
+<code>acia_model</code>, <code>acia_tx_bug</code>,
+<code>acia_transport</code>, <code>acia_tcp_address</code>,
+<code>acia_tcp_port</code>, <code>acia_serial_device</code> and
+<code>acia_auto_connect</code> (1 requests automatic opening; 0
+configures without opening). Enabled explicit profiles normally request
+automatic connection; the built-in fallback does not. See Hardware
+Security Warnings above.</p>
+<h4 id="putty-test">PuTTY test</h4>
+<ol type="1">
+<li>In the outer project folder, open
+<code>help/acia_terminal.asm</code> and Assemble &amp; Emulate.</li>
+<li>Approve the listener if prompted, then Run (F5).</li>
+<li>In PuTTY choose Raw TCP, host <code>127.0.0.1</code>, port
+<code>6551</code>. Under Terminal set Local echo and Local line editing
+to Force off.</li>
+<li>Open the connection. The panel should show Connected and both
+windows display the greeting. Type in either window at any time.</li>
+</ol>
+<p>The example uses a 2 MHz CPU, Generic 6551, 9600 8N1, and the
+optional console status register. Characters from both sources
+interleave in one transcript; it is ASCII interactive text, not a bulk
+transfer protocol. PuTTY Raw does not need a local serial baud setting.
+TCP is unencrypted and unauthenticated; use non-loopback addresses only
+on a trusted private network.</p>
+<h3 id="lcd-display">LCD Display (HD44780)</h3>
+<p>Enable the LCD in the profile editor, choose geometry, data bus width
+and VIA pin mapping. Each pin uses the format <code>1B2</code> (VIA1
+port B bit 2). The companion <a href="44780-lcd-via-guide/guide/44780_lcd_via.html">HD44780 VIA
+guide</a> includes initialization, commands and sample drivers.</p>
+<p>A reusable native 6502 HD44780 driver is provided in the source
+checkout under <code>help/Libraries/LCD/HD44780/</code> (see its README
+for configuration, API, memory requirements and timing). It supports
+4-bit and 8-bit VIA interfaces, busy polling or timed delays, text
+output, positioning, scrolling, display control and 5×8/5×10 custom
+glyphs. Seven runnable examples (six with busy-flag polling and one
+dedicated write-only timed-delay example) and optional automated
+verification are under <code>help/Examples/LCD/</code>. The source
+examples are separate from the installed offline manuals.</p>
+<table>
+<colgroup>
+<col style="width: 50%" />
+<col style="width: 50%" />
+</colgroup>
+<thead>
+<tr class="header">
+<th>Feature</th>
+<th>Support</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>Bus</td>
+<td>8-bit or 4-bit; high nibble first in 4-bit mode</td>
+</tr>
+<tr class="even">
+<td>Font</td>
+<td>5×8 or single-line 5×10; two-line mode forces 5×8</td>
+</tr>
+<tr class="odd">
+<td>Custom characters</td>
+<td>8 × 8-byte slots (5×8) or 4 × 16-byte slots (5×10), including
+aliases</td>
+</tr>
+<tr class="even">
+<td>Character ROM</td>
+<td>Approximate A00/A02 tables; optional user-supplied 4 KiB ROM for
+exact glyphs</td>
+</tr>
+<tr class="odd">
+<td>Timing</td>
+<td>Strict cycle-based busy periods or permissive mode</td>
+</tr>
+</tbody>
+</table>
+<p>Initialize the controller with the normal 8-bit or 4-bit wake-up
+sequence. When polling the busy flag, set RS=0, RW=1, make the data pins
+inputs, read while E is high, and complete both nibble strobes in 4-bit
+mode. Strict timing models approximately 37 µs for ordinary commands and
+1.52 ms for Clear Display and Return Home. See the LCD guide for
+conservative real-hardware delays. The controller’s DDRAM mapping is not
+a linear screen row buffer.</p>
+<h3 id="sd-card-over-spi">SD Card over SPI</h3>
+<p>SD cards connect through VIA SCK, MOSI, MISO and CS signals. SDSC
+uses byte addressing; SDHC and SDXC use 512-byte block addressing.
+Strict timing models startup clocks, read/write/erase delays and SPI
+frequency limits. Default SPI maximum is 25 MHz (400 kHz during
+startup); high-speed CMD6 can select up to 50 MHz subject to the
+configured ceiling.</p>
+<p>The panel has Attach, Create, Eject, Duplicate, Wipe and Format
+controls and a Read-only checkbox. Changing Read-only pauses execution
+and resets the card; reset/reinitialize the guest before continuing.
+Wipe clears logical sectors to zero (not secure erasure); Format creates
+an empty filesystem. Both require confirmation and a writable mounted
+card.</p>
+<p>Create offers disk images or temporary RAM cards. Supported image
+formats include raw, FAT12, FAT16, FAT32 and MBR-partitioned exFAT. RAM
+cards are limited to 128 MiB each and 256 MiB total, subject to
+available host memory. Normal exit/eject offers Save image, Discard or
+Cancel. Forced termination can lose volatile contents.</p>
+<div class="sourceCode" id="cb34"><pre class="sourceCode asm"><code class="sourceCode fasm"><span id="cb34-1"><a href="#cb34-1" aria-hidden="true" tabindex="-1"></a><span class="co">;[profile]</span></span>
+<span id="cb34-2"><a href="#cb34-2" aria-hidden="true" tabindex="-1"></a><span class="co">;speed = 2 MHz</span></span>
+<span id="cb34-3"><a href="#cb34-3" aria-hidden="true" tabindex="-1"></a><span class="co">;[sd]</span></span>
+<span id="cb34-4"><a href="#cb34-4" aria-hidden="true" tabindex="-1"></a><span class="co">;enabled = 1</span></span>
+<span id="cb34-5"><a href="#cb34-5" aria-hidden="true" tabindex="-1"></a><span class="co">;card_type = auto</span></span>
+<span id="cb34-6"><a href="#cb34-6" aria-hidden="true" tabindex="-1"></a><span class="co">;read_only = 0</span></span>
+<span id="cb34-7"><a href="#cb34-7" aria-hidden="true" tabindex="-1"></a><span class="co">;ram = 32 MiB FAT16</span></span>
+<span id="cb34-8"><a href="#cb34-8" aria-hidden="true" tabindex="-1"></a><span class="co">;[/profile]</span></span></code></pre></div>
+<p>The native assembly libraries support FAT16 and FAT32 short-name root
+file operations, including append, absolute read seek and delete.
+Creating an exFAT image does not supply an exFAT guest filesystem
+driver. Use a spare writable test image. A disabled SD peripheral never
+attaches a card or asks for writable permission. Do not open the same
+writable image in the emulator and another host filesystem tool at
+once.</p>
+<h3 id="halt-instructions">Halt Instructions</h3>
+<ul>
+<li><code>JMP *</code> loops until Stop (F6).</li>
+<li><code>STP</code> ($DB) halts a 65C02 or 65816 and pauses the
+emulator.</li>
+<li><strong>$DB=STP</strong> is an optional emulator-only halt on NMOS
+6502.</li>
+<li>BRK Halt stops before the instruction during Run. Step or Run from
+that stop executes BRK normally and vectors to the appropriate
+handler.</li>
+<li>Top-level RTS (stack at reset value) can halt or restart at the
+reset vector, consuming six cycles on restart without modifying the
+stack. Ordinary subroutine RTS is unchanged. To leave a top-level RTS
+halted in Halt mode, select Restart or reset the CPU.</li>
+<li>STP can be continued as an emulator convenience. An NMOS JAM/KIL
+requires Reset or Reload ROM; Run/Step do not accumulate spurious cycles
+while jammed.</li>
+</ul>
+<h3 id="startup-diagnostics">Startup Diagnostics</h3>
+<p>Remembered documents are restored after the first window frame,
+reading files off the GUI thread. To collect timing diagnostics on
+Linux, launch the editor with
+<code>CAED_STARTUP_TIMING=1 6502caEdGtk</code>. The timings distinguish
+initialization, first frame, tab restoration and initial
+highlighting/semantic checking; actual speed varies with the host and
+number of open files.</p>
+<hr />
+<h2 id="configuration-files">Configuration Files</h2>
+<p>6502caEd uses plain-text configuration files for colours and theme,
+found in:</p>
+<ul>
+<li><strong>Installed (deb):</strong> <code>/etc/6502caEd/</code></li>
+<li><strong>User override:</strong>
+<code>~/.config/6502caEd/</code></li>
+</ul>
+<p>User files take precedence over system files.</p>
+<h3 id="colour-file-6502caed.colours">Colour File
+(<code>6502caEd.colours</code>)</h3>
+<p>Controls syntax highlighting colours. Each line is
+<code>token_kind = #RRGGBB</code>:</p>
+<pre><code>instruction = #4fc3f7
+directive   = #ce93d8
+comment     = #546e7a
+label       = #a5d6a7
+number      = #ffb74d
+string      = #ef9a9a</code></pre>
+<h3 id="theme-file-6502caed.theme">Theme File
+(<code>6502caEd.theme</code>)</h3>
+<p>Controls the editor’s overall appearance:</p>
+<pre><code>background  = #1e1e1e
+foreground  = #d4d4d4
+gutter_bg   = #252526
+gutter_fg   = #858585</code></pre>
+<h3 id="config-files-dialog">Config Files Dialog</h3>
+<p><strong>GTK: Preferences → Config Files</strong> — view, edit, copy,
+and create configuration files without leaving the editor.</p>
+<hr />
+<h2 id="keyboard-shortcuts-gtk">Keyboard Shortcuts — GTK</h2>
+<h3 id="file">File</h3>
+<table>
+<thead>
+<tr class="header">
+<th>Action</th>
+<th>Shortcut</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>New file</td>
+<td>Ctrl+N</td>
+</tr>
+<tr class="even">
+<td>Open file</td>
+<td>Ctrl+O</td>
+</tr>
+<tr class="odd">
+<td>Save</td>
+<td>Ctrl+S</td>
+</tr>
+<tr class="even">
+<td>Save As</td>
+<td>Ctrl+Shift+S</td>
+</tr>
+<tr class="odd">
+<td>Quit</td>
+<td>Ctrl+Q</td>
+</tr>
+</tbody>
+</table>
+<h3 id="edit">Edit</h3>
+<table>
+<thead>
+<tr class="header">
+<th>Action</th>
+<th>Shortcut</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>Undo</td>
+<td>Ctrl+Z</td>
+</tr>
+<tr class="even">
+<td>Redo</td>
+<td>Ctrl+Shift+Z or Ctrl+Y</td>
+</tr>
+<tr class="odd">
+<td>Cut</td>
+<td>Ctrl+X</td>
+</tr>
+<tr class="even">
+<td>Copy</td>
+<td>Ctrl+C</td>
+</tr>
+<tr class="odd">
+<td>Paste</td>
+<td>Ctrl+V</td>
+</tr>
+<tr class="even">
+<td>Find</td>
+<td>Ctrl+F</td>
+</tr>
+<tr class="odd">
+<td>Find and Replace</td>
+<td>Ctrl+H</td>
+</tr>
+<tr class="even">
+<td>Go to line</td>
+<td>Ctrl+G</td>
+</tr>
+</tbody>
+</table>
+<h3 id="view">View</h3>
+<table>
+<thead>
+<tr class="header">
+<th>Action</th>
+<th>Shortcut</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>Toggle Problems panel</td>
+<td>F8</td>
+</tr>
+<tr class="even">
+<td>Zoom in</td>
+<td>Ctrl++</td>
+</tr>
+<tr class="odd">
+<td>Zoom out</td>
+<td>Ctrl+-</td>
+</tr>
+<tr class="even">
+<td>Reset zoom</td>
+<td>Ctrl+0</td>
+</tr>
+<tr class="odd">
+<td>Toggle dark mode</td>
+<td>Ctrl+Shift+L</td>
+</tr>
+</tbody>
+</table>
+<h3 id="assembly-1">Assembly</h3>
+<table>
+<thead>
+<tr class="header">
+<th>Action</th>
+<th>Shortcut</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>Check (no binary)</td>
+<td>F5</td>
+</tr>
+<tr class="even">
+<td>Assemble (with binary)</td>
+<td>F9</td>
+</tr>
+<tr class="odd">
+<td>Memory Viewer</td>
+<td>Ctrl+M</td>
+</tr>
+<tr class="even">
+<td>Includes Manager</td>
+<td>Ctrl+I</td>
+</tr>
+</tbody>
+</table>
+<h3 id="navigation-2">Navigation</h3>
+<table>
+<thead>
+<tr class="header">
+<th>Action</th>
+<th>Shortcut</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>Jump to definition</td>
+<td>Ctrl+F12</td>
+</tr>
+<tr class="even">
+<td>Find references</td>
+<td>Shift+F11</td>
+</tr>
+<tr class="odd">
+<td>Jump forward</td>
+<td>F12</td>
+</tr>
+<tr class="even">
+<td>Jump back</td>
+<td>Shift+F12</td>
+</tr>
+</tbody>
+</table>
+<h3 id="preferences">Preferences</h3>
+<table>
+<thead>
+<tr class="header">
+<th>Action</th>
+<th>Shortcut</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>Toggle auto indent</td>
+<td>Ctrl+Shift+I</td>
+</tr>
+<tr class="even">
+<td>Toggle error underline</td>
+<td>Ctrl+Shift+U</td>
+</tr>
+<tr class="odd">
+<td>Toggle comment aligned</td>
+<td>Ctrl+Shift+K</td>
+</tr>
+<tr class="even">
+<td>Toggle comment marker</td>
+<td>Ctrl+/</td>
+</tr>
+<tr class="odd">
+<td>Set tab width</td>
+<td>Ctrl+Alt+T</td>
+</tr>
+<tr class="even">
+<td>Set comment align column</td>
+<td>Ctrl+Alt+C</td>
+</tr>
+</tbody>
+</table>
+<h3 id="folding">Folding</h3>
+<table>
+<thead>
+<tr class="header">
+<th>Action</th>
+<th>Shortcut</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>Toggle fold at cursor</td>
+<td>Ctrl+]</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2 id="keyboard-shortcuts-tui">Keyboard Shortcuts — TUI</h2>
+<h3 id="file-1">File</h3>
+<table>
+<thead>
+<tr class="header">
+<th>Action</th>
+<th>Shortcut</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>New file</td>
+<td>Ctrl+N</td>
+</tr>
+<tr class="even">
+<td>Open file</td>
+<td>Ctrl+O</td>
+</tr>
+<tr class="odd">
+<td>Save</td>
+<td>Ctrl+S</td>
+</tr>
+<tr class="even">
+<td>Save As</td>
+<td>Ctrl+Shift+S</td>
+</tr>
+<tr class="odd">
+<td>Quit</td>
+<td>Ctrl+Q</td>
+</tr>
+</tbody>
+</table>
+<h3 id="edit-1">Edit</h3>
+<table>
+<thead>
+<tr class="header">
+<th>Action</th>
+<th>Shortcut</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>Undo</td>
+<td>Ctrl+Z</td>
+</tr>
+<tr class="even">
+<td>Redo</td>
+<td>Ctrl+Y</td>
+</tr>
+<tr class="odd">
+<td>Find</td>
+<td>Ctrl+F</td>
+</tr>
+<tr class="even">
+<td>Find next</td>
+<td>F3</td>
+</tr>
+<tr class="odd">
+<td>Find previous</td>
+<td>Shift+F3</td>
+</tr>
+<tr class="even">
+<td>Replace</td>
+<td>Ctrl+R</td>
+</tr>
+<tr class="odd">
+<td>Go to line</td>
+<td>Ctrl+G</td>
+</tr>
+<tr class="even">
+<td>Comment line(s)</td>
+<td>Ctrl+K, then C</td>
+</tr>
+<tr class="odd">
+<td>Uncomment line(s)</td>
+<td>Ctrl+K, then U</td>
+</tr>
+</tbody>
+</table>
+<h3 id="navigation-3">Navigation</h3>
+<table>
+<thead>
+<tr class="header">
+<th>Action</th>
+<th>Shortcut</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>Menu bar</td>
+<td>F10</td>
+</tr>
+<tr class="even">
+<td>Next error/warning</td>
+<td>F8</td>
+</tr>
+<tr class="odd">
+<td>Previous error/warning</td>
+<td>Shift+F8</td>
+</tr>
+<tr class="even">
+<td>Jump to definition</td>
+<td>Ctrl+F12</td>
+</tr>
+<tr class="odd">
+<td>Find references</td>
+<td>Ctrl+F11</td>
+</tr>
+<tr class="even">
+<td>Jump forward</td>
+<td>F12</td>
+</tr>
+<tr class="odd">
+<td>Jump back</td>
+<td>Shift+F12</td>
+</tr>
+</tbody>
+</table>
+<h3 id="assembly-2">Assembly</h3>
+<table>
+<thead>
+<tr class="header">
+<th>Action</th>
+<th>Shortcut</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>Check (no binary)</td>
+<td>F5</td>
+</tr>
+<tr class="even">
+<td>Assemble (with binary)</td>
+<td>F9</td>
+</tr>
+</tbody>
+</table>
+<h3 id="folding-1">Folding</h3>
+<table>
+<thead>
+<tr class="header">
+<th>Action</th>
+<th>Shortcut</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>Toggle fold at cursor</td>
+<td>Ctrl+]</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2 id="installation">Installation</h2>
+<p>Use the installer matching your platform and interface. Examples
+below use version 1.10 and amd64; substitute the filenames actually
+generated by your build. Install one or more Debian packages using your
+system package manager so dependencies are resolved.</p>
+<div class="sourceCode" id="cb37"><pre class="sourceCode bash"><code class="sourceCode bash"><span id="cb37-1"><a href="#cb37-1" aria-hidden="true" tabindex="-1"></a><span class="fu">sudo</span> apt install ./6502caEd-1.10-linux-amd64-GTK.deb</span>
+<span id="cb37-2"><a href="#cb37-2" aria-hidden="true" tabindex="-1"></a><span class="fu">sudo</span> apt install ./6502caEd-1.10-linux-amd64-TUI.deb</span>
+<span id="cb37-3"><a href="#cb37-3" aria-hidden="true" tabindex="-1"></a><span class="fu">sudo</span> apt install ./6502caEd-1.10-linux-amd64-CLI.deb</span></code></pre></div>
+<p>Launch <code>6502caEdGtk</code>, <code>6502caEd myfile.asm</code>, or
+<code>6502ca-cli --help</code>. The GTK package includes the simulator
+and its own offline Help; it does not require the TUI package for Help.
+To uninstall, use <code>sudo apt remove 6502caed-gtk</code>,
+<code>sudo apt remove 6502caed</code> or
+<code>sudo apt remove 6502caed-cli</code>.</p>
+<p>The x86_64 Linux AppImage is a separate graphical application: make
+the downloaded file executable and launch it. The Windows ALL installer
+bundles the three applications and their runtime files. Use the
+installed Help menu or open the bundled <code>help/help.html</code>.</p>
+<h3 id="building-from-source">Building from source</h3>
+<p>From the outer project directory, beside <code>versions.txt</code>
+and the top-level CMakeLists.txt:</p>
+<div class="sourceCode" id="cb38"><pre class="sourceCode bash"><code class="sourceCode bash"><span id="cb38-1"><a href="#cb38-1" aria-hidden="true" tabindex="-1"></a><span class="fu">sudo</span> apt install build-essential cmake ninja-build pkg-config <span class="dt">\</span></span>
+<span id="cb38-2"><a href="#cb38-2" aria-hidden="true" tabindex="-1"></a>    libgtk-4-dev libgtksourceview-5-dev libncurses-dev</span>
+<span id="cb38-3"><a href="#cb38-3" aria-hidden="true" tabindex="-1"></a><span class="fu">cmake</span> <span class="at">-S</span> . <span class="at">-B</span> build <span class="at">-G</span> Ninja <span class="at">-DCMAKE_BUILD_TYPE</span><span class="op">=</span>Release <span class="dt">\</span></span>
+<span id="cb38-4"><a href="#cb38-4" aria-hidden="true" tabindex="-1"></a>    <span class="at">-DED_BUILD_TUI</span><span class="op">=</span>ON <span class="at">-DED_BUILD_GTK</span><span class="op">=</span>ON <span class="at">-DED_BUILD_SIM</span><span class="op">=</span>ON</span>
+<span id="cb38-5"><a href="#cb38-5" aria-hidden="true" tabindex="-1"></a><span class="fu">cmake</span> <span class="at">--build</span> build</span></code></pre></div>
+<p>Binaries are produced in <code>build/6502caEd/</code>. The simulator
+option is required to enable Assemble &amp; Emulate. For packaging,
+consult the repository README and Windows build guide. Source builds
+require CMake 3.20 or newer; the supplied presets use schema 6 and
+require 3.25.</p>
+<script>
+/* Syntax highlighting fix for 6502caEd help pages.
+ *
+ * Pandoc uses fasm syntax highlighting which has two problems:
+ *
+ * 1. Partially recognised keywords: pandoc wraps the word but leaves the
+ *    leading dot as a bare text node, e.g.  "."<span class="pp">if</span>
+ *    The dot ends up white. We find those bare dots and colour them too.
+ *
+ * 2. Unrecognised keywords: .ifdef .ifndef .elif .elseif .endif .endifdef
+ *    .def .define .undef .cpu — appear as plain text with no span at all.
+ *    We wrap them in <span class="pp">.
+ */
+(function () {
+
+  /* ── Step 1: colour bare dots preceding an existing .pp span ─────────── */
+  document.querySelectorAll('pre code span.pp').forEach(function (span) {
+    var prev = span.previousSibling;
+    if (prev && prev.nodeType === Node.TEXT_NODE) {
+      var t = prev.textContent;
+      /* The bare text node often ends with "." possibly preceded by spaces */
+      if (t.slice(-1) === '.') {
+        var dot = document.createElement('span');
+        dot.className = 'pp';
+        dot.textContent = '.';
+        prev.textContent = t.slice(0, -1);
+        span.parentNode.insertBefore(dot, span);
+      }
+    }
+  });
+
+  /* ── Step 2: wrap unrecognised directive keywords in plain text nodes ── */
+  var DIRECTIVES = [
+    '.ifdef', '.ifndef', '.elif', '.elseif',
+    '.endif', '.endifdef', '.endmacro', '.endproc', '.endscope', '.endrepeat',
+    '.def', '.define', '.undef',
+    '.cpu', '.pragma',
+    '.halt', '.unhalt', '.alert', '.unalert',
+    '#ifdef', '#ifndef', '#elif', '#elseif',
+    '#endif', '#endifdef',
+    '#def', '#define', '#undef',
+    '#if', '#else', '#pragma',
+  ];
+
+  /* Sort longest-first so .endifdef matches before .endif etc. */
+  DIRECTIVES.sort(function (a, b) { return b.length - a.length; });
+
+  /* Build regex: match any directive followed by whitespace, end-of-string,
+     comma, semicolon, or open-paren.  Case-insensitive. */
+  var escaped = DIRECTIVES.map(function (d) {
+    return d.replace(/\./g, '\\.').replace(/#/g, '#');
+  });
+  var RE = new RegExp('(' + escaped.join('|') + ')(?=[\\s,;(\\r\\n]|$)', 'gi');
+
+  function wrapTextNode(node) {
+    var text = node.textContent;
+    RE.lastIndex = 0;
+    if (!RE.test(text)) return;
+    RE.lastIndex = 0;
+
+    var frag = document.createDocumentFragment();
+    var last = 0, m;
+    while ((m = RE.exec(text)) !== null) {
+      if (m.index > last) {
+        frag.appendChild(document.createTextNode(text.slice(last, m.index)));
+      }
+      var sp = document.createElement('span');
+      sp.className = 'pp';
+      sp.textContent = m[1];
+      frag.appendChild(sp);
+      last = m.index + m[1].length;
+    }
+    if (last < text.length) {
+      frag.appendChild(document.createTextNode(text.slice(last)));
+    }
+    node.parentNode.replaceChild(frag, node);
+  }
+
+  function walkCode(node) {
+    /* Skip existing spans — only process raw text nodes */
+    if (node.nodeType === Node.TEXT_NODE) {
+      wrapTextNode(node);
+    } else if (node.nodeType === Node.ELEMENT_NODE && node.tagName !== 'SPAN') {
+      /* Clone childNodes list before iterating — DOM mutates during walk */
+      Array.from(node.childNodes).forEach(walkCode);
+    }
+  }
+
+  document.querySelectorAll('pre code').forEach(function (code) {
+    Array.from(code.childNodes).forEach(walkCode);
+  });
+
+})();
+</script>
+<h2 id="verification-and-release-notes">Verification and release
+notes</h2>
+<h3 id="p15a-parser-and-diagnostic-reliability">P15a — Parser and
+diagnostic reliability</h3>
+<p>Saved profiles are applied only if the entire file is successfully
+loaded. Recognised values must satisfy the same validation rules as
+comment-profiles. Unknown key/value settings and sections are ignored
+for compatibility. Malformed lines, embedded NUL bytes, files exceeding
+256 KiB and physical lines exceeding 1023 bytes are rejected. Existing
+valid saved profiles, including CRLF and UTF-8 BOM files, remain
+supported. A rejected load does not modify the previous profile.</p>
+<p>Command-line diagnostics retain their exact line and column numbers,
+but long source lines are shortened to a nearby excerpt (up to 240
+source bytes with ellipses). A missing source line is not displayed as a
+different line. This changes diagnostic presentation only, not assembly
+source limits.</p>
+<p>The automated regression suite is
+<code>bash tests/run_p15a_tests.sh</code>; use
+<code>P15_TEST_SANITIZE=1</code> for compiler sanitizer checks. See
+<code>tests/P15a_parser_tests.md</code> for coverage and
+limitations.</p>
+<h3 id="p15b-sd-image-and-configuration-file-reliability">P15b — SD
+image and configuration file reliability</h3>
+<p>Duplicate copies the disk image already mounted by the emulator,
+rather than opening its filename again. It preserves the stream position
+and refuses to replace an existing destination. If the mounted file has
+changed size or a guest erase is unfinished, the copy fails.</p>
+<p>Changing Read-only verifies that the reopened disk file is the same
+image with the same capacity. If the image has been moved, replaced or
+resized, the current mount and protection mode are retained. Restore the
+original image or eject and attach the intended card. Do not modify a
+mounted image simultaneously in another program.</p>
+<p>Simulator configuration loading now preserves the complete supported
+ROM and serial paths (511 bytes) and last-profile path (767 bytes).
+Overlong path fields, physical lines exceeding 1023 bytes and embedded
+NUL bytes are rejected without partially applying settings.
+Configuration saving reports write and close errors.</p>
+<p>Run <code>bash tests/run_p15b_tests.sh</code> for regression checks,
+optionally using <code>P15_TEST_SANITIZE=1</code>. The existing SD SPI
+suite is <code>bash tests/run_sd_tests.sh</code>. See
+<code>tests/P15b_file_tests.md</code>.</p>
+<h3 id="p15c-emulator-worker-and-clock-reliability">P15c — Emulator
+worker and clock reliability</h3>
+<p>The emulator maintains a single worker thread. Repeated starts are
+harmless; stopping the worker joins it once and leaves emulation paused
+with no pending Step or Reset. A subsequent start begins paused.</p>
+<p>Blocking console input now sleeps until input or a control event
+arrives. Stop, Reset and emulator shutdown wake the console wait. Clock
+pacing waits are also interruptible by control events and speed
+selection; at low frequencies the worker no longer repeatedly polls the
+clock every 5 ms. Waiting for a console key is not included in a
+catch-up clock budget.</p>
+<p>The selected fixed-frequency clock remains a target, not a host
+performance guarantee. CPU and peripheral workloads, host scheduling and
+updates determine the actual achievable speed; MAX intentionally remains
+uncapped.</p>
+<p>The simulator closes an initialised ACIA transport when finally
+freed, and Windows TCP resources are initialised on listener open and
+released on close.</p>
+<p>Run <code>bash tests/run_p15c_tests.sh</code>, optionally with
+<code>P15_TEST_SANITIZE=1</code>, for the lifecycle and clock checks.
+See <code>tests/P15c_lifecycle_tests.md</code> for manual GUI
+verification.</p>
+<h3 id="p16-master-regression-tests">P16 — Master regression tests</h3>
+<p>From the source tree’s <code>tests</code> directory run
+<code>bash ./run_all_tests.sh</code> to execute the existing automated
+regression suites sequentially. The runner writes individual logs and
+text/JSON summaries to a unique directory under
+<code>tests/regression-results</code>. It continues after a failed
+suite.</p>
+<p>Use <code>--sanitize</code> to enable supported sanitizer modes,
+<code>--list</code> to list suite IDs, and <code>--only ID</code>
+(repeatable) to select suites. <code>--external</code> includes
+available local Klaus, 65816 reference and 64tass comparisons; nothing
+is downloaded. Missing optional dependencies are reported as skips, or
+as failures with <code>--require-external</code>. Independent
+FatFs/exFAT tests require the existing FatFs vendor files.
+<code>--no-large-sd</code> skips large SD image tests and the P05 exFAT
+guest test. See <code>tests/P16_master_tests.md</code> for requirements
+and options.</p>
+<p>Automated test success does not replace manual GTK or Windows
+verification, or physical hardware validation.</p>
+<h3 id="p17-release-preparation">P17 — Release preparation</h3>
+<p>The Linux maintainer’s P16 run passed all 35 suites when independent
+reference tests were required; the sanitizer-mode run passed all 32
+default suites (three external suites intentionally skipped). Sanitizers
+apply only where a suite supports them. These results are not proof of
+exhaustive CPU or peripheral compatibility.</p>
+<p>For a release, also verify the installed GTK/TUI/CLI applications,
+offline Help, licences, fresh and upgraded installs and Windows COM/TCP
+operation. Source-tree results do not certify installers. The repository
+contains RELEASE_NOTES.md and RELEASE_CHECKLIST.md for this process.
+Instruction cycle totals are modelled, not all bus phases or electrical
+behaviour.</p>
+</body>
+</html>
